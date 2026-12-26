@@ -1,0 +1,4186 @@
+use std::collections::HashSet;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use async_channel::Receiver;
+
+use crate::config::{self, BotConfig, Provider, StoredMessage};
+use crate::highlight::{self, Language, TokenKind};
+use crate::memory;
+use crate::project::{self, ChangeKind, DiffLineKind};
+use crate::runner::{self, Cleaner, Invocation, RunEvent, Utf8Decoder};
+use crate::skills::{self, TranscriptMessage};
+use crate::stream::{
+    Activity, ActivityKind, ActivityStatus, StreamDecoder, StreamFormat, StreamItem,
+};
+
+struct Harness {
+    root: PathBuf,
+    failures: Vec<String>,
+    checks: usize,
+}
+
+impl Harness {
+    /// 记录一项布尔断言并打印 `ok` 或 `FAIL`。
+    /// Records one boolean check and prints `ok` or `FAIL`.
+    fn check(&mut self, condition: bool, label: &str) {
+        self.checks += 1;
+        if condition {
+            println!("ok   {label}");
+        } else {
+            println!("FAIL {label}");
+            self.failures.push(label.to_string());
+        }
+    }
+
+    /// 断言两个值相等，不相等时打印实际值与期望值。
+    /// Asserts that two values are equal, printing both when they differ.
+    fn check_eq<T: PartialEq + std::fmt::Debug>(&mut self, actual: T, expected: T, label: &str) {
+        self.checks += 1;
+        if actual == expected {
+            println!("ok   {label}");
+        } else {
+            println!("FAIL {label}\n     expected: {expected:?}\n     actual:   {actual:?}");
+            self.failures.push(label.to_string());
+        }
+    }
+}
+
+/// 运行全部自检分组并返回进程退出码（0 表示全部通过）。
+/// Runs every self-check group and returns the process exit code (0 on success).
+pub fn run() -> i32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("isme-selftest-{}-{nanos}", std::process::id()));
+    if let Err(err) = fs::create_dir_all(&root) {
+        println!("FAIL 无法创建临时目录 {}：{err}", root.display());
+        return 1;
+    }
+
+    let mut h = Harness {
+        root: root.clone(),
+        failures: Vec::new(),
+        checks: 0,
+    };
+
+    println!("== config & helpers ==");
+    test_config(&mut h);
+    println!("== persistence & skills ==");
+    test_persistence_and_skills(&mut h);
+    println!("== validation & invocation ==");
+    test_validation_and_invocation(&mut h);
+    println!("== cleaner & decoder ==");
+    test_cleaner();
+    h.checks += 1;
+    println!("ok   cleaner/utf8 unit checks");
+    println!("== stream decoders ==");
+    test_stream_decoders(&mut h);
+    println!("== project scan & diff ==");
+    test_project(&mut h);
+    println!("== file content & highlighting ==");
+    test_file_content_highlight(&mut h);
+    println!("== manual workspace selection ==");
+    test_workspace_override(&mut h);
+    println!("== 设置 (global defaults) ==");
+    test_global_settings(&mut h);
+    println!("== fake CLI runs ==");
+    test_fake_runs(&mut h);
+    println!("== remote SSH run ==");
+    test_remote_run(&mut h);
+    println!("== structured CLI runs ==");
+    test_structured_runs(&mut h);
+    println!("== groups & chat logs ==");
+    test_groups(&mut h);
+    println!("== memory warehouse ==");
+    test_memory(&mut h);
+
+    let _ = fs::remove_dir_all(&root);
+    println!();
+    if h.failures.is_empty() {
+        println!("selftest passed: {} checks", h.checks);
+        0
+    } else {
+        println!(
+            "selftest failed: {} of {} checks",
+            h.failures.len(),
+            h.checks
+        );
+        for failure in &h.failures {
+            println!("  - {failure}");
+        }
+        1
+    }
+}
+
+/// 在目录中写入一个可执行的假 CLI 脚本并返回其路径。
+/// Writes an executable fake CLI script into `dir` and returns its path.
+fn write_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, body).expect("write fake script");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake script");
+    path
+}
+
+/// 自检配置读取、迁移、规范化与校验。
+/// Checks config reading, migration, normalization and validation.
+fn test_config(h: &mut Harness) {
+    let id = config::new_session_id();
+    let id2 = config::new_session_id();
+    h.check(
+        id.len() == 36 && id != id2,
+        "new_session_id length/uniqueness",
+    );
+    let parts: Vec<&str> = id.split('-').collect();
+    h.check(
+        parts.len() == 5
+            && parts[2].starts_with('4')
+            && matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'),
+        "new_session_id looks like uuid v4",
+    );
+
+    let file = config::default_state();
+    h.check_eq(file.bots.len(), 0, "default state has no bots");
+    h.check_eq(
+        file.version,
+        config::CONFIG_VERSION,
+        "default state uses current version",
+    );
+    h.check_eq(file.selected, 0, "default selected is 0");
+
+    let pi_default = BotConfig::default_for(Provider::Pi);
+    h.check(
+        pi_default.role.is_empty() && pi_default.skill_ids.is_none(),
+        "pi default has no role and follows global skill bindings",
+    );
+    h.check_eq(
+        BotConfig::default_for(Provider::Qoder)
+            .permission_mode
+            .as_str(),
+        "accept_edits",
+        "qoder defaults to accept_edits",
+    );
+    h.check(
+        BotConfig::default_for(Provider::Dsh).provider == Provider::Dsh,
+        "default_for builds the requested provider",
+    );
+
+    // Every model-capable CLI exposes a clean, duplicate-free dropdown catalog;
+    // DSH headless and Leader do not support models.
+    let mut catalogs_ok = true;
+    for provider in Provider::ALL {
+        let models = provider.models();
+        if provider.supports_model() != !models.is_empty() {
+            catalogs_ok = false;
+        }
+        if models
+            .iter()
+            .any(|m| m.trim().is_empty() || m.chars().any(char::is_whitespace))
+        {
+            catalogs_ok = false;
+        }
+        let unique: HashSet<&str> = models.iter().copied().collect();
+        if unique.len() != models.len() {
+            catalogs_ok = false;
+        }
+    }
+    h.check(
+        catalogs_ok,
+        "provider model catalogs are per-CLI, non-empty and unique",
+    );
+    h.check(
+        Provider::Dsh.models().is_empty() && Provider::Leader.models().is_empty(),
+        "DSH and Leader expose no models",
+    );
+
+    // Models configured in each CLI's own local files (custom providers,
+    // locally hosted models, configured defaults) are discovered read-only.
+    let models_home = h.root.join("models-home");
+    let models_cwd = models_home.join("project");
+    fs::create_dir_all(models_home.join(".pi/agent")).unwrap();
+    fs::create_dir_all(models_home.join(".qoder-cn")).unwrap();
+    fs::create_dir_all(models_home.join(".config/opencode")).unwrap();
+    fs::create_dir_all(models_home.join(".kimi")).unwrap();
+    fs::create_dir_all(models_home.join(".gemini")).unwrap();
+    fs::create_dir_all(models_home.join(".qwen")).unwrap();
+    fs::create_dir_all(models_cwd.join(".codex")).unwrap();
+    fs::write(
+        models_home.join(".pi/agent/models.json"),
+        r#"{"providers":{"freellmapi":{"models":[{"id":"auto"},{"id":"auto"},{"id":"fusion"}]},"local":{"models":[{"id":"qwen-local"}]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        models_home.join(".pi/agent/settings.json"),
+        r#"{"defaultProvider":"freellmapi","defaultModel":"auto"}"#,
+    )
+    .unwrap();
+    fs::write(
+        models_home.join(".qoder-cn/settings.json"),
+        r#"{"providers":{"qoder-custom-abc":{"model":"auto","models":[{"model":"auto"}]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        models_home.join(".config/opencode/opencode.json"),
+        r#"{"model":"freellmapi/auto","provider":{"freellmapi":{"models":{"auto":{},"glm-5.3-flash":{}}}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        models_home.join(".kimi/config.toml"),
+        "default_model = \"kimi-for-coding\"\n[models.kimi-for-coding]\nprovider = \"kimi\"\n[models.k3-max.overrides]\neffort = \"max\"\n[providers.old]\nmodels = [\"old-a\", \"old-b\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        models_cwd.join(".codex/config.toml"),
+        "model = \"gpt-5.6-luna\"\n[profiles.fast]\nmodel = \"gpt-5.4-mini\"\n[model_providers.custom]\nbase_url = \"http://localhost:1234\"\n",
+    )
+    .unwrap();
+    fs::write(
+        models_home.join(".gemini/settings.json"),
+        r#"{"model":{"name":"gemini-2.5-pro"},"modelConfigs":{"customAliases":{"my-gemini":{"modelConfig":{"model":"gemini-3-flash"}}}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        models_home.join(".qwen/settings.json"),
+        r#"{"modelProviders":{"openai":[{"id":"qwen3.5-plus"}],"gateway":[{"id":"local-model"}]},"providers":{"gw2":{"models":[{"model":"m3"}]}}}"#,
+    )
+    .unwrap();
+
+    let pi_models = config::configured_models_in(Provider::Pi, &models_home, None);
+    h.check(
+        pi_models.len() == 3
+            && pi_models.contains(&"freellmapi/auto".to_string())
+            && pi_models.contains(&"freellmapi/fusion".to_string())
+            && pi_models.contains(&"local/qwen-local".to_string()),
+        "pi local config models are discovered with provider prefixes",
+    );
+    let qoder_models = config::configured_models_in(Provider::Qoder, &models_home, None);
+    let opencode_models = config::configured_models_in(Provider::OpenCode, &models_home, None);
+    h.check(
+        qoder_models == vec!["qoder-custom-abc/auto".to_string()]
+            && opencode_models.contains(&"freellmapi/glm-5.3-flash".to_string())
+            && opencode_models.contains(&"freellmapi/auto".to_string()),
+        "qoder and opencode local config models are discovered",
+    );
+    let kimi_models = config::configured_models_in(Provider::Kimi, &models_home, None);
+    let codex_models =
+        config::configured_models_in(Provider::Codex, &models_home, Some(&models_cwd));
+    h.check(
+        kimi_models.contains(&"kimi-for-coding".to_string())
+            && kimi_models.contains(&"old-a".to_string())
+            && !kimi_models.contains(&"k3-max".to_string())
+            && codex_models.contains(&"gpt-5.6-luna".to_string())
+            && codex_models.contains(&"gpt-5.4-mini".to_string())
+            && !codex_models.iter().any(|m| m.contains("localhost")),
+        "kimi and codex TOML configs are parsed for models",
+    );
+    let gemini_models = config::configured_models_in(Provider::Gemini, &models_home, None);
+    let qwen_models = config::configured_models_in(Provider::Qwen, &models_home, None);
+    h.check(
+        gemini_models.contains(&"gemini-2.5-pro".to_string())
+            && gemini_models.contains(&"my-gemini".to_string())
+            && gemini_models.contains(&"gemini-3-flash".to_string())
+            && qwen_models.contains(&"qwen3.5-plus".to_string())
+            && qwen_models.contains(&"gateway/local-model".to_string())
+            && qwen_models.contains(&"gw2/m3".to_string()),
+        "gemini and qwen configured models are discovered",
+    );
+    let all_discovered: Vec<String> = Provider::ALL
+        .iter()
+        .flat_map(|p| config::configured_models_in(*p, &models_home, Some(&models_cwd)))
+        .collect();
+    let unique_discovered: HashSet<&String> = all_discovered.iter().collect();
+    h.check(
+        unique_discovered.len() == all_discovered.len()
+            && all_discovered
+                .iter()
+                .all(|m| !m.trim().is_empty() && !m.chars().any(char::is_whitespace)),
+        "configured models are deduplicated and clean",
+    );
+    let missing_home = h.root.join("models-missing");
+    let empty_without_config = Provider::ALL
+        .iter()
+        .all(|p| config::configured_models_in(*p, &missing_home, None).is_empty());
+    h.check(
+        empty_without_config
+            && config::configured_models_in(Provider::Dsh, &models_home, None).is_empty()
+            && config::configured_models_in(Provider::Leader, &models_home, None).is_empty(),
+        "configured models stay empty without matching local config",
+    );
+
+    // normalize keeps user-created bots (any CLI mix, duplicates allowed) and repairs selected.
+    let multi = config::BotsFile {
+        version: config::CONFIG_VERSION,
+        bots: vec![
+            BotConfig {
+                name: "测试机器人".to_string(),
+                model: "sonnet".to_string(),
+                ..BotConfig::default_for(Provider::Pi)
+            },
+            BotConfig {
+                name: "第二个 Pi".to_string(),
+                ..BotConfig::default_for(Provider::Pi)
+            },
+            BotConfig {
+                name: "Qoder 机器人".to_string(),
+                ..BotConfig::default_for(Provider::Qoder)
+            },
+        ],
+        groups: Vec::new(),
+        notify_rules: Vec::new(),
+        selected: 99,
+    };
+    let normalized = config::normalize(multi);
+    h.check_eq(
+        normalized.bots.len(),
+        3,
+        "normalize keeps all user-created bots",
+    );
+    h.check_eq(
+        normalized.bots[0].name.as_str(),
+        "测试机器人",
+        "normalize keeps existing bot",
+    );
+    h.check_eq(
+        normalized.bots[1].provider,
+        Provider::Pi,
+        "normalize allows two bots of the same CLI",
+    );
+    h.check_eq(
+        normalized.bots[2].name.as_str(),
+        "Qoder 机器人",
+        "normalize preserves bot order",
+    );
+    h.check_eq(normalized.selected, 0, "normalize clamps selected");
+
+    // normalize fills obviously missing basics without inventing bots.
+    let sparse = config::BotsFile {
+        version: config::CONFIG_VERSION,
+        bots: vec![BotConfig {
+            name: String::new(),
+            avatar: String::new(),
+            avatar_color: 99,
+            command: String::new(),
+            cwd: String::new(),
+            tools_preset: String::new(),
+            ..BotConfig::default_for(Provider::Pi)
+        }],
+        groups: Vec::new(),
+        notify_rules: Vec::new(),
+        selected: 0,
+    };
+    let sparse = config::normalize(sparse);
+    h.check_eq(sparse.bots.len(), 1, "normalize does not add bots");
+    h.check_eq(
+        sparse.bots[0].name.as_str(),
+        Provider::Pi.default_name(),
+        "normalize fills empty name",
+    );
+    h.check_eq(
+        sparse.bots[0].avatar.as_str(),
+        Provider::Pi.default_avatar(),
+        "normalize fills empty avatar",
+    );
+    h.check_eq(
+        sparse.bots[0].avatar_color,
+        Provider::Pi.default_color(),
+        "normalize repairs avatar color",
+    );
+    h.check_eq(
+        sparse.bots[0].command.as_str(),
+        Provider::Pi.default_command().as_str(),
+        "normalize fills empty command",
+    );
+    h.check(
+        sparse.bots[0].cwd.is_empty(),
+        "normalize keeps empty cwd so the bot follows the global default directory",
+    );
+    h.check_eq(
+        sparse.bots[0].tools_preset.as_str(),
+        "default",
+        "normalize fills empty tools preset",
+    );
+    let sparse_json = serde_json::to_string(&sparse).unwrap();
+    h.check(
+        !sparse_json.contains("continue_session") && !sparse_json.contains("session_id"),
+        "normalized bots never persist session continuation fields",
+    );
+
+    // Per-bot role, prompt and Skill bindings survive normalization.
+    let mut bound = BotConfig::default_for(Provider::Pi);
+    bound.role = "  代码审查员 ".to_string();
+    bound.skill_ids = Some(vec![
+        "s1".to_string(),
+        " s1 ".to_string(),
+        String::new(),
+        "s2".to_string(),
+    ]);
+    let normalized = config::normalize(config::BotsFile {
+        version: config::CONFIG_VERSION,
+        bots: vec![bound],
+        groups: Vec::new(),
+        notify_rules: Vec::new(),
+        selected: 0,
+    });
+    h.check_eq(
+        normalized.bots[0].role.as_str(),
+        "代码审查员",
+        "normalize trims per-bot role",
+    );
+    h.check_eq(
+        normalized.bots[0].skill_ids.clone(),
+        Some(vec!["s1".to_string(), "s2".to_string()]),
+        "normalize trims and dedupes bound skill ids",
+    );
+    h.check_eq(
+        config::compose_persona_prompt("审查员", "只报严重问题"),
+        "你的角色：审查员\n\n只报严重问题".to_string(),
+        "role and system prompt combine into a persona block",
+    );
+
+    // Legacy v1 auto-injected defaults migrate to an empty list; customized bots survive.
+    let legacy = config::BotsFile {
+        version: 1,
+        bots: Provider::ALL
+            .iter()
+            .map(|p| BotConfig::default_for(*p))
+            .collect(),
+        groups: Vec::new(),
+        notify_rules: Vec::new(),
+        selected: 2,
+    };
+    let migrated = config::normalize(legacy);
+    h.check_eq(
+        migrated.bots.len(),
+        0,
+        "v1 untouched defaults migrate to empty list",
+    );
+    h.check_eq(
+        migrated.version,
+        config::CONFIG_VERSION,
+        "v1 migration bumps version",
+    );
+    h.check_eq(
+        migrated.selected,
+        0,
+        "v1 migration resets selected for empty list",
+    );
+
+    let mut legacy_custom = config::BotsFile {
+        version: 1,
+        bots: Provider::ALL
+            .iter()
+            .map(|p| BotConfig::default_for(*p))
+            .collect(),
+        groups: Vec::new(),
+        notify_rules: Vec::new(),
+        selected: 1,
+    };
+    legacy_custom.bots[0].name = "我的 Pi".to_string();
+    legacy_custom.bots[2].model = "qwen".to_string();
+    let migrated = config::normalize(legacy_custom);
+    h.check_eq(
+        migrated.bots.len(),
+        2,
+        "v1 customized bots survive migration",
+    );
+    h.check_eq(
+        migrated.bots[0].name.as_str(),
+        "我的 Pi",
+        "v1 customized pi bot kept",
+    );
+    h.check_eq(
+        migrated.bots[1].provider,
+        Provider::Qoder,
+        "v1 customized qoder bot kept",
+    );
+    h.check_eq(migrated.selected, 1, "v1 selected index stays in range");
+
+    // Default names for newly created bots stay unique per provider.
+    h.check_eq(
+        config::unique_default_name(&[], Provider::Pi),
+        Provider::Pi.default_name().to_string(),
+        "unique name uses default when free",
+    );
+    let taken = vec![
+        BotConfig {
+            name: Provider::Pi.default_name().to_string(),
+            ..BotConfig::default_for(Provider::Pi)
+        },
+        BotConfig {
+            name: format!("{} 2", Provider::Pi.default_name()),
+            ..BotConfig::default_for(Provider::Pi)
+        },
+    ];
+    h.check_eq(
+        config::unique_default_name(&taken, Provider::Pi),
+        format!("{} 3", Provider::Pi.default_name()),
+        "unique name skips taken names",
+    );
+    h.check_eq(
+        config::unique_default_name(&taken, Provider::Dsh),
+        Provider::Dsh.default_name().to_string(),
+        "unique name is scoped per CLI",
+    );
+
+    // save / load roundtrip with permissions.
+    let file = config::BotsFile {
+        version: config::CONFIG_VERSION,
+        bots: vec![
+            BotConfig {
+                name: "测试机器人".to_string(),
+                model: "sonnet".to_string(),
+                ..BotConfig::default_for(Provider::Pi)
+            },
+            BotConfig::default_for(Provider::Qoder),
+        ],
+        groups: Vec::new(),
+        notify_rules: Vec::new(),
+        selected: 1,
+    };
+    let dir = h.root.join("config-a");
+    h.check(config::save_to(&dir, &file).is_ok(), "save_to succeeds");
+    let dir_mode = fs::metadata(&dir).map(|m| m.permissions().mode() & 0o777);
+    h.check_eq(dir_mode.ok(), Some(0o700), "config dir mode 0700");
+    let file_mode = fs::metadata(dir.join("bots.json")).map(|m| m.permissions().mode() & 0o777);
+    h.check_eq(file_mode.ok(), Some(0o600), "bots.json mode 0600");
+    let (loaded, warning) = config::load_or_init(&dir);
+    h.check(warning.is_none(), "load_or_init has no warning");
+    h.check_eq(loaded, file, "config roundtrip equality");
+
+    // Invalid JSON must not be overwritten.
+    let bad_dir = h.root.join("config-bad");
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::write(bad_dir.join("bots.json"), "{ this is not json").unwrap();
+    let (fallback, warning) = config::load_or_init(&bad_dir);
+    h.check(warning.is_some(), "invalid config yields warning");
+    h.check_eq(
+        fallback.bots.len(),
+        0,
+        "invalid config falls back to empty list",
+    );
+    let untouched = fs::read_to_string(bad_dir.join("bots.json")).unwrap();
+    h.check_eq(
+        untouched.as_str(),
+        "{ this is not json",
+        "invalid config is not overwritten",
+    );
+
+    // Missing file is created on first load, with no pre-created bots.
+    let fresh_dir = h.root.join("config-fresh");
+    let (fresh, warning) = config::load_or_init(&fresh_dir);
+    h.check(warning.is_none(), "fresh load_or_init no warning");
+    h.check(
+        fresh_dir.join("bots.json").is_file(),
+        "fresh load_or_init writes bots.json",
+    );
+    h.check_eq(fresh.bots.len(), 0, "fresh defaults have no bots");
+    let fresh_text = fs::read_to_string(fresh_dir.join("bots.json")).unwrap();
+    let fresh_parsed: config::BotsFile = serde_json::from_str(&fresh_text).unwrap();
+    h.check_eq(
+        fresh_parsed.bots.len(),
+        0,
+        "fresh bots.json stores an empty bot list",
+    );
+
+    // Detection.
+    let fake = write_executable(&h.root, "fake-pi-detect", "#!/bin/sh\nexit 0\n");
+    let found = runner::detect(Provider::Pi, &fake.display().to_string());
+    h.check(
+        found.found && found.resolved.is_some(),
+        "detect finds absolute executable",
+    );
+    let missing = runner::detect(Provider::Pi, "isme-missing-cli-xyz");
+    h.check(
+        !missing.found && missing.resolved.is_none(),
+        "detect reports missing command",
+    );
+    h.check(
+        missing.detail.contains("PATH"),
+        "missing detail mentions PATH",
+    );
+
+    let expanded = config::expand_tilde("~/Projects");
+    h.check(
+        expanded
+            .map(|path| path.ends_with("Projects") && path.is_absolute())
+            .unwrap_or(false),
+        "expand_tilde resolves ~/Projects",
+    );
+}
+
+/// 自检历史 / 思考持久化，以及 Skill 导入、精炼与缓存同步。
+/// Checks history / thinking persistence and skill import, distillation and cache sync.
+fn test_persistence_and_skills(h: &mut Harness) {
+    // ---- v2 -> v3: ids are kept, generated, or repaired ----
+    let first = BotConfig {
+        name: "旧机器人".to_string(),
+        ..BotConfig::default_for(Provider::Pi)
+    };
+    let first_id = first.id.clone();
+    let mut missing_id = BotConfig::default_for(Provider::Qoder);
+    missing_id.id.clear();
+    let upgraded = config::normalize(config::BotsFile {
+        version: 2,
+        bots: vec![first.clone(), missing_id],
+        groups: Vec::new(),
+        notify_rules: Vec::new(),
+        selected: 0,
+    });
+    h.check_eq(
+        upgraded.version,
+        config::CONFIG_VERSION,
+        "v2 config upgrades to current version",
+    );
+    h.check_eq(upgraded.bots.len(), 2, "v2 config keeps pristine bots");
+    h.check_eq(
+        upgraded.bots[0].id.as_str(),
+        first_id.as_str(),
+        "v2 bot keeps its id",
+    );
+    h.check(
+        !upgraded.bots[1].id.is_empty(),
+        "v2 bot without id gets one generated",
+    );
+    h.check(
+        upgraded.bots[0].id != upgraded.bots[1].id,
+        "generated id never collides",
+    );
+
+    let v2_json = r#"{"version":2,"bots":[{"provider":"pi","name":"旧版 Pi","avatar":"P","avatar_color":0,"command":"pi","cwd":"~/Projects","env":"","extra_args":"","model":"","thinking":"","permission_mode":"","approve_project":false,"approval_policy":"","tools_preset":"default","tools_allow":"","tools_deny":"","system_prompt":"","max_turns":"","continue_session":false,"session_id":""}],"selected":0}"#;
+    let parsed_v2: config::BotsFile =
+        serde_json::from_str(v2_json).expect("v2 json without id parses");
+    h.check_eq(
+        parsed_v2.bots[0].id.as_str(),
+        "",
+        "v2 json defaults missing id to empty",
+    );
+    let parsed_v2 = config::normalize(parsed_v2);
+    h.check(
+        parsed_v2.bots[0].id.len() == 36,
+        "v2 json bot receives a uuid-shaped id",
+    );
+
+    let dup_a = BotConfig::default_for(Provider::Pi);
+    let mut dup_b = BotConfig::default_for(Provider::Dsh);
+    dup_b.id = dup_a.id.clone();
+    let mut empty_id = BotConfig::default_for(Provider::Qoder);
+    empty_id.id.clear();
+    let repaired = config::normalize(config::BotsFile {
+        version: config::CONFIG_VERSION,
+        bots: vec![dup_a.clone(), dup_b, empty_id],
+        groups: Vec::new(),
+        notify_rules: Vec::new(),
+        selected: 0,
+    });
+    h.check_eq(
+        repaired.bots[0].id.as_str(),
+        dup_a.id.as_str(),
+        "normalize keeps the first duplicate id",
+    );
+    h.check(
+        repaired.bots[1].id != dup_a.id && !repaired.bots[1].id.is_empty(),
+        "normalize repairs duplicate ids",
+    );
+    h.check(
+        repaired.bots[2].id.len() == 36,
+        "normalize fills empty bot id",
+    );
+    h.check(
+        repaired.bots[0].id != repaired.bots[1].id
+            && repaired.bots[1].id != repaired.bots[2].id
+            && repaired.bots[0].id != repaired.bots[2].id,
+        "all repaired ids are distinct",
+    );
+
+    // ---- legacy light-agent directory migration ----
+    let legacy_dir = h.root.join("legacy-light-agent");
+    let new_dir = h.root.join("isme-config");
+    let legacy_bot = BotConfig {
+        name: "旧版机器人".to_string(),
+        ..BotConfig::default_for(Provider::Pi)
+    };
+    let legacy_file = config::BotsFile {
+        version: config::CONFIG_VERSION,
+        bots: vec![legacy_bot],
+        groups: Vec::new(),
+        notify_rules: Vec::new(),
+        selected: 0,
+    };
+    config::save_to(&legacy_dir, &legacy_file).expect("save legacy config");
+    let legacy_before = fs::read(legacy_dir.join("bots.json")).unwrap();
+    let (migrated, warning) = config::load_or_migrate(&new_dir, Some(&legacy_dir));
+    h.check(warning.is_none(), "legacy migration reports no warning");
+    h.check_eq(
+        migrated,
+        legacy_file,
+        "legacy config is copied into the new directory",
+    );
+    h.check(
+        new_dir.join("bots.json").is_file(),
+        "legacy migration writes the new bots.json",
+    );
+    h.check_eq(
+        fs::read(legacy_dir.join("bots.json")).unwrap(),
+        legacy_before,
+        "legacy bots.json stays untouched",
+    );
+
+    let existing = config::default_state();
+    config::save_to(&new_dir, &existing).unwrap();
+    let (again, _) = config::load_or_migrate(&new_dir, Some(&legacy_dir));
+    h.check(
+        again.bots.is_empty(),
+        "existing new config wins over legacy config",
+    );
+
+    let fresh_dir = h.root.join("isme-fresh");
+    let (fresh, warning) = config::load_or_migrate(&fresh_dir, None);
+    h.check(
+        warning.is_none() && fresh.bots.is_empty(),
+        "fresh install gets an empty bot list",
+    );
+    let fresh_text = fs::read_to_string(fresh_dir.join("bots.json")).unwrap();
+    let fresh_parsed: config::BotsFile = serde_json::from_str(&fresh_text).unwrap();
+    h.check_eq(
+        fresh_parsed.version,
+        config::CONFIG_VERSION,
+        "fresh bots.json stores current version",
+    );
+
+    // ---- histories.json ----
+    let history_dir = h.root.join("histories");
+    let missing_histories = config::load_histories(&history_dir);
+    h.check(
+        missing_histories
+            .map(|file| file.histories.is_empty())
+            .unwrap_or(false),
+        "missing histories.json yields an empty store",
+    );
+    let stored_user = StoredMessage {
+        role: "user".to_string(),
+        content: "帮我整理周报".to_string(),
+        log: String::new(),
+        status: "done".to_string(),
+        detail: String::new(),
+        truncated: false,
+        log_truncated: false,
+    };
+    let stored_assistant = StoredMessage {
+        role: "assistant".to_string(),
+        content: "好的".to_string(),
+        log: "warn".to_string(),
+        status: "done".to_string(),
+        detail: "完成 · 0.2s".to_string(),
+        truncated: true,
+        log_truncated: false,
+    };
+    let mut histories_file = config::HistoriesFile::default();
+    histories_file.histories.insert(
+        "bot-a".to_string(),
+        vec![stored_user.clone(), stored_assistant.clone()],
+    );
+    config::save_histories(&history_dir, &histories_file).expect("save histories");
+    h.check_eq(
+        fs::metadata(history_dir.join("histories.json"))
+            .map(|m| m.permissions().mode() & 0o777)
+            .ok(),
+        Some(0o600),
+        "histories.json mode 0600",
+    );
+    let loaded_histories = config::load_histories(&history_dir).expect("load histories");
+    h.check_eq(
+        loaded_histories,
+        histories_file,
+        "histories roundtrip equality",
+    );
+
+    let bad_history_dir = h.root.join("histories-bad");
+    fs::create_dir_all(&bad_history_dir).unwrap();
+    fs::write(bad_history_dir.join("histories.json"), "not json").unwrap();
+    h.check(
+        config::load_histories(&bad_history_dir).is_err(),
+        "invalid histories.json returns error",
+    );
+
+    // ---- in-memory Message <-> StoredMessage mapping ----
+    let running = crate::Message::assistant_running();
+    let restored_running = crate::Message::from_stored(running.to_stored());
+    h.check(
+        restored_running.status == crate::RunStatus::Failed
+            && restored_running.detail.contains("已中断"),
+        "stored running message restores as interrupted",
+    );
+    let restored_user =
+        crate::Message::from_stored(crate::Message::user("你好".to_string()).to_stored());
+    h.check(
+        restored_user.role == crate::Role::User
+            && restored_user.content == "你好"
+            && restored_user.status == crate::RunStatus::Done,
+        "user message roundtrips through storage",
+    );
+    let mut finished = crate::Message::assistant_running();
+    finished.status = crate::RunStatus::Done;
+    finished.content = "最终回答".to_string();
+    finished.detail = "完成 · 1.0s".to_string();
+    let restored_finished = crate::Message::from_stored(finished.to_stored());
+    h.check(
+        restored_finished.status == crate::RunStatus::Done
+            && restored_finished.content == "最终回答"
+            && restored_finished.detail == "完成 · 1.0s",
+        "finished assistant message roundtrips through storage",
+    );
+
+    // ---- distillation helpers ----
+    let transcript = vec![
+        TranscriptMessage {
+            is_user: true,
+            content: "帮我总结周报的写法\n并给出模板".to_string(),
+        },
+        TranscriptMessage {
+            is_user: false,
+            content: "可以按下面的步骤来：\n- 先列出本周完成的工作与数据\n- 再补充风险与下周计划\n1. 每周五下午整理".to_string(),
+        },
+    ];
+    let draft = skills::local_distill("Pi 助手", Provider::Pi, &transcript);
+    h.check(
+        draft.name.starts_with("对话精炼"),
+        "local_distill names the skill",
+    );
+    h.check(
+        draft.content.contains("## 适用场景") && draft.content.contains("## 要点"),
+        "local_distill builds markdown sections",
+    );
+    h.check(
+        draft.content.contains("先列出本周完成的工作与数据")
+            && draft.content.contains("再补充风险与下周计划"),
+        "local_distill extracts assistant bullets",
+    );
+    h.check(
+        draft.description.contains("Pi 助手"),
+        "local_distill description mentions source bot",
+    );
+
+    let empty_draft = skills::local_distill("DSH 助手", Provider::Dsh, &[]);
+    h.check(
+        !empty_draft.name.is_empty() && empty_draft.content.contains("## 要点"),
+        "local_distill tolerates empty conversations",
+    );
+
+    let mixed_transcript = vec![
+        transcript[0].clone(),
+        transcript[1].clone(),
+        TranscriptMessage {
+            is_user: true,
+            content: "顺便问下明天天气怎么样".to_string(),
+        },
+        TranscriptMessage {
+            is_user: false,
+            content: "明天晴，气温 20 度。".to_string(),
+        },
+    ];
+    let mixed_draft = skills::local_distill("Pi 助手", Provider::Pi, &mixed_transcript);
+    h.check(
+        mixed_draft.content.contains("先列出本周完成的工作与数据"),
+        "local_distill keeps the direct reply to the opening request",
+    );
+    h.check(
+        !mixed_draft.content.contains("天气") && !mixed_draft.content.contains("气温"),
+        "local_distill drops turns unrelated to the opening request",
+    );
+    h.check(
+        !mixed_draft.content.contains("原始对话摘录") && mixed_draft.content.contains("## 要点"),
+        "local_distill output stays compact without transcript excerpts",
+    );
+    h.check(
+        mixed_draft.content.chars().count() <= skills::DISTILL_MAX_CONTENT_CHARS
+            && mixed_draft.name.chars().count() <= skills::DISTILL_MAX_NAME_CHARS
+            && mixed_draft.description.chars().count() <= skills::DISTILL_MAX_DESC_CHARS,
+        "local_distill respects compact limits",
+    );
+
+    let skill = skills::make_skill("Pi 助手", Provider::Pi, &transcript, draft.clone(), "cli");
+    h.check(!skill.enabled, "new skills start disabled");
+    h.check_eq(skill.message_count, 2, "skill records message count");
+    h.check_eq(
+        skill.refined_by.as_str(),
+        "cli",
+        "skill records refined_by cli",
+    );
+    h.check_eq(skill.provider, Provider::Pi, "skill records provider");
+    h.check_eq(
+        skill.source_bot.as_str(),
+        "Pi 助手",
+        "skill records source bot",
+    );
+    h.check(skill.id.len() == 36, "skill gets a uuid-shaped id");
+    h.check(skill.created_at > 0, "skill records creation timestamp");
+
+    let local_skill = skills::make_skill(
+        "DSH 助手",
+        Provider::Dsh,
+        &transcript,
+        skills::local_distill("DSH 助手", Provider::Dsh, &transcript),
+        "other",
+    );
+    h.check_eq(
+        local_skill.refined_by.as_str(),
+        "local",
+        "non-cli refined_by normalizes to local",
+    );
+
+    let mut dirty = skill.clone();
+    dirty.name = format!("{}\0", "很长".repeat(40));
+    dirty.content = "内容\0".to_string();
+    dirty.description = "  ".to_string();
+    dirty.source_bot = String::new();
+    skills::sanitize_skill(&mut dirty);
+    h.check(
+        !dirty.name.contains('\0') && dirty.name.chars().count() <= 40,
+        "sanitize strips NUL and clips long names",
+    );
+    h.check_eq(
+        dirty.content.as_str(),
+        "内容",
+        "sanitize strips NUL from content",
+    );
+    h.check(
+        !dirty.description.is_empty() && !dirty.source_bot.is_empty(),
+        "sanitize fills empty fields",
+    );
+
+    // ---- skills.json ----
+    let skills_dir = h.root.join("skills");
+    let missing_skills = skills::load_skills(&skills_dir);
+    h.check(
+        missing_skills
+            .map(|file| file.skills.is_empty())
+            .unwrap_or(false),
+        "missing skills.json yields an empty store",
+    );
+    let store = skills::SkillsFile {
+        version: skills::SKILLS_VERSION,
+        skills: vec![skill.clone(), local_skill.clone()],
+    };
+    skills::save_skills(&skills_dir, &store).expect("save skills");
+    h.check_eq(
+        fs::metadata(skills_dir.join("skills.json"))
+            .map(|m| m.permissions().mode() & 0o777)
+            .ok(),
+        Some(0o600),
+        "skills.json mode 0600",
+    );
+    let loaded_skills = skills::load_skills(&skills_dir).expect("load skills");
+    h.check_eq(loaded_skills, store, "skills roundtrip equality");
+
+    let bad_skills_dir = h.root.join("skills-bad");
+    fs::create_dir_all(&bad_skills_dir).unwrap();
+    fs::write(bad_skills_dir.join("skills.json"), "{ nope").unwrap();
+    h.check(
+        skills::load_skills(&bad_skills_dir).is_err(),
+        "invalid skills.json returns error",
+    );
+
+    // ---- parse_skill_draft ----
+    let fenced = "好的，结果如下：\n```json\n{\"name\":\"周报助手\",\"description\":\"总结周报\",\"content\":\"# 周报\\n- 列出进展\"}\n```\n希望有帮助";
+    let parsed = skills::parse_skill_draft(fenced);
+    h.check_eq(
+        parsed.as_ref().map(|d| d.name.as_str()),
+        Some("周报助手"),
+        "parse_skill_draft reads fenced JSON",
+    );
+    h.check(
+        parsed
+            .as_ref()
+            .map(|d| d.content.contains("# 周报") && d.content.contains("- 列出进展"))
+            .unwrap_or(false),
+        "parse_skill_draft decodes escaped JSON newlines",
+    );
+    h.check(
+        skills::parse_skill_draft("not json at all").is_none(),
+        "parse_skill_draft rejects plain text",
+    );
+    h.check(
+        skills::parse_skill_draft("{\"name\":\"空\",\"description\":\"x\",\"content\":\"   \"}")
+            .is_none(),
+        "parse_skill_draft rejects empty content",
+    );
+    let fallback_draft = skills::parse_skill_draft("{\"content\":\"只有正文\"}");
+    h.check_eq(
+        fallback_draft.as_ref().map(|d| d.name.as_str()),
+        Some("对话精炼精华"),
+        "parse_skill_draft fills default name",
+    );
+    h.check(
+        fallback_draft
+            .as_ref()
+            .map(|d| !d.description.is_empty())
+            .unwrap_or(false),
+        "parse_skill_draft fills default description",
+    );
+    let huge_draft = format!(
+        "{{\"name\":\"{}\",\"description\":\"{}\",\"content\":\"{}\"}}",
+        "名".repeat(50),
+        "述".repeat(200),
+        "文".repeat(3_000)
+    );
+    let clipped = skills::parse_skill_draft(&huge_draft).expect("clipped draft");
+    h.check(
+        clipped.name.chars().count() <= skills::DISTILL_MAX_NAME_CHARS
+            && clipped.description.chars().count() <= skills::DISTILL_MAX_DESC_CHARS
+            && clipped.content.chars().count() <= skills::DISTILL_MAX_CONTENT_CHARS,
+        "parse_skill_draft clips fields to compact limits",
+    );
+
+    // ---- build_distill_prompt ----
+    let prompt = skills::build_distill_prompt("Pi 助手", Provider::Pi, &transcript);
+    h.check(
+        prompt.contains("Pi 助手") && prompt.contains("Pi CLI"),
+        "distill prompt names bot and CLI",
+    );
+    h.check(
+        prompt.contains("[用户]") && prompt.contains("[助手]"),
+        "distill prompt formats speakers",
+    );
+    h.check(
+        prompt.contains("\"name\"") && prompt.contains("\"content\""),
+        "distill prompt asks for JSON fields",
+    );
+    h.check(
+        prompt.contains("共 2 条消息"),
+        "distill prompt records message count",
+    );
+    h.check(
+        prompt.contains("最开始") && prompt.contains("无关"),
+        "distill prompt anchors the opening request and excludes off-topic content",
+    );
+    h.check(
+        prompt.contains("token") && prompt.contains("600 字"),
+        "distill prompt asks for compact token-frugal output",
+    );
+
+    let long_message = vec![TranscriptMessage {
+        is_user: false,
+        content: "长".repeat(7000),
+    }];
+    let long_prompt = skills::build_distill_prompt("B", Provider::Qoder, &long_message);
+    h.check(
+        long_prompt.contains('…'),
+        "distill prompt clips overly long messages",
+    );
+
+    let many_messages: Vec<TranscriptMessage> = (0..9)
+        .map(|index| TranscriptMessage {
+            is_user: index % 2 == 0,
+            content: "字".repeat(6000),
+        })
+        .collect();
+    let capped_prompt = skills::build_distill_prompt("B", Provider::Pi, &many_messages);
+    h.check(
+        capped_prompt.contains("后续内容已省略"),
+        "distill prompt caps total transcript length",
+    );
+    h.check(
+        capped_prompt.chars().count() < 25_000,
+        "capped distill prompt stays bounded",
+    );
+
+    // ---- instruction_block ----
+    h.check(
+        skills::instruction_block(&[]).is_none(),
+        "no skills yields no instruction block",
+    );
+    let mut enabled_skill = skill.clone();
+    enabled_skill.enabled = true;
+    enabled_skill.description = "启用描述".to_string();
+    enabled_skill.content = "启用的内容-唯一标记".to_string();
+    let mut disabled_skill = local_skill.clone();
+    disabled_skill.enabled = false;
+    disabled_skill.content = "禁用的内容-唯一标记".to_string();
+    h.check(
+        skills::instruction_block(&[disabled_skill.clone()]).is_none(),
+        "disabled skills are not injected",
+    );
+    let block = skills::instruction_block(&[enabled_skill.clone(), disabled_skill])
+        .expect("instruction block");
+    h.check(
+        block.starts_with("# 已启用的 Skills"),
+        "instruction block keeps a compact header",
+    );
+    h.check(
+        block.contains("启用的内容-唯一标记") && block.contains("启用描述"),
+        "enabled skill is injected",
+    );
+    h.check(
+        !block.contains("禁用的内容-唯一标记"),
+        "disabled skill stays out of the block",
+    );
+
+    // ---- format_date ----
+    h.check_eq(
+        skills::format_date(0).as_str(),
+        "1970-01-01",
+        "format_date epoch",
+    );
+    h.check_eq(
+        skills::format_date(1_700_000_000).as_str(),
+        "2023-11-14",
+        "format_date known timestamp",
+    );
+}
+
+/// 构造一个指向假 CLI 的测试机器人配置。
+/// Builds a test bot configuration that points at the fake CLI program.
+fn base_bot(provider: Provider, program: &Path, cwd: &Path, log: &Path, mode: &str) -> BotConfig {
+    let mut bot = BotConfig::default_for(provider);
+    bot.command = program.display().to_string();
+    bot.cwd = cwd.display().to_string();
+    bot.env = format!("FAKE_LOG={}; FAKE_MODE={mode}", log.display());
+    bot
+}
+
+/// 自检各 CLI 的校验逻辑与调用参数构建。
+/// Checks CLI validation and invocation building for every supported provider.
+fn test_validation_and_invocation(h: &mut Harness) {
+    // ---- split_args / parse_env ----
+    h.check_eq(
+        runner::split_args("a \"b c\" 'd e' f\\ g").ok(),
+        Some(vec![
+            "a".to_string(),
+            "b c".to_string(),
+            "d e".to_string(),
+            "f g".to_string(),
+        ]),
+        "split_args handles quotes and escapes",
+    );
+    h.check(
+        runner::split_args("a \"unclosed").is_err(),
+        "split_args rejects unclosed quote",
+    );
+    h.check(
+        runner::split_args("a \\").is_err(),
+        "split_args rejects trailing escape",
+    );
+    h.check_eq(
+        runner::parse_env("A=1; B = two words ;; C=").ok(),
+        Some(vec![
+            ("A".to_string(), "1".to_string()),
+            ("B".to_string(), "two words".to_string()),
+            ("C".to_string(), String::new()),
+        ]),
+        "parse_env trims and skips empty entries",
+    );
+    h.check(
+        runner::parse_env("1BAD=x").is_err(),
+        "parse_env rejects digit-leading key",
+    );
+    h.check(
+        runner::parse_env("JUSTKEY").is_err(),
+        "parse_env rejects missing =",
+    );
+
+    // ---- validation errors ----
+    let dir = h.root.join("validate");
+    fs::create_dir_all(&dir).unwrap();
+    let fake = write_executable(&dir, "fake-generic", "#!/bin/sh\nexit 0\n");
+
+    let bot = base_bot(Provider::Pi, &fake, &dir, &dir.join("unused.log"), "normal");
+    h.check(
+        runner::validate_bot(&bot).is_ok(),
+        "default pi bot validates",
+    );
+
+    let mut bad = bot.clone();
+    bad.cwd = dir.join("does-not-exist").display().to_string();
+    h.check(runner::validate_bot(&bad).is_err(), "rejects missing cwd");
+
+    let mut bad = bot.clone();
+    bad.env = "1BAD=x".to_string();
+    h.check(runner::validate_bot(&bad).is_err(), "rejects invalid env");
+
+    let mut bad = bot.clone();
+    bad.thinking = "ultra".to_string();
+    h.check(
+        runner::validate_bot(&bad).is_err(),
+        "rejects unknown thinking level",
+    );
+
+    let mut bad = bot.clone();
+    bad.permission_mode = "accept_edits".to_string();
+    h.check(
+        runner::validate_bot(&bad).is_err(),
+        "pi rejects qoder permission mode",
+    );
+
+    let mut bad = bot.clone();
+    bad.approval_policy = "never".to_string();
+    h.check(
+        runner::validate_bot(&bad).is_err(),
+        "pi rejects approval policy",
+    );
+
+    let mut bad = bot.clone();
+    bad.tools_preset = "weird".to_string();
+    h.check(
+        runner::validate_bot(&bad).is_err(),
+        "rejects unknown tools preset",
+    );
+
+    let mut bad = bot.clone();
+    bad.max_turns = "3".to_string();
+    h.check(runner::validate_bot(&bad).is_err(), "pi rejects max_turns");
+
+    let mut qoder = base_bot(
+        Provider::Qoder,
+        &fake,
+        &dir,
+        &dir.join("unused.log"),
+        "normal",
+    );
+    qoder.max_turns = "0".to_string();
+    h.check(
+        runner::validate_bot(&qoder).is_err(),
+        "qoder rejects max_turns 0",
+    );
+    qoder.max_turns = "1001".to_string();
+    h.check(
+        runner::validate_bot(&qoder).is_err(),
+        "qoder rejects max_turns 1001",
+    );
+    qoder.max_turns = "abc".to_string();
+    h.check(
+        runner::validate_bot(&qoder).is_err(),
+        "qoder rejects non-numeric max_turns",
+    );
+    qoder.max_turns.clear();
+    h.check(
+        runner::validate_bot(&qoder).is_ok(),
+        "qoder validates without session settings",
+    );
+
+    let dsh = base_bot(
+        Provider::Dsh,
+        &fake,
+        &dir,
+        &dir.join("unused.log"),
+        "normal",
+    );
+    h.check(
+        runner::validate_bot(&dsh).is_ok(),
+        "dsh validates without session settings",
+    );
+
+    // ---- build_invocation argument mapping ----
+    let pi = {
+        let mut b = base_bot(Provider::Pi, &fake, &dir, &dir.join("unused.log"), "normal");
+        b.model = "sonnet".to_string();
+        b.thinking = "high".to_string();
+        b.system_prompt = "be nice".to_string();
+        b.tools_preset = "custom".to_string();
+        b.tools_allow = "read, bash".to_string();
+        b.tools_deny = "write".to_string();
+        b.approve_project = true;
+        b.extra_args = "--foo \"bar baz\"".to_string();
+        b
+    };
+    let inv = runner::build_invocation(&pi).expect("pi invocation");
+    h.check_eq(
+        inv.args,
+        vec![
+            "--no-session",
+            "--model",
+            "sonnet",
+            "--thinking",
+            "high",
+            "--append-system-prompt",
+            "be nice",
+            "--tools",
+            "read,bash",
+            "--exclude-tools",
+            "write",
+            "--approve",
+            "--foo",
+            "bar baz",
+            "--mode",
+            "json",
+            "-p",
+            "--",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>(),
+        "pi invocation args",
+    );
+    h.check(
+        inv.prompt_arg && !inv.stdin_prompt,
+        "pi uses prompt argument",
+    );
+    h.check(
+        inv.stream == StreamFormat::Pi,
+        "pi requests structured json stream",
+    );
+
+    let inv_plain = runner::build_invocation_plain(&pi).expect("pi plain invocation");
+    h.check(
+        inv_plain.stream == StreamFormat::Plain,
+        "plain invocation reports Plain stream",
+    );
+    h.check(
+        !inv_plain.args.iter().any(|a| a == "--mode"),
+        "plain pi invocation omits --mode json",
+    );
+    h.check(
+        inv_plain.args.windows(2).any(|w| w == ["-p", "--"]),
+        "plain pi invocation keeps -p -- suffix",
+    );
+
+    let mut pi_no_tools = pi.clone();
+    pi_no_tools.tools_preset = "no_tools".to_string();
+    pi_no_tools.approve_project = false;
+    pi_no_tools.extra_args.clear();
+    let inv = runner::build_invocation(&pi_no_tools).expect("pi no-tools invocation");
+    h.check(
+        inv.args.contains(&"--no-session".to_string()),
+        "pi always uses --no-session",
+    );
+    h.check(
+        inv.args.contains(&"--no-tools".to_string()),
+        "pi no_tools uses --no-tools",
+    );
+    h.check(
+        !inv.args.contains(&"--session-id".to_string()),
+        "pi never passes --session-id",
+    );
+    h.check(
+        inv.args.contains(&"--mode".to_string()),
+        "pi keeps --mode json",
+    );
+
+    let mut pi_read_only = pi.clone();
+    pi_read_only.tools_preset = "read_only".to_string();
+    let inv = runner::build_invocation(&pi_read_only).expect("pi read-only invocation");
+    let idx = inv
+        .args
+        .iter()
+        .position(|a| a == "--tools")
+        .expect("--tools present");
+    h.check_eq(
+        inv.args[idx + 1].as_str(),
+        "read,grep,find,ls",
+        "pi read_only tool list",
+    );
+
+    let mut qoder = base_bot(
+        Provider::Qoder,
+        &fake,
+        &dir,
+        &dir.join("unused.log"),
+        "normal",
+    );
+    qoder.permission_mode = "accept_edits".to_string();
+    qoder.tools_preset = "no_tools".to_string();
+    qoder.model = "qwen".to_string();
+    qoder.thinking = "medium".to_string();
+    qoder.system_prompt = "sys".to_string();
+    qoder.max_turns = "5".to_string();
+    let inv = runner::build_invocation(&qoder).expect("qoder invocation");
+    h.check_eq(
+        inv.args,
+        vec![
+            "--output-format",
+            "stream-json",
+            "--tools",
+            "",
+            "--model",
+            "qwen",
+            "--reasoning-effort",
+            "medium",
+            "--permission-mode",
+            "accept_edits",
+            "--append-system-prompt",
+            "sys",
+            "--max-turns",
+            "5",
+            "--no-session-persistence",
+            "-p",
+            "--",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>(),
+        "qoder invocation args",
+    );
+    h.check(
+        inv.prompt_arg && !inv.stdin_prompt,
+        "qoder uses prompt argument",
+    );
+    h.check(
+        inv.stream == StreamFormat::Qoder,
+        "qoder requests structured stream-json",
+    );
+
+    let inv_plain = runner::build_invocation_plain(&qoder).expect("qoder plain invocation");
+    h.check(
+        !inv_plain.args.iter().any(|a| a == "--output-format"),
+        "plain qoder invocation omits --output-format",
+    );
+    h.check(
+        inv_plain.stream == StreamFormat::Plain,
+        "plain qoder stream is Plain",
+    );
+
+    let mut qoder_read = qoder.clone();
+    qoder_read.tools_preset = "read_only".to_string();
+    qoder_read.max_turns.clear();
+    let inv = runner::build_invocation(&qoder_read).expect("qoder read_only invocation");
+    h.check_eq(
+        &inv.args[..6],
+        &[
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--tools".to_string(),
+            "Read,Grep,Glob".to_string(),
+            "--allowed-tools".to_string(),
+            "Read,Grep,Glob".to_string(),
+        ],
+        "qoder read_only tools prefix",
+    );
+    h.check(
+        inv.args.iter().any(|a| a == "--no-session-persistence"),
+        "qoder always disables session persistence",
+    );
+    h.check(
+        !inv.args.iter().any(|a| a == "--session-id"),
+        "qoder never passes a session id",
+    );
+
+    let mut qoder_custom = qoder.clone();
+    qoder_custom.tools_preset = "custom".to_string();
+    qoder_custom.tools_allow = "Read,Grep".to_string();
+    qoder_custom.tools_deny = "Bash(rm)".to_string();
+    let inv = runner::build_invocation(&qoder_custom).expect("qoder custom invocation");
+    h.check(
+        inv.args
+            .windows(2)
+            .any(|w| w == ["--allowed-tools", "Read,Grep"]),
+        "qoder custom allowed tools",
+    );
+    h.check(
+        inv.args
+            .windows(2)
+            .any(|w| w == ["--disallowed-tools", "Bash(rm)"]),
+        "qoder custom disallowed tools",
+    );
+
+    let mut wb = base_bot(
+        Provider::WorkBuddy,
+        &fake,
+        &dir,
+        &dir.join("unused.log"),
+        "normal",
+    );
+    wb.permission_mode = "auto".to_string();
+    wb.tools_preset = "no_tools".to_string();
+    wb.model = "glm-4.6".to_string();
+    wb.system_prompt = "sys".to_string();
+    wb.max_turns = "4".to_string();
+    let inv = runner::build_invocation(&wb).expect("workbuddy invocation");
+    h.check_eq(
+        inv.args,
+        vec![
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--model",
+            "glm-4.6",
+            "--permission-mode",
+            "auto",
+            "--tools",
+            "",
+            "--append-system-prompt",
+            "sys",
+            "--max-turns",
+            "4",
+            "--no-session-persistence",
+            "-p",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>(),
+        "workbuddy invocation args",
+    );
+    h.check(
+        inv.prompt_arg && !inv.stdin_prompt,
+        "workbuddy uses prompt argument after -p",
+    );
+    h.check(
+        inv.stream == StreamFormat::Qoder,
+        "workbuddy requests structured stream-json",
+    );
+    h.check_eq(
+        Provider::WorkBuddy.default_command().as_str(),
+        "codebuddy",
+        "workbuddy default command is codebuddy",
+    );
+
+    let mut wb_read = wb.clone();
+    wb_read.tools_preset = "read_only".to_string();
+    wb_read.max_turns.clear();
+    let inv = runner::build_invocation(&wb_read).expect("workbuddy read_only invocation");
+    h.check(
+        inv.args
+            .windows(2)
+            .any(|w| w == ["--allowedTools", "Read,Grep,Glob"]),
+        "workbuddy read_only allowed tools",
+    );
+    h.check(
+        inv.args.iter().any(|a| a == "--no-session-persistence"),
+        "workbuddy always disables session persistence",
+    );
+    h.check(
+        !inv.args
+            .iter()
+            .any(|a| a == "--resume" || a == "--continue"),
+        "workbuddy never resumes a session",
+    );
+
+    let mut wb_custom = wb.clone();
+    wb_custom.tools_preset = "custom".to_string();
+    wb_custom.tools_allow = "Read,Grep".to_string();
+    wb_custom.tools_deny = "Bash(rm)".to_string();
+    let inv = runner::build_invocation(&wb_custom).expect("workbuddy custom invocation");
+    h.check(
+        inv.args
+            .windows(2)
+            .any(|w| w == ["--allowedTools", "Read,Grep"]),
+        "workbuddy custom allowed tools",
+    );
+    h.check(
+        inv.args
+            .windows(2)
+            .any(|w| w == ["--disallowedTools", "Bash(rm)"]),
+        "workbuddy custom disallowed tools",
+    );
+
+    let mut dsh = base_bot(
+        Provider::Dsh,
+        &fake,
+        &dir,
+        &dir.join("unused.log"),
+        "normal",
+    );
+    dsh.permission_mode = "workspace-write".to_string();
+    dsh.approval_policy = "never".to_string();
+    dsh.extra_args = "--foo bar".to_string();
+    let inv = runner::build_invocation(&dsh).expect("dsh invocation");
+    h.check_eq(
+        inv.args,
+        vec![
+            "--profile",
+            "headless",
+            "--json",
+            "--permission-mode",
+            "workspace-write",
+            "--approval-policy",
+            "never",
+            "--foo",
+            "bar",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>(),
+        "dsh invocation args",
+    );
+    h.check(inv.stdin_prompt && !inv.prompt_arg, "dsh uses stdin prompt");
+    h.check(
+        inv.stream == StreamFormat::Dsh,
+        "dsh requests structured json stream",
+    );
+
+    let inv_plain = runner::build_invocation_plain(&dsh).expect("dsh plain invocation");
+    h.check(
+        !inv_plain.args.iter().any(|a| a == "--json"),
+        "plain dsh invocation omits --json",
+    );
+    h.check(
+        inv_plain.stream == StreamFormat::Plain,
+        "plain dsh stream is Plain",
+    );
+
+    let inv = runner::build_invocation(&dsh).expect("dsh stateless invocation");
+    h.check(
+        !inv.args.iter().any(|a| a == "--session-id"),
+        "dsh never passes a session id",
+    );
+
+    // ---- SSH remote invocation ----
+    let mut remote_pi = BotConfig::default_for(Provider::Pi);
+    remote_pi.ssh_host = "deploy@example.com".to_string();
+    remote_pi.ssh_port = "2222".to_string();
+    remote_pi.ssh_key = "~/.ssh/id_ed25519".to_string();
+    remote_pi.ssh_extra_args = "-4 -o Compression=yes".to_string();
+    remote_pi.command = "pi".to_string();
+    remote_pi.cwd = "~/work dir".to_string();
+    remote_pi.env = "FOO=bar baz; NO_COLOR=1".to_string();
+    h.check(
+        runner::validate_bot(&remote_pi).is_ok(),
+        "remote bot validates without local CLI or local cwd",
+    );
+    let inv = runner::build_invocation(&remote_pi).expect("remote pi invocation");
+    h.check(
+        inv.program.file_name().and_then(|n| n.to_str()) == Some("ssh"),
+        "remote invocation wraps the system ssh client",
+    );
+    h.check(
+        inv.args.iter().any(|a| a == "deploy@example.com"),
+        "ssh args carry the remote target",
+    );
+    h.check(
+        inv.args.windows(2).any(|w| w == ["-p", "2222"]),
+        "ssh args carry the custom port",
+    );
+    h.check(
+        inv.args.windows(2).any(|w| w == ["-4", "-o"]),
+        "ssh extra args are appended before the target",
+    );
+    h.check(
+        inv.args.iter().any(|a| a == "BatchMode=yes"),
+        "ssh runs non-interactively with BatchMode",
+    );
+    let expected_key = config::expand_tilde("~/.ssh/id_ed25519").unwrap();
+    h.check(
+        inv.args
+            .windows(2)
+            .any(|w| w[0] == "-i" && Path::new(&w[1]) == expected_key.as_path()),
+        "ssh key path is expanded and passed via -i",
+    );
+    let spec = inv.remote.as_ref().expect("remote spec present");
+    h.check_eq(
+        spec.argv.first().map(String::as_str),
+        Some("pi"),
+        "remote argv starts with the remote command",
+    );
+    h.check(
+        spec.prompt_arg && inv.prompt_arg == false,
+        "remote prompt is embedded into the remote command",
+    );
+    h.check(
+        inv.cwd != PathBuf::from("~/work dir"),
+        "local ssh process does not use the remote cwd",
+    );
+    let line = runner::remote_command_line(spec, Some("say hi"));
+    h.check(
+        line.starts_with("cd ~/'work dir' && env 'FOO=bar baz' NO_COLOR=1 pi "),
+        "remote command changes directory, injects env and invokes the CLI",
+    );
+    h.check(
+        line.ends_with("'say hi'"),
+        "remote command appends the quoted prompt",
+    );
+    let quoted = runner::remote_command_line(spec, Some("it's ok"));
+    h.check(
+        quoted.contains("'it'\\''s ok'"),
+        "remote command escapes single quotes in prompts",
+    );
+
+    let mut remote_claude = BotConfig::default_for(Provider::Claude);
+    remote_claude.ssh_host = "build-box".to_string();
+    remote_claude.command = "claude".to_string();
+    remote_claude.cwd = "/srv/project".to_string();
+    remote_claude.env.clear();
+    let inv = runner::build_invocation(&remote_claude).expect("remote claude invocation");
+    let spec = inv.remote.as_ref().expect("remote claude spec");
+    h.check(
+        spec.prompt_arg == false && inv.stdin_prompt,
+        "stdin-prompt CLI keeps stdin through ssh",
+    );
+    let line = runner::remote_command_line(spec, None);
+    h.check(
+        line.starts_with("cd /srv/project && env NO_COLOR=1 claude "),
+        "remote stdin CLI gets default NO_COLOR and no prompt argument",
+    );
+    h.check(
+        runner::detect_bot(&remote_claude).found,
+        "remote bot detection reports ready",
+    );
+
+    let mut bad_remote = remote_pi.clone();
+    bad_remote.ssh_host = "-oProxyCommand=evil".to_string();
+    h.check(
+        runner::validate_bot(&bad_remote).is_err(),
+        "ssh host starting with dash is rejected",
+    );
+    bad_remote = remote_pi.clone();
+    bad_remote.ssh_host = "host with space".to_string();
+    h.check(
+        runner::validate_bot(&bad_remote).is_err(),
+        "ssh host with whitespace is rejected",
+    );
+    bad_remote = remote_pi.clone();
+    bad_remote.ssh_port = "70000".to_string();
+    h.check(
+        runner::validate_bot(&bad_remote).is_err(),
+        "ssh port out of range is rejected",
+    );
+    bad_remote = remote_pi.clone();
+    bad_remote.cwd = "   ".to_string();
+    h.check(
+        runner::validate_bot(&bad_remote).is_err(),
+        "remote cwd cannot be empty",
+    );
+}
+
+/// 自检输出清理器对控制序列等内容的清理。
+/// Checks the output cleaner against control sequences and similar noise.
+fn test_cleaner() {
+    let mut c = Cleaner::default();
+    assert_eq!(c.clean("a\u{1b}[31mred\u{1b}[0m b"), "ared b");
+    assert_eq!(c.clean("a\u{1b}]0;title\u{07}b"), "ab");
+    assert_eq!(c.clean("a\tb"), "a  b");
+    assert_eq!(c.clean("a\u{08}b"), "ab");
+
+    // Split escape sequence and split CRLF.
+    let mut c = Cleaner::default();
+    let mut out = String::new();
+    out.push_str(&c.clean("a\u{1b}[3"));
+    out.push_str(&c.clean("1mred\u{1b}[0m"));
+    assert_eq!(out, "ared");
+    let mut c = Cleaner::default();
+    let mut out = String::new();
+    out.push_str(&c.clean("x\r"));
+    out.push_str(&c.clean("\ny\r\nz"));
+    assert_eq!(out, "x\ny\nz");
+
+    let mut d = Utf8Decoder::default();
+    let bytes = "你好".as_bytes();
+    let mut out = String::new();
+    out.push_str(&d.push(&bytes[..2]));
+    out.push_str(&d.push(&bytes[2..]));
+    assert_eq!(out, "你好");
+
+    let mut d = Utf8Decoder::default();
+    assert_eq!(d.push(&[0xFF, b'a']), "\u{FFFD}a");
+
+    let mut d = Utf8Decoder::default();
+    let partial = &bytes[..2];
+    assert_eq!(d.push(partial), "");
+    assert_eq!(d.finish(), "\u{FFFD}");
+    assert_eq!(d.finish(), "");
+}
+
+struct Collected {
+    stdout: String,
+    thinking: String,
+    phases: Vec<String>,
+    activities: Vec<crate::stream::Activity>,
+    rollbacks: Vec<(usize, usize)>,
+    stderr: String,
+    code: Option<i32>,
+    signal: Option<i32>,
+    cancelled: bool,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    finished: bool,
+    finished_last: bool,
+}
+
+/// 从字符串末尾按字符边界截去指定字节数。
+/// Drops the last `bytes` bytes from `text`, stopping at a char boundary.
+fn truncate_bytes(text: &mut String, bytes: usize) {
+    let mut cut = text.len().saturating_sub(bytes);
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+}
+
+/// 启动后台线程把异步运行事件转发到阻塞 `mpsc` 通道。
+/// Forwards run events from the async channel to a blocking `mpsc` channel.
+fn spawn_collector(rx: Receiver<RunEvent>) -> mpsc::Receiver<RunEvent> {
+    let (tx, out) = mpsc::channel();
+    thread::spawn(move || {
+        while let Ok(event) = rx.recv_blocking() {
+            if tx.send(event).is_err() {
+                break;
+            }
+        }
+    });
+    out
+}
+
+/// 收集一次运行直到结束（带超时）的全部事件。
+/// Collects every event of one run until it finishes or times out.
+fn collect_run(rx: mpsc::Receiver<RunEvent>, timeout: Duration) -> Collected {
+    let deadline = Instant::now() + timeout;
+    let mut result = Collected {
+        stdout: String::new(),
+        thinking: String::new(),
+        phases: Vec::new(),
+        activities: Vec::new(),
+        rollbacks: Vec::new(),
+        stderr: String::new(),
+        code: None,
+        signal: None,
+        cancelled: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        finished: false,
+        finished_last: true,
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(RunEvent::Stdout(text)) => {
+                if result.finished {
+                    result.finished_last = false;
+                }
+                result.stdout.push_str(&text);
+            }
+            Ok(RunEvent::Thinking(text)) => {
+                if result.finished {
+                    result.finished_last = false;
+                }
+                result.thinking.push_str(&text);
+            }
+            Ok(RunEvent::Rollback {
+                text_bytes,
+                thinking_bytes,
+            }) => {
+                if result.finished {
+                    result.finished_last = false;
+                }
+                truncate_bytes(&mut result.stdout, text_bytes);
+                truncate_bytes(&mut result.thinking, thinking_bytes);
+                result.rollbacks.push((text_bytes, thinking_bytes));
+            }
+            Ok(RunEvent::Phase(phase)) => {
+                if result.finished {
+                    result.finished_last = false;
+                }
+                result.phases.push(phase);
+            }
+            Ok(RunEvent::Activity(activity)) => {
+                if result.finished {
+                    result.finished_last = false;
+                }
+                result.activities.push(activity);
+            }
+            Ok(RunEvent::Stderr(text)) => {
+                if result.finished {
+                    result.finished_last = false;
+                }
+                result.stderr.push_str(&text);
+            }
+            Ok(RunEvent::Finished {
+                code,
+                signal,
+                cancelled,
+                stdout_truncated,
+                stderr_truncated,
+            }) => {
+                result.code = code;
+                result.signal = signal;
+                result.cancelled = cancelled;
+                result.stdout_truncated = stdout_truncated;
+                result.stderr_truncated = stderr_truncated;
+                result.finished = true;
+            }
+            Err(_) => break,
+        }
+    }
+    result
+}
+
+/// 自检假 CLI 的端到端运行（成功、失败、取消、远程等）。
+/// Checks end-to-end fake CLI runs (success, failure, cancel, remote and more).
+fn test_fake_runs(h: &mut Harness) {
+    let dir = h.root.join("fake-cli");
+    fs::create_dir_all(&dir).unwrap();
+
+    let pi_script = write_executable(
+        &dir,
+        "fake-pi",
+        r#"#!/bin/sh
+{
+  echo "PROGRAM=pi"
+  echo "NO_COLOR=${NO_COLOR:-}"
+  for a in "$@"; do printf 'ARG=%s\n' "$a"; done
+} > "$FAKE_LOG"
+if [ "$FAKE_MODE" = "fail" ]; then
+  echo "boom from pi" >&2
+  exit 7
+fi
+if [ "$FAKE_MODE" = "big" ]; then
+  i=0
+  while [ $i -lt 6000 ]; do
+    printf '0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789'
+    i=$((i+1))
+  done
+  exit 0
+fi
+printf '你好，'
+sleep 0.05
+printf '世界\n'
+printf '\033[31mred\033[0m done\n'
+printf 'warn line\n' >&2
+"#,
+    );
+
+    let qoder_script = write_executable(
+        &dir,
+        "fake-qoder",
+        r#"#!/bin/sh
+{
+  echo "PROGRAM=qoder"
+  echo "NO_COLOR=${NO_COLOR:-}"
+  for a in "$@"; do printf 'ARG=%s\n' "$a"; done
+} > "$FAKE_LOG"
+echo "qoder answer"
+"#,
+    );
+
+    let dsh_script = write_executable(
+        &dir,
+        "fake-dsh",
+        r#"#!/bin/sh
+task=$(cat)
+{
+  echo "PROGRAM=dsh"
+  echo "NO_COLOR=${NO_COLOR:-}"
+  for a in "$@"; do printf 'ARG=%s\n' "$a"; done
+  printf 'STDIN=%s\n' "$task"
+} > "$FAKE_LOG"
+printf 'DSH got: %s\n' "$task"
+"#,
+    );
+
+    // ---- Pi run: args, streaming, stderr, cleaning ----
+    let log = dir.join("pi.log");
+    let bot = base_bot(Provider::Pi, &pi_script, &dir, &log, "normal");
+    let inv: Invocation = runner::build_invocation(&bot).expect("pi build");
+    let (rx, _control) = runner::spawn_run(&inv, "总结一下").expect("pi spawn");
+    let collected = collect_run(spawn_collector(rx), Duration::from_secs(10));
+    h.check(
+        collected.finished && collected.finished_last,
+        "pi finished event is last",
+    );
+    h.check_eq(collected.code, Some(0), "pi exit code 0");
+    h.check(!collected.cancelled, "pi not cancelled");
+    h.check_eq(
+        collected.stdout.as_str(),
+        "你好，世界\nred done\n",
+        "pi stdout decoded and cleaned",
+    );
+    h.check_eq(
+        collected.stderr.as_str(),
+        "warn line\n",
+        "pi stderr captured",
+    );
+    let logged = fs::read_to_string(&log).unwrap_or_default();
+    let lines: Vec<&str> = logged.lines().collect();
+    h.check(lines.first() == Some(&"PROGRAM=pi"), "pi script ran");
+    h.check(lines.contains(&"NO_COLOR=1"), "NO_COLOR injected");
+    h.check(
+        lines.contains(&"ARG=--no-session"),
+        "pi stateless flag passed",
+    );
+    h.check(
+        lines.windows(2).any(|w| w == ["ARG=--mode", "ARG=json"]),
+        "pi --mode json requested for the structured stream",
+    );
+    h.check_eq(
+        lines.last().copied(),
+        Some("ARG=总结一下"),
+        "pi prompt is final argument after --",
+    );
+    h.check(
+        logged.contains("ARG=--\n") || lines.windows(2).any(|w| w == ["ARG=--", "ARG=总结一下"]),
+        "pi prompt follows -- separator",
+    );
+
+    // ---- Pi failure ----
+    let fail_log = dir.join("pi-fail.log");
+    let fail_bot = base_bot(Provider::Pi, &pi_script, &dir, &fail_log, "fail");
+    let inv = runner::build_invocation(&fail_bot).expect("pi fail build");
+    let (rx, _control) = runner::spawn_run(&inv, "do it").expect("pi fail spawn");
+    let collected = collect_run(spawn_collector(rx), Duration::from_secs(10));
+    h.check_eq(collected.code, Some(7), "pi failure exit code preserved");
+    h.check(
+        collected.stderr.contains("boom from pi"),
+        "pi failure stderr captured",
+    );
+
+    // ---- Pi large output is capped ----
+    let big_log = dir.join("pi-big.log");
+    let big_bot = base_bot(Provider::Pi, &pi_script, &dir, &big_log, "big");
+    let inv = runner::build_invocation(&big_bot).expect("pi big build");
+    let (rx, _control) = runner::spawn_run(&inv, "big").expect("pi big spawn");
+    let collected = collect_run(spawn_collector(rx), Duration::from_secs(15));
+    h.check(
+        collected.finished && collected.code == Some(0),
+        "pi big run finished",
+    );
+    h.check(
+        collected.stdout_truncated,
+        "pi big stdout flagged as truncated",
+    );
+    h.check_eq(
+        collected.stdout.len(),
+        runner::STDOUT_CAP,
+        "pi big stdout capped at STDOUT_CAP",
+    );
+
+    // ---- Qoder run ----
+    let q_log = dir.join("qoder.log");
+    let mut q_bot = base_bot(Provider::Qoder, &qoder_script, &dir, &q_log, "normal");
+    q_bot.permission_mode = "accept_edits".to_string();
+    let inv = runner::build_invocation(&q_bot).expect("qoder build");
+    let (rx, _control) = runner::spawn_run(&inv, "qoder task").expect("qoder spawn");
+    let collected = collect_run(spawn_collector(rx), Duration::from_secs(10));
+    h.check(
+        collected.finished && collected.code == Some(0),
+        "qoder run finished",
+    );
+    h.check_eq(collected.stdout.as_str(), "qoder answer\n", "qoder stdout");
+    let logged = fs::read_to_string(&q_log).unwrap_or_default();
+    h.check(
+        logged.contains("ARG=--output-format\nARG=stream-json"),
+        "qoder stream-json output format requested",
+    );
+    h.check(
+        logged.contains("ARG=--no-session-persistence"),
+        "qoder omits persisted session",
+    );
+    h.check(
+        logged.contains("ARG=--permission-mode\nARG=accept_edits"),
+        "qoder permission mode passed",
+    );
+    h.check(
+        logged.lines().last() == Some("ARG=qoder task"),
+        "qoder prompt after --",
+    );
+
+    // ---- DSH run via stdin ----
+    let d_log = dir.join("dsh.log");
+    let mut d_bot = base_bot(Provider::Dsh, &dsh_script, &dir, &d_log, "normal");
+    d_bot.permission_mode = "workspace-write".to_string();
+    d_bot.approval_policy = "never".to_string();
+    let inv = runner::build_invocation(&d_bot).expect("dsh build");
+    let (rx, _control) = runner::spawn_run(&inv, "打印当前目录").expect("dsh spawn");
+    let collected = collect_run(spawn_collector(rx), Duration::from_secs(10));
+    h.check(
+        collected.finished && collected.code == Some(0),
+        "dsh run finished",
+    );
+    h.check_eq(
+        collected.stdout.as_str(),
+        "DSH got: 打印当前目录\n",
+        "dsh echoed stdin prompt",
+    );
+    let logged = fs::read_to_string(&d_log).unwrap_or_default();
+    h.check(logged.contains("PROGRAM=dsh"), "dsh script ran");
+    h.check(
+        logged.contains("ARG=--profile\nARG=headless"),
+        "dsh headless profile passed",
+    );
+    h.check(logged.contains("ARG=--json"), "dsh --json stream requested");
+    h.check(
+        logged.contains("STDIN=打印当前目录"),
+        "dsh received prompt on stdin",
+    );
+    h.check(logged.contains("NO_COLOR=1"), "dsh NO_COLOR injected");
+    h.check(
+        !logged.contains("STDIN=打印当前目录\n")
+            || logged.lines().all(|l| !l.starts_with("ARG=打印当前目录")),
+        "dsh prompt is not passed as an argument",
+    );
+
+    // ---- Cancellation ----
+    let slow_script = write_executable(
+        &dir,
+        "fake-slow",
+        r#"#!/bin/sh
+trap 'echo stopping; exit 143' TERM
+echo started
+i=0
+while [ $i -lt 600 ]; do
+  sleep 0.1
+  i=$((i+1))
+done
+echo never
+"#,
+    );
+    let slow_log = dir.join("slow.log");
+    let slow_bot = base_bot(Provider::Pi, &slow_script, &dir, &slow_log, "normal");
+    let inv = runner::build_invocation(&slow_bot).expect("slow build");
+    let (rx, control) = runner::spawn_run(&inv, "sleep").expect("slow spawn");
+    let events = spawn_collector(rx);
+    // Wait for the "started" line before requesting stop.
+    let mut started = String::new();
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    let mut finished_after_start = false;
+    while Instant::now() < start_deadline {
+        match events.recv_timeout(Duration::from_millis(200)) {
+            Ok(RunEvent::Stdout(text)) => {
+                started.push_str(&text);
+                if started.contains("started") {
+                    break;
+                }
+            }
+            Ok(RunEvent::Stderr(_)) => {}
+            Ok(RunEvent::Finished { .. }) => {
+                finished_after_start = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => continue,
+        }
+    }
+    h.check(
+        started.contains("started") && !finished_after_start,
+        "slow CLI produced first output",
+    );
+    let stop_at = Instant::now();
+    control.stop();
+    let mut cancelled = None;
+    let mut code = None;
+    let mut signal = None;
+    let stop_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < stop_deadline {
+        match events.recv_timeout(Duration::from_millis(200)) {
+            Ok(RunEvent::Stdout(_)) => {}
+            Ok(RunEvent::Stderr(_)) => {}
+            Ok(RunEvent::Finished {
+                code: c,
+                signal: s,
+                cancelled: was_cancelled,
+                ..
+            }) => {
+                cancelled = Some(was_cancelled);
+                code = c;
+                signal = s;
+                break;
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let elapsed = stop_at.elapsed();
+    let mut trailing_events = 0usize;
+    loop {
+        match events.recv_timeout(Duration::from_millis(250)) {
+            Ok(_) => trailing_events += 1,
+            Err(_) => break,
+        }
+    }
+    h.check(cancelled == Some(true), "stop() marks run as cancelled");
+    h.check(elapsed < Duration::from_secs(5), "stop() finishes promptly");
+    h.check(trailing_events == 0, "no events after Finished");
+    h.check(
+        code.is_some() || signal.is_some(),
+        "cancelled run reports exit code or signal",
+    );
+
+    // ---- missing executable ----
+    let missing_inv = Invocation {
+        program: dir.join("no-such-binary"),
+        args: vec![],
+        prompt_arg: true,
+        stdin_prompt: false,
+        cwd: dir.clone(),
+        envs: vec![],
+        stream: StreamFormat::Plain,
+        remote: None,
+    };
+    h.check(
+        runner::spawn_run(&missing_inv, "hi").is_err(),
+        "spawn error reported for missing binary",
+    );
+}
+
+struct Decoded {
+    text: String,
+    thinking: String,
+    phases: Vec<String>,
+    activities: Vec<Activity>,
+    logs: String,
+    rollbacks: Vec<(usize, usize)>,
+}
+
+/// 把输入分小块喂给流解码器，并把回滚合并进可见文本 / 思考。
+/// Feeds `input` to `StreamDecoder` in small chunks and folds rollbacks into the visible text / thinking.
+fn decode_chunked(format: StreamFormat, input: &str, chunk_chars: usize) -> Decoded {
+    let mut decoder = StreamDecoder::new(format);
+    let mut out = Vec::new();
+    let chars: Vec<char> = input.chars().collect();
+    for window in chars.chunks(chunk_chars.max(1)) {
+        let chunk: String = window.iter().collect();
+        decoder.push(&chunk, &mut out);
+    }
+    decoder.finish(&mut out);
+    let mut decoded = Decoded {
+        text: String::new(),
+        thinking: String::new(),
+        phases: Vec::new(),
+        activities: Vec::new(),
+        logs: String::new(),
+        rollbacks: Vec::new(),
+    };
+    for item in out {
+        match item {
+            StreamItem::Text(text) => decoded.text.push_str(&text),
+            StreamItem::Thinking(text) => decoded.thinking.push_str(&text),
+            StreamItem::Rollback {
+                text_bytes,
+                thinking_bytes,
+            } => {
+                truncate_bytes(&mut decoded.text, text_bytes);
+                truncate_bytes(&mut decoded.thinking, thinking_bytes);
+                decoded.rollbacks.push((text_bytes, thinking_bytes));
+            }
+            StreamItem::Phase(phase) => decoded.phases.push(phase),
+            StreamItem::Activity(activity) => decoded.activities.push(activity),
+            StreamItem::Log(text) => decoded.logs.push_str(&text),
+        }
+    }
+    decoded
+}
+
+/// 自检各类结构化输出流的解码器。
+/// Checks the stream decoders for each structured output format.
+fn test_stream_decoders(h: &mut Harness) {
+    // ---- Plain format and non-JSON fallback ----
+    let plain = decode_chunked(StreamFormat::Plain, "abc\ndef", 2);
+    h.check_eq(
+        plain.text.as_str(),
+        "abc\ndef",
+        "Plain format passes text through",
+    );
+    h.check(
+        plain.thinking.is_empty() && plain.activities.is_empty(),
+        "Plain format emits no structured items",
+    );
+
+    let fallback = decode_chunked(StreamFormat::Pi, "你好，世界\n第二行\n", 3);
+    h.check_eq(
+        fallback.text.as_str(),
+        "你好，世界\n第二行\n",
+        "non-json stdout falls back to plain text",
+    );
+    h.check(
+        fallback.thinking.is_empty() && fallback.phases.is_empty(),
+        "plain fallback emits no structured items",
+    );
+
+    let mixed = decode_chunked(
+        StreamFormat::Dsh,
+        "hello\n{\"type\":\"text\",\"text\":\"x\"}\n",
+        4,
+    );
+    h.check_eq(
+        mixed.text.as_str(),
+        "hello\n{\"type\":\"text\",\"text\":\"x\"}\n",
+        "plain fallback is permanent even if a later line looks like JSON",
+    );
+
+    // ---- Pi full stream ----
+    let pi_input = concat!(
+        r#"{"type":"session","id":"s1"}"#,
+        "\n",
+        r#"{"type":"agent_start"}"#,
+        "\n",
+        r#"{"type":"turn_start"}"#,
+        "\n",
+        r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#,
+        "\n",
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}"#,
+        "\n",
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"先看"}}"#,
+        "\n",
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"目录"}}"#,
+        "\n",
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":1}}"#,
+        "\n",
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"你好"}}"#,
+        "\n",
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"！"}}"#,
+        "\n",
+        r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"先看目录"},{"type":"text","text":"你好！"}],"stopReason":"stop"}}"#,
+        "\n",
+        r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"read","args":{"path":"src/main.rs"}}"#,
+        "\n",
+        r#"{"type":"tool_execution_end","toolCallId":"c1","toolName":"read","result":{"content":[{"type":"text","text":"fn main() {}"}]},"isError":false,"durationMs":1200}"#,
+        "\n",
+        r#"{"type":"tool_execution_start","toolCallId":"c2","toolName":"bash","args":{"command":"rm -rf /tmp/none"}}"#,
+        "\n",
+        r#"{"type":"tool_execution_end","toolCallId":"c2","toolName":"bash","result":{"content":[{"type":"text","text":"permission denied"}]},"isError":true,"durationMs":50}"#,
+        "\n",
+        r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#,
+        "\n",
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"最终回答"}}"#,
+        "\n",
+        r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"最终回答"}],"stopReason":"stop"}}"#,
+        "\n",
+        r#"{"type":"agent_end","messages":[],"willRetry":false}"#,
+        "\n",
+        r#"{"type":"agent_settled","aborted":false}"#,
+        "\n",
+    );
+    let pi = decode_chunked(StreamFormat::Pi, pi_input, 7);
+    h.check_eq(
+        pi.text.as_str(),
+        "你好！最终回答",
+        "pi decodes streamed text without duplicating message_end",
+    );
+    h.check_eq(
+        pi.thinking.as_str(),
+        "先看目录",
+        "pi decodes thinking deltas",
+    );
+    h.check(pi.rollbacks.is_empty(), "pi clean run has no rollback");
+    h.check_eq(
+        pi.activities.len(),
+        4,
+        "pi emits start and end activity per tool",
+    );
+    h.check(
+        pi.activities[0].id == "c1"
+            && pi.activities[0].kind == ActivityKind::Tool
+            && pi.activities[0].title == "工具 · read"
+            && pi.activities[0].status == ActivityStatus::Running
+            && pi.activities[0].detail.contains("src/main.rs"),
+        "pi tool start activity carries name and args",
+    );
+    h.check(
+        pi.activities[1].id == "c1"
+            && pi.activities[1].title == "工具 · read"
+            && pi.activities[1].status == ActivityStatus::Done
+            && pi.activities[1].detail.contains("fn main()")
+            && pi.activities[1].detail.contains("1.2s"),
+        "pi tool end activity carries result summary and duration",
+    );
+    h.check(
+        pi.activities[3].id == "c2"
+            && pi.activities[3].status == ActivityStatus::Failed
+            && pi.activities[3].detail.contains("permission denied"),
+        "pi failed tool end is marked failed",
+    );
+    h.check(
+        pi.phases.iter().any(|p| p == "调用工具 read…"),
+        "pi tool phase label",
+    );
+    h.check(
+        pi.phases.iter().any(|p| p == "思考中…"),
+        "pi thinking phase label",
+    );
+    h.check(
+        pi.phases.iter().any(|p| p == "已完成"),
+        "pi settled phase label",
+    );
+
+    // ---- Pi failed attempt is retracted before the retry ----
+    let pi_retry = concat!(
+        r#"{"type":"agent_start"}"#,
+        "\n",
+        r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#,
+        "\n",
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"旧思考"}}"#,
+        "\n",
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"错的答案"}}"#,
+        "\n",
+        r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"旧思考"},{"type":"text","text":"错的答案"}],"stopReason":"error","errorMessage":"overloaded"}}"#,
+        "\n",
+        r#"{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":200,"errorMessage":"overloaded"}"#,
+        "\n",
+        r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#,
+        "\n",
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"对的答案"}}"#,
+        "\n",
+        r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"对的答案"}],"stopReason":"stop"}}"#,
+        "\n",
+        r#"{"type":"auto_retry_end","success":true,"attempt":1}"#,
+        "\n",
+        r#"{"type":"agent_settled","aborted":false}"#,
+        "\n",
+    );
+    let retry = decode_chunked(StreamFormat::Pi, pi_retry, 5);
+    h.check_eq(
+        retry.text.as_str(),
+        "对的答案",
+        "pi failed attempt text is rolled back before retry",
+    );
+    h.check_eq(
+        retry.thinking.as_str(),
+        "",
+        "pi failed attempt thinking is rolled back",
+    );
+    h.check_eq(
+        retry.rollbacks,
+        vec![(12, 9)],
+        "pi rollback reports streamed attempt bytes",
+    );
+    h.check(
+        retry.activities.iter().any(|a| {
+            a.kind == ActivityKind::Error
+                && a.title == "模型错误"
+                && a.status == ActivityStatus::Failed
+                && a.detail == "overloaded"
+        }),
+        "pi error message_end produces an error activity",
+    );
+    h.check(
+        retry.activities.iter().any(|a| {
+            a.kind == ActivityKind::Notice
+                && a.title == "自动重试"
+                && a.status == ActivityStatus::Running
+                && a.detail.contains("1/3")
+                && a.detail.contains("overloaded")
+        }),
+        "pi auto retry start notice",
+    );
+    h.check(
+        retry.activities.iter().any(|a| {
+            a.kind == ActivityKind::Notice
+                && a.detail == "重试成功"
+                && a.status == ActivityStatus::Done
+        }),
+        "pi auto retry success notice",
+    );
+    h.check(
+        retry.logs.contains("模型错误：overloaded"),
+        "pi error is logged for stderr diagnostics",
+    );
+    h.check(
+        retry.phases.iter().any(|p| p == "等待自动重试…"),
+        "pi retry phase label",
+    );
+
+    // ---- DSH stream ----
+    let dsh_input = concat!(
+        r#"{"type":"session","sessionId":"s-1","cwd":"/tmp/w"}"#,
+        "\n",
+        r#"{"type":"status","phase":"turn_start","turn":1}"#,
+        "\n",
+        r#"{"type":"status","phase":"step_start","turn":1,"step":1}"#,
+        "\n",
+        r#"{"type":"thinking","text":"分析需求"}"#,
+        "\n",
+        r#"{"type":"text","text":"先看代码"}"#,
+        "\n",
+        r#"{"type":"tool_call","callId":"c1","tool":"read","input":{"path":"a.rs"}}"#,
+        "\n",
+        r#"{"type":"tool_result","callId":"c1","status":"error","result":"","error":{"code":"EACCES","message":"denied"}}"#,
+        "\n",
+        r#"{"type":"status","phase":"step_end","turn":1,"step":1}"#,
+        "\n",
+        r#"{"type":"text","text":"完成修改"}"#,
+        "\n",
+        r#"{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"completed"}}"#,
+        "\n",
+        r#"{"type":"final","sessionId":"s-1","reason":{"kind":"completed"},"text":"先看代码\n完成修改"}"#,
+        "\n",
+    );
+    let dsh = decode_chunked(StreamFormat::Dsh, dsh_input, 8);
+    h.check_eq(
+        dsh.text.as_str(),
+        "先看代码\n完成修改",
+        "dsh joins text blocks and final does not duplicate them",
+    );
+    h.check_eq(
+        dsh.thinking.as_str(),
+        "分析需求\n",
+        "dsh thinking block gets a trailing newline",
+    );
+    h.check(dsh.rollbacks.is_empty(), "dsh emits only committed content");
+    h.check_eq(
+        dsh.activities.len(),
+        2,
+        "dsh tool call and result become activities",
+    );
+    h.check(
+        dsh.activities[0].id == "c1"
+            && dsh.activities[0].title == "工具 · read"
+            && dsh.activities[0].status == ActivityStatus::Running
+            && dsh.activities[0].detail.contains("a.rs"),
+        "dsh tool_call activity",
+    );
+    h.check(
+        dsh.activities[1].id == "c1"
+            && dsh.activities[1].title == "工具 · read"
+            && dsh.activities[1].status == ActivityStatus::Failed
+            && dsh.activities[1].detail.contains("EACCES"),
+        "dsh failed tool_result keeps tool name and error detail",
+    );
+    h.check(
+        dsh.phases.iter().any(|p| p == "第 1 轮 · 开始"),
+        "dsh turn start phase",
+    );
+    h.check(
+        dsh.phases.iter().any(|p| p == "调用工具 read…"),
+        "dsh tool phase",
+    );
+    h.check(
+        dsh.phases.iter().any(|p| p == "回合完成"),
+        "dsh turn end phase",
+    );
+    h.check(dsh.phases.iter().any(|p| p == "已完成"), "dsh final phase");
+
+    let dsh_err = concat!(
+        r#"{"type":"status","phase":"turn_end","turn":2,"reason":{"kind":"error","error":{"code":"E_RATE","message":"rate limited"}}}"#,
+        "\n",
+        r#"{"type":"final","sessionId":"s-1","reason":{"kind":"error","error":{"code":"E_RATE","message":"rate limited"}},"text":""}"#,
+        "\n",
+    );
+    let de = decode_chunked(StreamFormat::Dsh, dsh_err, 5);
+    h.check(
+        de.activities.iter().any(|a| {
+            a.kind == ActivityKind::Error
+                && a.detail.contains("E_RATE")
+                && a.detail.contains("rate limited")
+        }),
+        "dsh turn error activity carries code and message",
+    );
+    h.check(
+        de.phases.iter().any(|p| p == "回合失败"),
+        "dsh turn error phase",
+    );
+    h.check(
+        !de.activities.iter().any(|a| a.id == "error-final"),
+        "dsh error final does not duplicate the turn error",
+    );
+
+    // ---- Qoder stream-json ----
+    let qoder_input = concat!(
+        r#"{"type":"system","subtype":"init","model":"qwen3"}"#,
+        "\n",
+        r#"{"type":"stream_event","event":{"type":"message_start"}}"#,
+        "\n",
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"想一下"}}}"#,
+        "\n",
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}}"#,
+        "\n",
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"世界"}}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"想一下"},{"type":"text","text":"你好世界"},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"a.txt"}}]}}"#,
+        "\n",
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-1","content":"body text","is_error":false}]}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"最终结果"}]}}"#,
+        "\n",
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"最终结果"}"#,
+        "\n",
+    );
+    let qoder = decode_chunked(StreamFormat::Qoder, qoder_input, 6);
+    h.check_eq(
+        qoder.text.as_str(),
+        "你好世界\n最终结果",
+        "qoder merges streamed deltas with committed blocks",
+    );
+    h.check_eq(
+        qoder.thinking.as_str(),
+        "想一下",
+        "qoder thinking delta is not duplicated by the envelope",
+    );
+    h.check(
+        qoder.rollbacks.is_empty(),
+        "qoder committed stream needs no rollback",
+    );
+    h.check_eq(
+        qoder.activities.len(),
+        2,
+        "qoder tool use and result become activities",
+    );
+    h.check(
+        qoder.activities[0].id == "tu-1"
+            && qoder.activities[0].title == "工具 · Read"
+            && qoder.activities[0].status == ActivityStatus::Running
+            && qoder.activities[0].detail.contains("a.txt"),
+        "qoder tool_use activity",
+    );
+    h.check(
+        qoder.activities[1].id == "tu-1"
+            && qoder.activities[1].title == "工具 · Read"
+            && qoder.activities[1].status == ActivityStatus::Done
+            && qoder.activities[1].detail == "body text",
+        "qoder tool_result keeps the tool name by id",
+    );
+    h.check(
+        qoder.phases.iter().any(|p| p == "会话已初始化 · qwen3"),
+        "qoder init phase carries the model",
+    );
+    h.check(
+        qoder.phases.iter().any(|p| p == "已完成"),
+        "qoder result phase",
+    );
+
+    let qoder_rollback = concat!(
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"草稿"}}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"定稿"}]}}"#,
+        "\n",
+    );
+    let qr = decode_chunked(StreamFormat::Qoder, qoder_rollback, 3);
+    h.check_eq(
+        qr.text.as_str(),
+        "定稿",
+        "qoder mismatched envelope rolls back streamed deltas",
+    );
+    h.check_eq(
+        qr.rollbacks,
+        vec![(6, 0)],
+        "qoder rollback reports streamed text bytes",
+    );
+
+    let orphan = decode_chunked(
+        StreamFormat::Qoder,
+        r#"{"type":"tool_result","is_error":true,"content":"boom"}"#,
+        100,
+    );
+    h.check(
+        orphan.activities.len() == 1
+            && orphan.activities[0].id == "result-1"
+            && orphan.activities[0].status == ActivityStatus::Failed
+            && orphan.activities[0].detail == "boom",
+        "qoder orphan tool_result is kept as its own entry",
+    );
+
+    // ---- Overlong JSONL line is skipped with a diagnostic note ----
+    let huge = format!(
+        "{{\"type\":\"text\",\"text\":\"{}\"}}\n{{\"type\":\"text\",\"text\":\"恢复\"}}\n",
+        "a".repeat(crate::stream::MAX_LINE_BYTES + 16)
+    );
+    let over = decode_chunked(StreamFormat::Dsh, &huge, 8192);
+    h.check_eq(
+        over.text.as_str(),
+        "恢复",
+        "overlong json line is skipped and the stream recovers",
+    );
+    h.check(
+        over.logs.contains("跳过超长的输出行"),
+        "overlong line emits a diagnostic note",
+    );
+}
+
+/// 自检项目扫描、diff、基线捕获与刷新。
+/// Checks project scanning, diffing, baseline capture and refresh.
+fn test_project(h: &mut Harness) {
+    let root = h.root.join("workspace");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::create_dir_all(root.join("empty_dir")).unwrap();
+    fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        "fn main() {\n    println!(\"hi\");\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn a() {}\npub fn b() {}\npub fn c() {}\npub fn d() {}\n",
+    )
+    .unwrap();
+    fs::write(root.join("docs/readme.md"), "hello\n").unwrap();
+    fs::write(root.join("old.txt"), "line1\nline2\nline3\n").unwrap();
+    fs::write(root.join("node_modules/pkg/index.js"), "ignored\n").unwrap();
+    fs::write(root.join(".git/config"), "ignored\n").unwrap();
+    fs::write(root.join(".DS_Store"), "x").unwrap();
+    fs::write(root.join(".env"), "SECRET=abc\n").unwrap();
+    fs::write(root.join("data.bin"), [0u8, 1, 2, 3]).unwrap();
+
+    let cap = project::capture(&root);
+    h.check(cap.error.is_none(), "capture reads the workspace");
+    let paths: Vec<&str> = cap.tree.iter().map(|node| node.path.as_str()).collect();
+    h.check(
+        !paths
+            .iter()
+            .any(|p| p.starts_with("node_modules") || p.starts_with(".git")),
+        "scan skips ignored directories",
+    );
+    h.check(
+        !paths.iter().any(|p| p.ends_with(".DS_Store")),
+        "scan skips ignored files",
+    );
+    h.check(
+        paths.contains(&"src/main.rs") && paths.contains(&"empty_dir"),
+        "scan keeps files and empty directories",
+    );
+    h.check_eq(
+        cap.tree.first().map(|node| node.path.as_str()),
+        Some("docs"),
+        "tree lists directories first, sorted",
+    );
+    let src_ix = cap.tree.iter().position(|node| node.path == "src").unwrap();
+    let lib_ix = cap
+        .tree
+        .iter()
+        .position(|node| node.path == "src/lib.rs")
+        .unwrap();
+    h.check(
+        cap.tree[src_ix].is_dir && lib_ix == src_ix + 1 && cap.tree[lib_ix].depth == 1,
+        "tree is preorder with nested depth",
+    );
+    h.check(
+        cap.baseline
+            .files
+            .get(".env")
+            .map(|f| f.text.is_none())
+            .unwrap_or(false),
+        "secret-looking file content is not captured",
+    );
+    h.check(
+        cap.baseline.files.contains_key(".env"),
+        "secret-looking file still has metadata in the baseline",
+    );
+    h.check(
+        cap.baseline
+            .files
+            .get("data.bin")
+            .map(|f| f.text.is_none())
+            .unwrap_or(false),
+        "binary file content is not captured",
+    );
+    h.check_eq(
+        cap.baseline
+            .files
+            .get("src/main.rs")
+            .and_then(|f| f.text.clone()),
+        Some("fn main() {\n    println!(\"hi\");\n}\n".to_string()),
+        "text baseline captured for a source file",
+    );
+
+    let mut collapsed = HashSet::new();
+    collapsed.insert("src".to_string());
+    let view = project::tree_view(&cap.tree, &collapsed);
+    let visible: Vec<&str> = view.iter().map(|&i| cap.tree[i].path.as_str()).collect();
+    h.check(
+        visible.contains(&"src") && !visible.contains(&"src/main.rs"),
+        "collapsed dir hides its children in tree_view",
+    );
+    h.check(
+        visible.contains(&"docs/readme.md"),
+        "other dirs remain visible",
+    );
+    let all = project::tree_view(&cap.tree, &HashSet::new());
+    h.check_eq(
+        all.len(),
+        cap.tree.len(),
+        "no collapsed dirs shows the whole tree",
+    );
+
+    // ---- diff_texts ----
+    let d = project::diff_texts(
+        "a\nb\nc\nd\ne\n",
+        "a\nB\nc\nd\ne\nf\n",
+        project::MAX_DIFF_LINES,
+    );
+    h.check_eq((d.adds, d.dels), (2, 1), "diff counts adds and dels");
+    h.check_eq(
+        d.lines.first().map(|l| l.text.as_str()),
+        Some("@@ -1,5 +1,6 @@"),
+        "diff hunk header",
+    );
+    let body: Vec<(DiffLineKind, &str)> = d.lines[1..]
+        .iter()
+        .map(|l| (l.kind, l.text.as_str()))
+        .collect();
+    h.check_eq(
+        body,
+        vec![
+            (DiffLineKind::Context, "a"),
+            (DiffLineKind::Delete, "b"),
+            (DiffLineKind::Add, "B"),
+            (DiffLineKind::Context, "c"),
+            (DiffLineKind::Context, "d"),
+            (DiffLineKind::Context, "e"),
+            (DiffLineKind::Add, "f"),
+        ],
+        "diff body lists context, delete and add lines",
+    );
+    h.check_eq(
+        (
+            d.lines[2].old_no,
+            d.lines[2].new_no,
+            d.lines[3].old_no,
+            d.lines[3].new_no,
+        ),
+        (Some(2), None, None, Some(2)),
+        "diff line numbers follow the hunk",
+    );
+
+    let ins = project::diff_texts("", "x\ny\n", project::MAX_DIFF_LINES);
+    h.check_eq(
+        (ins.adds, ins.dels),
+        (2, 0),
+        "new-file diff counts all lines as adds",
+    );
+    h.check_eq(
+        ins.lines.first().map(|l| l.text.as_str()),
+        Some("@@ -0,0 +1,2 @@"),
+        "new-file hunk starts at -0,0",
+    );
+
+    let many: String = (0..100).map(|i| format!("line {i}\n")).collect();
+    let clipped = project::diff_texts("", &many, 10);
+    h.check(
+        clipped.truncated && clipped.lines.len() == 10,
+        "diff display is clipped to the line cap",
+    );
+    h.check_eq(
+        clipped.adds,
+        100,
+        "clipped diff still counts every added line",
+    );
+
+    let big_old: String = (0..800).map(|i| format!("old-{i}\n")).collect();
+    let big_new: String = (0..800).map(|i| format!("new-{i}\n")).collect();
+    let coarse = project::diff_texts(&big_old, &big_new, project::MAX_DIFF_LINES);
+    h.check_eq(
+        coarse.note.as_deref(),
+        Some("文件差异过大，已按整段替换生成 diff"),
+        "oversized lcs falls back to a coarse diff",
+    );
+    h.check_eq(
+        (coarse.adds, coarse.dels),
+        (800, 800),
+        "coarse diff counts the whole-file replace",
+    );
+    h.check_eq(
+        coarse.lines.first().map(|l| l.text.as_str()),
+        Some("@@ -1,800 +1,800 @@"),
+        "coarse diff hunk header",
+    );
+
+    // ---- refresh ranking, default and manual selection ----
+    fs::write(
+        root.join("src/main.rs"),
+        "fn main() {\n    println!(\"hello\");\n    // note\n}\n",
+    )
+    .unwrap();
+    fs::remove_file(root.join("docs/readme.md")).unwrap();
+    fs::write(root.join("notes.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    // Metadata-only touch with identical text must not be reported.
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn a() {}\npub fn b() {}\npub fn c() {}\npub fn d() {}\n",
+    )
+    .unwrap();
+    fs::write(root.join(".env"), "SECRET=changed\n").unwrap();
+    fs::write(root.join("data.bin"), [0u8, 1, 2, 3, 4]).unwrap();
+
+    let refreshed = project::refresh(&root, &cap.baseline, None);
+    h.check(refreshed.error.is_none(), "refresh succeeds");
+    let order: Vec<(&str, ChangeKind, u32, u32)> = refreshed
+        .changes
+        .iter()
+        .map(|c| (c.path.as_str(), c.kind, c.adds, c.dels))
+        .collect();
+    h.check_eq(
+        order,
+        vec![
+            ("notes.txt", ChangeKind::Added, 4, 0),
+            ("src/main.rs", ChangeKind::Modified, 2, 1),
+            ("docs/readme.md", ChangeKind::Deleted, 0, 1),
+            (".env", ChangeKind::Modified, 0, 0),
+            ("data.bin", ChangeKind::Modified, 0, 0),
+        ],
+        "changes are ranked by churn, kind, then path",
+    );
+    let display = refreshed.display.as_ref().expect("default diff present");
+    h.check_eq(
+        display.path.as_str(),
+        "notes.txt",
+        "default diff shows the top-ranked file",
+    );
+    h.check_eq(
+        display
+            .diff
+            .lines
+            .iter()
+            .filter(|l| l.kind == DiffLineKind::Add)
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["one", "two", "three", "four"],
+        "default diff lists the added content",
+    );
+
+    let manual = project::refresh(&root, &cap.baseline, Some("src/main.rs"));
+    let manual_display = manual.display.as_ref().expect("manual diff present");
+    h.check_eq(
+        manual_display.path.as_str(),
+        "src/main.rs",
+        "manual selection overrides the ranking",
+    );
+    h.check_eq(
+        (manual_display.diff.adds, manual_display.diff.dels),
+        (2, 1),
+        "manual diff counts",
+    );
+    h.check_eq(
+        manual_display.diff.lines.first().map(|l| l.text.as_str()),
+        Some("@@ -1,3 +1,4 @@"),
+        "manual diff hunk header",
+    );
+
+    let unchanged = project::refresh(&root, &cap.baseline, Some("src/lib.rs"));
+    h.check(
+        unchanged.selected_missing,
+        "unchanged selection reports selected_missing",
+    );
+    let unchanged_display = unchanged
+        .display
+        .as_ref()
+        .expect("unchanged file still has a view");
+    h.check_eq(
+        unchanged_display.path.as_str(),
+        "src/lib.rs",
+        "unchanged selection keeps showing that file",
+    );
+    h.check_eq(
+        unchanged_display.kind,
+        None,
+        "unchanged file reports no change kind",
+    );
+    h.check_eq(
+        unchanged_display.diff.note.as_deref(),
+        Some("该文件相对任务基线无变化"),
+        "unchanged file gives a clear note",
+    );
+
+    let view_added = project::file_view(&root, &cap.baseline, "notes.txt");
+    h.check_eq(
+        view_added.kind,
+        Some(ChangeKind::Added),
+        "file_view detects added file",
+    );
+    h.check_eq(
+        (view_added.diff.adds, view_added.diff.dels),
+        (4, 0),
+        "file_view counts added lines",
+    );
+
+    let del_change = refreshed
+        .changes
+        .iter()
+        .find(|c| c.path == "docs/readme.md")
+        .expect("deleted change");
+    let del_diff = project::change_diff(&root, &cap.baseline, del_change);
+    h.check_eq(
+        (del_diff.adds, del_diff.dels),
+        (0, 1),
+        "deleted file diff counts",
+    );
+    h.check(
+        del_diff
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Delete && l.text == "hello"),
+        "deleted file diff shows the removed line",
+    );
+
+    let env_change = refreshed
+        .changes
+        .iter()
+        .find(|c| c.path == ".env")
+        .expect("env change");
+    let env_diff = project::change_diff(&root, &cap.baseline, env_change);
+    h.check(
+        env_diff.note.is_some() && env_diff.lines.is_empty(),
+        "secret file diff gives a note without content",
+    );
+    let bin_change = refreshed
+        .changes
+        .iter()
+        .find(|c| c.path == "data.bin")
+        .expect("bin change");
+    let bin_diff = project::change_diff(&root, &cap.baseline, bin_change);
+    h.check(bin_diff.note.is_some(), "binary file diff gives a note");
+
+    let bad = project::scan(&root.join("no-such-dir"));
+    h.check(
+        bad.error.is_some() && bad.tree.is_empty(),
+        "scan reports a missing root",
+    );
+
+    // Full file record: tree display caps must not hide any changed file.
+    let bulk = root.join("bulk");
+    fs::create_dir_all(&bulk).unwrap();
+    let bulk_count = project::MAX_TREE_NODES + 20;
+    for i in 0..bulk_count {
+        fs::write(bulk.join(format!("file-{i:04}.txt")), "line\n").unwrap();
+    }
+    let deep_rel = "deep/1/2/3/4/5/6/7/8/9/deep.txt";
+    let deep_abs = root.join(deep_rel);
+    fs::create_dir_all(deep_abs.parent().unwrap()).unwrap();
+    fs::write(&deep_abs, "deep\n").unwrap();
+
+    let full = project::refresh(&root, &cap.baseline, None);
+    h.check(
+        full.error.is_none() && !full.scan_truncated,
+        "full refresh succeeds without scan truncation",
+    );
+    h.check(full.tree_truncated, "displayed tree is still capped");
+    let plain = project::scan(&root);
+    h.check(
+        plain
+            .tree
+            .iter()
+            .all(|node| node.depth < project::MAX_DEPTH),
+        "plain tree depth is still capped",
+    );
+    h.check_eq(
+        full.changes.len(),
+        refreshed.changes.len() + bulk_count + 1,
+        "every changed file is recorded beyond the old caps",
+    );
+    let tree_paths: HashSet<String> = full.tree.iter().map(|node| node.path.clone()).collect();
+    h.check(
+        full.changes.iter().any(|c| c.path == deep_rel) && tree_paths.contains(deep_rel),
+        "deep changed file is recorded and visible in the tree",
+    );
+    let last_bulk = format!("bulk/file-{:04}.txt", bulk_count - 1);
+    h.check(
+        full.changes.iter().any(|c| c.path == last_bulk) && tree_paths.contains(&last_bulk),
+        "changed file beyond the tree node cap is recorded and visible in the tree",
+    );
+}
+
+/// 自检文件内容读取与语法高亮。
+/// Checks file content reading and syntax highlighting.
+fn test_file_content_highlight(h: &mut Harness) {
+    let root = h.root.join("highlight");
+    fs::create_dir_all(&root).unwrap();
+
+    h.check_eq(
+        highlight::detect_language("src/main.rs"),
+        Language::Rust,
+        "detect Rust",
+    );
+    h.check_eq(
+        highlight::detect_language("app.tsx"),
+        Language::JavaScript,
+        "detect TSX",
+    );
+    h.check_eq(
+        highlight::detect_language("tools/run.py"),
+        Language::Python,
+        "detect Python",
+    );
+    h.check_eq(
+        highlight::detect_language("package.json"),
+        Language::Json,
+        "detect JSON",
+    );
+    h.check_eq(
+        highlight::detect_language("README.md"),
+        Language::Markdown,
+        "detect Markdown",
+    );
+    h.check_eq(
+        highlight::detect_language("notes.txt"),
+        Language::Plain,
+        "unknown extension is plain",
+    );
+
+    let rust_src = "fn greet(name: &str) {\n    println!(\"hi #{}\", 42); // note\n}";
+    let tokens = highlight::highlight("src/main.rs", rust_src);
+    h.check_eq(tokens.len(), 3, "highlighted lines match source lines");
+    h.check(
+        tokens[0]
+            .iter()
+            .any(|t| t.text == "fn" && t.kind == TokenKind::Keyword),
+        "Rust keyword is highlighted",
+    );
+    h.check(
+        tokens[0]
+            .iter()
+            .any(|t| t.text == "greet" && t.kind == TokenKind::Function),
+        "function name is highlighted",
+    );
+    h.check(
+        tokens[0]
+            .iter()
+            .any(|t| t.text == "str" && t.kind == TokenKind::Type),
+        "built-in type is highlighted",
+    );
+    h.check(
+        tokens[1]
+            .iter()
+            .any(|t| t.text == "println!" && t.kind == TokenKind::Macro),
+        "macro invocation is highlighted",
+    );
+    h.check(
+        tokens[1]
+            .iter()
+            .any(|t| t.text.contains("hi #") && t.kind == TokenKind::String),
+        "string literal is highlighted",
+    );
+    h.check(
+        tokens[1]
+            .iter()
+            .any(|t| t.text == "42" && t.kind == TokenKind::Number),
+        "number literal is highlighted",
+    );
+    h.check(
+        tokens[1]
+            .iter()
+            .any(|t| t.text.contains("note") && t.kind == TokenKind::Comment),
+        "line comment is highlighted",
+    );
+
+    // Multi-line block comments must keep their state across lines.
+    let mut state = highlight::LexState::default();
+    let block_a = highlight::tokenize_line("/* start", Language::Rust, &mut state);
+    let block_b = highlight::tokenize_line("   still comment", Language::Rust, &mut state);
+    let block_c = highlight::tokenize_line("end */ fn after()", Language::Rust, &mut state);
+    h.check(
+        block_a.iter().all(|t| t.kind == TokenKind::Comment),
+        "block comment opens",
+    );
+    h.check(
+        block_b.iter().all(|t| t.kind == TokenKind::Comment),
+        "block comment spans lines",
+    );
+    h.check(
+        block_c
+            .iter()
+            .any(|t| t.text == "fn" && t.kind == TokenKind::Keyword),
+        "block comment closes and resumes normal lexing",
+    );
+
+    let mut py_state = highlight::LexState::default();
+    let py_a = highlight::tokenize_line("\"\"\"doc", Language::Python, &mut py_state);
+    let py_b = highlight::tokenize_line("more doc\"\"\" def f():", Language::Python, &mut py_state);
+    h.check(
+        py_a.iter().all(|t| t.kind == TokenKind::String),
+        "Python triple-quote opens",
+    );
+    h.check(
+        py_b.iter()
+            .any(|t| t.text == "def" && t.kind == TokenKind::Keyword),
+        "Python triple-quote closes before code",
+    );
+
+    // File viewer works without a baseline (before the first task is sent).
+    fs::write(root.join("lib.rs"), rust_src).unwrap();
+    let view = project::read_file_content(&root, "lib.rs");
+    h.check_eq(
+        view.language,
+        Language::Rust,
+        "file viewer detects the opened language",
+    );
+    h.check_eq(
+        view.lines.len(),
+        3,
+        "file viewer returns one token row per line",
+    );
+    h.check_eq(view.total_lines, 3, "file viewer reports total line count");
+    h.check(view.note.is_none(), "normal file has no warning note");
+
+    fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+    let env = project::read_file_content(&root, ".env");
+    h.check(
+        env.note.is_some() && env.lines.is_empty(),
+        "secret file is not displayed",
+    );
+
+    fs::write(root.join("blob.bin"), [0u8, 1, 2, 0, 3]).unwrap();
+    let bin = project::read_file_content(&root, "blob.bin");
+    h.check(
+        bin.note.is_some() && bin.lines.is_empty(),
+        "binary file is not displayed",
+    );
+
+    let long: String = (0..project::MAX_CONTENT_LINES + 5)
+        .map(|i| format!("let x{i} = {i};\n"))
+        .collect::<String>()
+        .trim_end_matches('\n')
+        .to_string();
+    fs::write(root.join("long.rs"), &long).unwrap();
+    let clipped = project::read_file_content(&root, "long.rs");
+    h.check_eq(
+        clipped.lines.len(),
+        project::MAX_CONTENT_LINES,
+        "long file clipped to display cap",
+    );
+    h.check_eq(
+        clipped.total_lines,
+        project::MAX_CONTENT_LINES + 5,
+        "long file reports real line count",
+    );
+    h.check(clipped.note.is_some(), "long file shows truncation note");
+
+    fs::write(root.join("wide.rs"), format!("//{}\n", "x".repeat(38))).unwrap();
+    let wide = project::read_file_content(&root, "wide.rs");
+    h.check_eq(
+        wide.display_width(),
+        project::CONTENT_GUTTER_PX + 40.0 * project::CONTENT_CHAR_PX + 16.0,
+        "horizontal scroll width follows the longest line",
+    );
+    fs::write(root.join("cjk.rs"), "// 中文注释\n").unwrap();
+    let cjk = project::read_file_content(&root, "cjk.rs");
+    h.check(
+        cjk.display_width() > project::CONTENT_GUTTER_PX + 8.0 * project::CONTENT_CHAR_PX,
+        "CJK characters reserve double width for horizontal scrolling",
+    );
+}
+
+/// 自检结构化流运行的端到端流程。
+/// Checks structured-stream runs end to end.
+fn test_structured_runs(h: &mut Harness) {
+    let dir = h.root.join("fake-structured");
+    fs::create_dir_all(&dir).unwrap();
+
+    let pi_script = write_executable(
+        &dir,
+        "fake-pi-json",
+        r#"#!/bin/sh
+cat <<'JSON'
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"role":"assistant","content":[]}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"先读文件，"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"再回答"}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"第一版"}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"先读文件，再回答"},{"type":"text","text":"第一版"}],"stopReason":"error","errorMessage":"overloaded"}}
+{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":100,"errorMessage":"overloaded"}
+{"type":"message_start","message":{"role":"assistant","content":[]}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"最终"}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"回答"}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"最终回答"}],"stopReason":"stop"}}
+{"type":"tool_execution_start","toolCallId":"call-1","toolName":"read","args":{"path":"src/main.rs"}}
+{"type":"tool_execution_end","toolCallId":"call-1","toolName":"read","result":{"content":[{"type":"text","text":"fn main() {}"}]},"isError":false,"durationMs":1200}
+{"type":"auto_retry_end","success":true,"attempt":1}
+{"type":"agent_settled","aborted":false}
+JSON
+"#,
+    );
+
+    let log = dir.join("pi-json.log");
+    let bot = base_bot(Provider::Pi, &pi_script, &dir, &log, "normal");
+    let inv = runner::build_invocation(&bot).expect("pi json build");
+    h.check(
+        inv.stream == StreamFormat::Pi,
+        "pi invocation selects the structured pump",
+    );
+    let (rx, _control) = runner::spawn_run(&inv, "检查项目").expect("pi json spawn");
+    let collected = collect_run(spawn_collector(rx), Duration::from_secs(10));
+    h.check(
+        collected.finished && collected.finished_last,
+        "pi json run finishes cleanly",
+    );
+    h.check_eq(collected.code, Some(0), "pi json exit code 0");
+    h.check_eq(
+        collected.stdout.as_str(),
+        "最终回答",
+        "pi json answer retracts the failed attempt",
+    );
+    h.check_eq(
+        collected.thinking.as_str(),
+        "",
+        "pi json thinking retracts the failed attempt",
+    );
+    h.check_eq(
+        collected.rollbacks,
+        vec![(9, 24)],
+        "pi json rollback carries streamed byte counts",
+    );
+    h.check(
+        collected.stderr.contains("模型错误：overloaded"),
+        "pi json error log is routed to stderr",
+    );
+    h.check_eq(
+        collected.activities.len(),
+        5,
+        "pi json forwards tool and retry activities",
+    );
+    h.check(
+        collected
+            .activities
+            .iter()
+            .any(|a| a.kind == ActivityKind::Error && a.detail == "overloaded"),
+        "pi json model error activity",
+    );
+    h.check(
+        collected.activities.iter().any(|a| {
+            a.kind == ActivityKind::Tool
+                && a.status == ActivityStatus::Done
+                && a.detail.contains("1.2s")
+        }),
+        "pi json tool result activity",
+    );
+    h.check(
+        collected.phases.iter().any(|p| p == "等待自动重试…"),
+        "pi json retry phase forwarded",
+    );
+
+    let dsh_script = write_executable(
+        &dir,
+        "fake-dsh-json",
+        r#"#!/bin/sh
+cat > /dev/null
+cat <<'JSON'
+{"type":"session","sessionId":"s-1","cwd":"/tmp/w"}
+{"type":"status","phase":"turn_start","turn":1}
+{"type":"status","phase":"step_start","turn":1,"step":1}
+{"type":"thinking","text":"分析需求"}
+{"type":"text","text":"先看代码"}
+{"type":"tool_call","callId":"c1","tool":"read","input":{"path":"a.rs"}}
+{"type":"tool_result","callId":"c1","status":"completed","result":"file body"}
+{"type":"text","text":"完成修改"}
+{"type":"status","phase":"step_end","turn":1,"step":1}
+{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"completed"}}
+{"type":"final","sessionId":"s-1","reason":{"kind":"completed"},"text":"先看代码\n完成修改"}
+JSON
+"#,
+    );
+    let log = dir.join("dsh-json.log");
+    let bot = base_bot(Provider::Dsh, &dsh_script, &dir, &log, "normal");
+    let inv = runner::build_invocation(&bot).expect("dsh json build");
+    let (rx, _control) = runner::spawn_run(&inv, "改一下").expect("dsh json spawn");
+    let collected = collect_run(spawn_collector(rx), Duration::from_secs(10));
+    h.check(
+        collected.finished && collected.finished_last,
+        "dsh json run finishes cleanly",
+    );
+    h.check_eq(
+        collected.stdout.as_str(),
+        "先看代码\n完成修改",
+        "dsh json streams committed text only",
+    );
+    h.check_eq(
+        collected.thinking.as_str(),
+        "分析需求\n",
+        "dsh json forwards thinking",
+    );
+    h.check(collected.rollbacks.is_empty(), "dsh json never rolls back");
+    h.check_eq(collected.activities.len(), 2, "dsh json activities");
+    h.check(
+        collected.activities[1].title == "工具 · read"
+            && collected.activities[1].status == ActivityStatus::Done
+            && collected.activities[1].detail == "file body",
+        "dsh json tool result completes by call id",
+    );
+    h.check(
+        collected.phases.iter().any(|p| p == "回合完成"),
+        "dsh json turn phase forwarded",
+    );
+
+    let qoder_script = write_executable(
+        &dir,
+        "fake-qoder-json",
+        r#"#!/bin/sh
+cat <<'JSON'
+{"type":"system","subtype":"init","model":"qwen3"}
+{"type":"stream_event","event":{"type":"message_start"}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"想一下"}}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"世界"}}}
+{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"想一下"},{"type":"text","text":"你好世界"},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"a.txt"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-1","content":"body text","is_error":false}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"最终结果"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"最终结果"}
+JSON
+"#,
+    );
+    let log = dir.join("qoder-json.log");
+    let bot = base_bot(Provider::Qoder, &qoder_script, &dir, &log, "normal");
+    let inv = runner::build_invocation(&bot).expect("qoder json build");
+    let (rx, _control) = runner::spawn_run(&inv, "跑一下").expect("qoder json spawn");
+    let collected = collect_run(spawn_collector(rx), Duration::from_secs(10));
+    h.check(
+        collected.finished && collected.finished_last,
+        "qoder json run finishes cleanly",
+    );
+    h.check_eq(
+        collected.stdout.as_str(),
+        "你好世界\n最终结果",
+        "qoder json merges deltas and final result",
+    );
+    h.check_eq(
+        collected.thinking.as_str(),
+        "想一下",
+        "qoder json forwards thinking",
+    );
+    h.check_eq(collected.activities.len(), 2, "qoder json activities");
+    h.check(
+        collected.activities.iter().any(|a| {
+            a.title == "工具 · Read" && a.status == ActivityStatus::Done && a.detail == "body text"
+        }),
+        "qoder json tool result completes by id",
+    );
+    h.check(
+        collected.phases.iter().any(|p| p == "会话已初始化 · qwen3"),
+        "qoder json init phase forwarded",
+    );
+}
+
+/// 自检 SSH 远程运行的端到端流程。
+/// Checks an SSH remote run end to end.
+fn test_remote_run(h: &mut Harness) {
+    let dir = h.root.join("remote-run");
+    let work = dir.join("remote work");
+    fs::create_dir_all(&work).unwrap();
+    let cli = write_executable(
+        &work,
+        "fake-remote-cli",
+        "#!/bin/sh\nprintf 'cwd=%s|foo=%s|args=%s\\n' \"$(pwd)\" \"${FOO:-unset}\" \"$*\"\n",
+    );
+    let fake_ssh = write_executable(
+        &dir,
+        "fake-ssh",
+        "#!/bin/sh\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
+    );
+    let inv = Invocation {
+        program: fake_ssh,
+        args: vec!["-T".to_string(), "deploy@example.com".to_string()],
+        prompt_arg: false,
+        stdin_prompt: false,
+        cwd: dir.clone(),
+        envs: vec![],
+        stream: StreamFormat::Plain,
+        remote: Some(runner::RemoteSpec {
+            cwd: work.display().to_string(),
+            argv: vec![cli.display().to_string(), "--flag".to_string()],
+            envs: vec![("FOO".to_string(), "bar baz".to_string())],
+            prompt_arg: true,
+        }),
+    };
+    let (rx, _control) = runner::spawn_run(&inv, "it's remote").expect("remote spawn");
+    let collected = collect_run(spawn_collector(rx), Duration::from_secs(10));
+    let expected = format!(
+        "cwd={}|foo=bar baz|args=--flag it's remote\n",
+        work.display()
+    );
+    h.check(
+        collected.finished && collected.code == Some(0),
+        "remote run finishes cleanly through ssh",
+    );
+    h.check_eq(
+        collected.stdout.trim_end(),
+        expected.trim_end(),
+        "remote command runs in remote cwd with env and prompt",
+    );
+    h.check_eq(
+        collected.stderr.as_str(),
+        "",
+        "remote run writes no ssh stderr",
+    );
+}
+
+/// 自检工作区路径覆盖的处理。
+/// Checks workspace override handling.
+fn test_workspace_override(h: &mut Harness) {
+    let default_dir = h.root.join("ws-default");
+    let chosen_dir = h.root.join("ws-chosen");
+    fs::create_dir_all(&default_dir).unwrap();
+    fs::create_dir_all(&chosen_dir).unwrap();
+    let mut bot = BotConfig::default_for(Provider::Dsh);
+    bot.cwd = default_dir.display().to_string();
+    h.check_eq(
+        crate::workspace_dir_for(&bot, None, &config::default_cwd()),
+        default_dir,
+        "bot configured cwd is used without a manual override",
+    );
+    h.check_eq(
+        crate::workspace_dir_for(&bot, Some(&chosen_dir), &config::default_cwd()),
+        chosen_dir.clone(),
+        "manually chosen directory overrides the bot cwd",
+    );
+    bot.cwd = chosen_dir.display().to_string();
+    let invocation = runner::build_invocation(&bot).expect("chosen workspace invocation");
+    h.check_eq(
+        invocation.cwd,
+        chosen_dir,
+        "CLI invocation runs inside the manually chosen workspace",
+    );
+}
+
+/// 自检设置的读取、保存与回退。
+/// Checks global settings load, save and fallback.
+fn test_global_settings(h: &mut Harness) {
+    // ---- env merge: global first, bot's own value wins on duplicates ----
+    h.check_eq(
+        runner::merge_env("A=1; B=2", "B=9; C=3").ok(),
+        Some("A=1; B=9; C=3".to_string()),
+        "merge_env overlays bot env on global env",
+    );
+    h.check_eq(
+        runner::merge_env("", "X=1").ok(),
+        Some("X=1".to_string()),
+        "merge_env keeps bot env when no globals are set",
+    );
+    h.check(
+        runner::merge_env("1BAD=x", "").is_err(),
+        "merge_env rejects invalid global keys",
+    );
+    h.check(
+        runner::merge_env("", "JUSTKEY").is_err(),
+        "merge_env rejects invalid bot env",
+    );
+
+    let project_dir = h.root.join("global-project");
+    fs::create_dir_all(&project_dir).unwrap();
+    let global = config::GlobalFile {
+        version: config::GLOBAL_VERSION,
+        default_cwd: project_dir.display().to_string(),
+        global_env: "GLOBAL_ONLY=1; SHARED=global".to_string(),
+        ..config::GlobalFile::default()
+    };
+
+    // ---- empty cwd follows 设置; explicit cwd stays bound to the bot ----
+    let follower = BotConfig::default_for(Provider::Pi);
+    h.check(
+        follower.cwd.is_empty(),
+        "new bots leave cwd empty to follow 设置",
+    );
+    let effective = runner::effective_bot(&follower, &global).expect("effective follower");
+    h.check_eq(
+        effective.cwd.as_str(),
+        global.default_cwd.as_str(),
+        "empty cwd resolves to the global default directory",
+    );
+    h.check(
+        effective.env.contains("GLOBAL_ONLY=1") && effective.env.contains("SHARED=global"),
+        "global env vars apply to bots without their own env",
+    );
+    h.check_eq(
+        crate::workspace_dir_for(&follower, None, &global.default_cwd),
+        project_dir,
+        "project pane resolves an empty bot cwd to the global default directory",
+    );
+
+    let mut bound = BotConfig::default_for(Provider::Dsh);
+    bound.cwd = h.root.display().to_string();
+    bound.env = "SHARED=bot; BOT_ONLY=2".to_string();
+    let effective = runner::effective_bot(&bound, &global).expect("effective bound");
+    h.check_eq(
+        effective.cwd,
+        h.root.display().to_string(),
+        "explicit bot cwd is not replaced by the global default directory",
+    );
+    h.check_eq(
+        effective.env.as_str(),
+        "GLOBAL_ONLY=1; SHARED=bot; BOT_ONLY=2",
+        "bot env overrides global env with the same key",
+    );
+    h.check(
+        !bound.env.contains("GLOBAL_ONLY") && bound.env == "SHARED=bot; BOT_ONLY=2",
+        "effective_bot never mutates the stored bot config",
+    );
+    let explicit = runner::effective_bot(&bound, &config::GlobalFile::default())
+        .expect("effective with defaults");
+    h.check(
+        explicit.env == bound.env,
+        "default 设置 leaves bots without global env untouched",
+    );
+
+    // ---- validate_global ----
+    h.check(
+        runner::validate_global(&global).is_ok(),
+        "valid 设置 passes validation",
+    );
+    h.check(
+        runner::validate_global(&config::GlobalFile {
+            default_cwd: h.root.join("missing-dir").display().to_string(),
+            ..global.clone()
+        })
+        .is_err(),
+        "validate_global rejects a missing default directory",
+    );
+    h.check(
+        runner::validate_global(&config::GlobalFile {
+            default_cwd: "   ".to_string(),
+            ..global.clone()
+        })
+        .is_err(),
+        "validate_global rejects an empty default directory",
+    );
+    h.check(
+        runner::validate_global(&config::GlobalFile {
+            global_env: "NOT VALID".to_string(),
+            ..global.clone()
+        })
+        .is_err(),
+        "validate_global rejects malformed global env",
+    );
+
+    // ---- load / save global.json ----
+    let store = h.root.join("global-store");
+    h.check_eq(
+        config::load_global(&store),
+        config::GlobalFile::default(),
+        "missing global.json falls back to defaults",
+    );
+    config::save_global(&store, &global).unwrap();
+    h.check_eq(
+        config::load_global(&store),
+        global,
+        "global.json round-trips",
+    );
+    h.check_eq(
+        fs::metadata(store.join("global.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "global.json mode is 0600",
+    );
+    h.check_eq(
+        fs::metadata(&store).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "global config dir mode is 0700",
+    );
+    fs::write(store.join("global.json"), "{broken").unwrap();
+    h.check_eq(
+        config::load_global(&store),
+        config::GlobalFile::default(),
+        "corrupt global.json falls back to defaults",
+    );
+
+    // ---- notification (自我对话) rules: validate, normalize, render ----
+    let mut from_bot = BotConfig::default_for(Provider::Pi);
+    from_bot.name = "甲".to_string();
+    let mut to_bot = BotConfig::default_for(Provider::Claude);
+    to_bot.name = "乙".to_string();
+    let mut leader = BotConfig::default_for(Provider::Leader);
+    leader.name = "组长".to_string();
+    let raw_rules = config::BotsFile {
+        version: 6,
+        bots: vec![from_bot.clone(), to_bot.clone(), leader.clone()],
+        groups: Vec::new(),
+        notify_rules: vec![
+            config::NotifyRule {
+                id: String::new(),
+                from_bot_id: from_bot.id.clone(),
+                to_bot_id: to_bot.id.clone(),
+                template: String::new(),
+                enabled: true,
+                stop_keyword: "  通过  ".to_string(),
+            },
+            config::NotifyRule {
+                id: "dup".to_string(),
+                from_bot_id: from_bot.id.clone(),
+                to_bot_id: to_bot.id.clone(),
+                template: "不应保留".to_string(),
+                enabled: true,
+                stop_keyword: String::new(),
+            },
+            config::NotifyRule {
+                id: "leader-edge".to_string(),
+                from_bot_id: from_bot.id.clone(),
+                to_bot_id: leader.id.clone(),
+                template: String::new(),
+                enabled: true,
+                stop_keyword: String::new(),
+            },
+            config::NotifyRule {
+                id: "back".to_string(),
+                from_bot_id: to_bot.id.clone(),
+                to_bot_id: from_bot.id.clone(),
+                template: "请 {from} 检查：{result}".to_string(),
+                enabled: false,
+                stop_keyword: "通过|done".to_string(),
+            },
+        ],
+        selected: 0,
+    };
+    let fixed = config::normalize(raw_rules);
+    h.check_eq(
+        fixed.version,
+        config::CONFIG_VERSION,
+        "v6 config upgrades to current version",
+    );
+    h.check_eq(
+        fixed.notify_rules.len(),
+        2,
+        "notify rules drop duplicates and Leader/self edges",
+    );
+    h.check_eq(
+        fixed.notify_rules[0].from_bot_id.as_str(),
+        from_bot.id.as_str(),
+        "notify rule keeps its source bot",
+    );
+    h.check(
+        !fixed.notify_rules[0].id.is_empty(),
+        "notify rule without id gets one",
+    );
+    h.check_eq(
+        fixed.notify_rules[0].template.as_str(),
+        config::default_notify_template().as_str(),
+        "empty notify template falls back to default wording",
+    );
+    h.check(
+        !fixed.notify_rules[1].enabled,
+        "notify rule keeps its disabled flag",
+    );
+    let rendered = config::render_notify_message(
+        &fixed.notify_rules[1].template,
+        "乙",
+        "甲",
+        "整理需求",
+        "已完成整理",
+        "完成 · 2s",
+    );
+    h.check_eq(
+        rendered.as_str(),
+        "请 乙 检查：已完成整理",
+        "notify template expands placeholders",
+    );
+    h.check(
+        config::render_notify_message("", "甲", "乙", "任务A", "答案B", "完成").contains("任务A"),
+        "default notify wording includes the task",
+    );
+    h.check_eq(
+        fixed.notify_rules[0].stop_keyword.as_str(),
+        "通过",
+        "notify stop keywords are trimmed by normalize",
+    );
+    h.check(
+        config::match_notify_stop("通过", "验收结论：未通过").is_none()
+            && config::match_notify_stop("通过", "验收结论：不通过").is_none()
+            && config::match_notify_stop("通过", "验收结论：无法通过").is_none(),
+        "notify stop keyword ignores negated mentions such as 未通过",
+    );
+    h.check_eq(
+        config::match_notify_stop("通过 | done", "验收结论：通过").as_deref(),
+        Some("通过"),
+        "notify stop keyword matches affirmative result",
+    );
+    h.check_eq(
+        config::notify_stop_keywords("通过 | done｜失败").len(),
+        3,
+        "notify stop keywords split on pipe variants",
+    );
+    h.check(
+        config::match_notify_stop("通过", "").is_none()
+            && config::match_notify_stop("", "通过").is_none(),
+        "empty stop keyword or empty result never stops",
+    );
+    let v7 = config::BotsFile {
+        version: 7,
+        bots: vec![from_bot.clone(), to_bot.clone()],
+        groups: Vec::new(),
+        notify_rules: vec![
+            config::NotifyRule {
+                id: "stop".to_string(),
+                from_bot_id: from_bot.id.clone(),
+                to_bot_id: to_bot.id.clone(),
+                template: String::new(),
+                enabled: false,
+                stop_keyword: "通过".to_string(),
+            },
+            config::NotifyRule {
+                id: "off".to_string(),
+                from_bot_id: to_bot.id.clone(),
+                to_bot_id: from_bot.id.clone(),
+                template: String::new(),
+                enabled: false,
+                stop_keyword: String::new(),
+            },
+        ],
+        selected: 0,
+    };
+    let repaired = config::normalize(v7);
+    h.check(
+        repaired.version == config::CONFIG_VERSION
+            && repaired.notify_rules[0].id == "stop"
+            && repaired.notify_rules[0].enabled,
+        "v7 auto-disabled stop rules are re-enabled by the v8 migration",
+    );
+    h.check(
+        repaired.notify_rules[1].id == "off" && !repaired.notify_rules[1].enabled,
+        "v7 plain disabled notify rules stay disabled after migration",
+    );
+}
+
+/// 自检分组、Leader、分组记录文件与删除。
+/// Checks groups, Leader bots, group transcript logs and deletion.
+fn test_groups(h: &mut Harness) {
+    let chat_root = h.root.join("chat-logs");
+    let groups = vec![config::Group {
+        id: "g1".to_string(),
+        name: "研发组".to_string(),
+        leader_id: "l1".to_string(),
+        created_at: 1,
+    }];
+    h.check(
+        config::validate_group_name("研发组", &groups).is_err(),
+        "duplicate group name is rejected",
+    );
+    h.check(
+        config::validate_group_name("  产品组  ", &groups).is_ok(),
+        "unique group name is accepted and trimmed",
+    );
+    h.check(
+        config::validate_group_name("../evil", &groups).is_err(),
+        "group name rejects path traversal",
+    );
+    h.check(
+        config::validate_group_name(".hidden", &groups).is_err(),
+        "group name rejects leading dot",
+    );
+    h.check(
+        config::validate_group_name("bad:name", &groups).is_err(),
+        "group name rejects illegal characters",
+    );
+
+    h.check_eq(
+        config::read_group_chat(&chat_root, "研发组").unwrap(),
+        (String::new(), false),
+        "reading a missing group transcript returns empty text",
+    );
+    config::append_group_chat(&chat_root, "研发组", "用户", "整理需求").unwrap();
+    config::append_group_chat(&chat_root, "研发组", "Pi 助手", "已整理").unwrap();
+    let md = chat_root.join("研发组.md");
+    let text = fs::read_to_string(&md).unwrap();
+    h.check_eq(
+        config::read_group_chat(&chat_root, "研发组").unwrap(),
+        (text.clone(), false),
+        "leader pane reads the full group transcript",
+    );
+    h.check(
+        config::read_group_chat(&chat_root, "../evil").is_err(),
+        "reading a group transcript rejects unsafe names",
+    );
+    h.check(
+        text.starts_with("# 研发组\n"),
+        "group transcript starts with group title",
+    );
+    h.check(
+        text.contains(" · 用户\n整理需求") && text.contains(" · Pi 助手\n已整理"),
+        "group transcript records both user and bot turns",
+    );
+    h.check_eq(
+        fs::metadata(&chat_root).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "group chat dir mode is 0700",
+    );
+    h.check_eq(
+        fs::metadata(&md).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "group transcript mode is 0600",
+    );
+    config::delete_group_chat(&chat_root, "研发组").unwrap();
+    h.check(!md.exists(), "deleting a group removes its transcript");
+    h.check_eq(
+        config::read_group_chat(&chat_root, "研发组").unwrap(),
+        (String::new(), false),
+        "deleted group transcript reads as empty",
+    );
+    config::delete_group_chat(&chat_root, "研发组").unwrap();
+    h.check(true, "deleting a missing group transcript is idempotent");
+
+    let big = "字".repeat(config::MAX_GROUP_CHAT_VIEW_CHARS + 100);
+    fs::write(chat_root.join("大组.md"), &big).unwrap();
+    let (shown, truncated) = config::read_group_chat(&chat_root, "大组").unwrap();
+    h.check(
+        truncated && shown.chars().count() == config::MAX_GROUP_CHAT_VIEW_CHARS,
+        "oversized transcript is capped for display",
+    );
+    fs::remove_file(chat_root.join("大组.md")).unwrap();
+
+    let leader = BotConfig::default_for(Provider::Leader);
+    let detection = runner::detect_bot(&leader);
+    h.check(
+        detection.found && detection.detail.contains("不连接 CLI"),
+        "leader detection reports record-only mode",
+    );
+    h.check(
+        runner::build_invocation(&leader).is_err(),
+        "leader never builds a CLI invocation",
+    );
+    h.check(
+        runner::validate_bot(&leader).is_err(),
+        "leader is rejected by CLI validation",
+    );
+
+    let mut file = config::default_state();
+    file.groups.push(config::Group {
+        id: "g1".to_string(),
+        name: "测试组".to_string(),
+        leader_id: String::new(),
+        created_at: 0,
+    });
+    let fixed = config::normalize(file);
+    h.check_eq(fixed.groups.len(), 1, "normalize keeps a valid group");
+    h.check_eq(
+        fixed.bots.len(),
+        1,
+        "normalize repairs a missing group leader",
+    );
+    h.check(
+        fixed.bots[0].provider.is_leader() && fixed.groups[0].leader_id == fixed.bots[0].id,
+        "repaired leader link points to the new leader bot",
+    );
+    h.check_eq(
+        fixed.bots[0].group_id.as_str(),
+        fixed.groups[0].id.as_str(),
+        "repaired leader belongs to its group",
+    );
+}
+
+/// 自检思维沉淀的写入、浏览、合并与删除。
+/// Checks the memory warehouse: writing, listing, merging and deletion.
+fn test_memory(h: &mut Harness) {
+    let root = h.root.join("memory");
+    h.check_eq(
+        memory::folder_name("研发助手"),
+        "研发助手".to_string(),
+        "memory folder keeps ordinary bot names",
+    );
+    h.check_eq(
+        memory::folder_name(" 研发/助手:A "),
+        "研发_助手_A".to_string(),
+        "memory folder sanitises path-unsafe characters",
+    );
+    h.check_eq(
+        memory::folder_name("  "),
+        "机器人".to_string(),
+        "memory folder falls back for empty names",
+    );
+    h.check_eq(
+        memory::record_file_name("研发助手", "2026-12-25_15-05-12"),
+        "研发助手_2026-12-25_15-05-12.md".to_string(),
+        "memory file name is <bot>_<created>.md",
+    );
+    h.check_eq(
+        memory::date_folder("2026-12-25_15-05-12"),
+        "20261225".to_string(),
+        "memory date folder is yyyyMMdd",
+    );
+
+    let record = memory::MemoryRecord {
+        bot_name: "研发助手".to_string(),
+        provider: "Pi".to_string(),
+        model: "sonnet".to_string(),
+        role: "资深 Rust 工程师".to_string(),
+        system_prompt: "只报严重问题".to_string(),
+        workspace: "/tmp/project".to_string(),
+        command: "pi".to_string(),
+        args: vec!["--no-session".to_string()],
+        prompt_arg: true,
+        trigger: "用户输入".to_string(),
+        status: "完成".to_string(),
+        detail: "完成 · 2.0s".to_string(),
+        duration: "2.0s".to_string(),
+        started_at: "2026-12-25 15:05:12".to_string(),
+        user_input: "修复登录崩溃".to_string(),
+        effective_task: "修复登录崩溃".to_string(),
+        skills: vec![memory::MemorySkill {
+            name: "代码审查".to_string(),
+            description: "检查严重缺陷".to_string(),
+            content: "只输出严重问题".to_string(),
+        }],
+        result: "已修复并补充测试".to_string(),
+        steps: vec![memory::MemoryStep {
+            kind: "工具".to_string(),
+            title: "Bash".to_string(),
+            text: "cargo test".to_string(),
+            status: "完成".to_string(),
+        }],
+        changes: vec![memory::MemoryChange {
+            badge: "M".to_string(),
+            path: "src/login.rs".to_string(),
+            adds: 12,
+            dels: 3,
+        }],
+        ..Default::default()
+    };
+    let written = memory::write_record(&root, &record, "2026-12-25_15-05-12").unwrap();
+    h.check_eq(
+        written.clone(),
+        root.join("研发助手")
+            .join("20261225")
+            .join("研发助手_2026-12-25_15-05-12.md"),
+        "memory record is written under memory/<bot>/<date>/<bot>_<created>.md",
+    );
+    let markdown = fs::read_to_string(&written).unwrap();
+    h.check(
+        markdown.starts_with("# 记忆 · 研发助手 · 2026-12-25 15:05:12")
+            && markdown.contains("## 二、用户原始输入")
+            && markdown.contains("## 六、思考与工具调用过程")
+            && markdown.contains("## 八、复现指引"),
+        "memory record contains the full reproducible context",
+    );
+    h.check(
+        markdown.contains("资深 Rust 工程师")
+            && markdown.contains("只报严重问题")
+            && markdown.contains("代码审查")
+            && markdown.contains("cargo test")
+            && markdown.contains("`M` `src/login.rs`（+12 -3）"),
+        "memory record captures role, prompt, skill, steps and changed files",
+    );
+    let second = memory::write_record(&root, &record, "2026-12-25_15-05-12").unwrap();
+    h.check(
+        second.ends_with("研发助手_2026-12-25_15-05-12-2.md"),
+        "same-second memory records never overwrite each other",
+    );
+
+    let root_entries = memory::list_dir(&root, "").unwrap();
+    h.check(
+        root_entries.len() == 1 && root_entries[0].is_dir && root_entries[0].count == 2,
+        "memory root lists bot folders with record counts",
+    );
+    let entries = memory::list_dir(&root, "研发助手").unwrap();
+    let date_files = entries
+        .first()
+        .and_then(|entry| memory::list_dir(&root, &entry.rel).ok())
+        .unwrap_or_default();
+    h.check(
+        entries.len() == 1
+            && entries[0].is_dir
+            && entries[0].name == "20261225"
+            && entries[0].count == 2
+            && date_files.len() == 2
+            && date_files
+                .iter()
+                .all(|item| !item.is_dir && item.name.ends_with(".md"))
+            && date_files[0].name.contains("15-05-12"),
+        "bot folder groups memories by yyyyMMdd date and lists files newest-first",
+    );
+
+    let (preview, truncated) =
+        memory::read_file(&root, "研发助手/20261225/研发助手_2026-12-25_15-05-12.md").unwrap();
+    h.check(
+        !truncated && preview == markdown,
+        "memory file preview returns the full file content",
+    );
+    h.check(
+        memory::list_dir(&root, "../").is_err()
+            && memory::read_file(&root, "../evil.md").is_err()
+            && memory::read_file(&root, "研发助手/notes.txt").is_err(),
+        "memory browser rejects traversal and non-markdown files",
+    );
+    h.check(
+        memory::list_dir(&h.root.join("no-memory-yet"), "")
+            .map(|entries| entries.is_empty())
+            .unwrap_or(false),
+        "missing memory root lists as empty",
+    );
+
+    h.check(
+        memory::MergeMode::Lossless.label() == "无损合并"
+            && memory::MergeMode::Compact.label() == "压缩合并",
+        "memory merge modes have distinct labels",
+    );
+    let sources = vec![
+        (
+            "研发助手_2026-12-25_15-05-12.md".to_string(),
+            markdown.clone(),
+        ),
+        (
+            "研发助手_2026-12-25_15-06-00.md".to_string(),
+            "第二轮记忆".to_string(),
+        ),
+    ];
+    let lossless = memory::build_merge_prompt("研发助手", memory::MergeMode::Lossless, &sources);
+    let compact = memory::build_merge_prompt("研发助手", memory::MergeMode::Compact, &sources);
+    h.check(
+        lossless
+            .as_ref()
+            .map(|prompt| {
+                prompt.contains("无损合并")
+                    && prompt.contains("研发助手_2026-12-25_15-06-00.md")
+                    && prompt.contains("第二轮记忆")
+            })
+            .unwrap_or(false)
+            && compact
+                .as_ref()
+                .map(|prompt| prompt.contains("压缩合并"))
+                .unwrap_or(false)
+            && lossless.as_ref().ok() != compact.as_ref().ok(),
+        "merge prompts include every source and differ per mode",
+    );
+    h.check(
+        memory::build_merge_prompt(
+            "研发助手",
+            memory::MergeMode::Lossless,
+            &[(
+                "big.md".to_string(),
+                "x".repeat(memory::MAX_MERGE_INPUT_BYTES + 1),
+            )],
+        )
+        .is_err(),
+        "merge prompt rejects oversized selections",
+    );
+    h.check(
+        memory::strip_wrapping_fence("```markdown\n## 合并结果\n```") == "## 合并结果"
+            && memory::strip_wrapping_fence("## 普通正文") == "## 普通正文",
+        "merge output strips an outer code fence",
+    );
+    let merged_doc = memory::render_merge_document(
+        "研发助手",
+        memory::MergeMode::Compact,
+        &[
+            "研发助手_2026-12-25_15-05-12.md".to_string(),
+            "研发助手_2026-12-25_15-06-00.md".to_string(),
+        ],
+        "## 合并正文",
+        "2026-12-25 16:10:00",
+    );
+    h.check(
+        merged_doc.starts_with("# 记忆 · 研发助手 · 2026-12-25 16:10:00")
+            && merged_doc.contains("压缩合并")
+            && merged_doc.contains("研发助手_2026-12-25_15-06-00.md")
+            && merged_doc.contains("## 合并正文"),
+        "merged memory document records mode, sources and body",
+    );
+    let merged_path =
+        memory::write_merged(&root, "研发助手", "2026-12-25_16-10-00", &merged_doc).unwrap();
+    h.check(
+        merged_path
+            == root
+                .join("研发助手")
+                .join("20261225")
+                .join("研发助手_2026-12-25_16-10-00.md")
+            && fs::read_to_string(&merged_path).unwrap() == merged_doc,
+        "merged memory is written into the bot folder's date subfolder",
+    );
+    let merged_second =
+        memory::write_merged(&root, "研发助手", "2026-12-25_16-10-00", &merged_doc).unwrap();
+    h.check(
+        merged_second.ends_with("研发助手_2026-12-25_16-10-00-2.md"),
+        "merged memories never overwrite earlier files",
+    );
+    let chat_block = memory::build_chat_memory_block(
+        &root,
+        &["研发助手/20261225/研发助手_2026-12-25_15-05-12.md".to_string()],
+    );
+    h.check(
+        chat_block
+            .as_ref()
+            .map(|block| {
+                block.contains("思维沉淀参考")
+                    && block.contains("研发助手/20261225/研发助手_2026-12-25_15-05-12.md")
+                    && block.contains("修复登录崩溃")
+            })
+            .unwrap_or(false),
+        "chat memory block carries the selected memory path and full text",
+    );
+    h.check(
+        memory::build_chat_memory_block(&root, &["../evil.md".to_string()]).is_err()
+            && memory::build_chat_memory_block(
+                &root,
+                &["研发助手/20261225/missing.md".to_string()],
+            )
+            .is_err(),
+        "chat memory block rejects traversal and missing files",
+    );
+    let delete_target = "研发助手/20261225/研发助手_2026-12-25_15-05-12.md";
+    let deleted =
+        memory::remove_file(&root, delete_target).is_ok() && !root.join(delete_target).exists();
+    h.check(
+        deleted
+            && memory::remove_file(&root, "../evil.md").is_err()
+            && memory::remove_file(&root, "研发助手/notes.txt").is_err(),
+        "memory deletion removes only selected markdown files",
+    );
+}

@@ -1,0 +1,7 @@
+# Fast crates.io mirror for this machine. Remove this file if you prefer the
+# default registry; Cargo.lock is unaffected.
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"

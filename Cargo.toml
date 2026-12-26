@@ -1,0 +1,32 @@
+[package]
+name = "isme"
+version = "2.9.7"
+edition = "2024"
+description = "IsMe: a memory-frugal native agent shell built with GPUI"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+# Turn off GPUI's default features (Wayland/X11, Windows manifest, etc.).
+# Only the macOS backend + native text shaping are enabled below.
+gpui = { version = "0.3.0", default-features = false }
+# Small, already-transitive helpers: no extra dependency tree is pulled in.
+async-channel = "2.5"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# `font-kit` = native system text shaping; `runtime_shaders` compiles Metal
+# shaders through the driver at startup, so building only needs Command Line
+# Tools (the standalone `metal` compiler ships with full Xcode).
+gpui-platform = { package = "gpui_platform", version = "0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
+
+# Release builds are tuned for the smallest possible resident footprint:
+# no unwinding tables, no debug info, whole-program LTO, single codegen unit.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
