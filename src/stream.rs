@@ -795,12 +795,10 @@ impl DshParser {
                 let id = str_at(value, "callId");
                 let failed = str_at(value, "status") == "error";
                 let mut detail = summarize(str_at(value, "result"), 160);
-                if failed {
-                    if let Some(err) = value.get("error") {
-                        let err_text = summarize(&value_summary(err, 200), 160);
-                        if !err_text.is_empty() {
-                            detail = err_text;
-                        }
+                if failed && let Some(err) = value.get("error") {
+                    let err_text = summarize(&value_summary(err, 200), 160);
+                    if !err_text.is_empty() {
+                        detail = err_text;
                     }
                 }
                 let id = if id.is_empty() {
@@ -1463,12 +1461,11 @@ impl GeminiParser {
             }
             "result" => {
                 let status = str_at(value, "status");
-                if self.visible_text.is_empty() {
-                    if let Some(result) = value.get("result").and_then(Value::as_str) {
-                        if !result.trim().is_empty() {
-                            self.emit_text(result, out);
-                        }
-                    }
+                if self.visible_text.is_empty()
+                    && let Some(result) = value.get("result").and_then(Value::as_str)
+                    && !result.trim().is_empty()
+                {
+                    self.emit_text(result, out);
                 }
                 if !status.is_empty() && status != "success" && status != "completed" {
                     let err = value
@@ -1535,14 +1532,15 @@ impl StreamDecoder {
         }
         // Plain output does not wait for a newline: the first visible character
         // already tells us this is not a JSON object.
-        if self.mode == Mode::Unknown && self.pending.is_empty() && !self.skip_line {
-            if let Some(first) = chunk.chars().find(|ch| !ch.is_whitespace()) {
-                if first != '{' {
-                    self.mode = Mode::Plain;
-                    out.push(StreamItem::Text(chunk.to_string()));
-                    return;
-                }
-            }
+        if self.mode == Mode::Unknown
+            && self.pending.is_empty()
+            && !self.skip_line
+            && let Some(first) = chunk.chars().find(|ch| !ch.is_whitespace())
+            && first != '{'
+        {
+            self.mode = Mode::Plain;
+            out.push(StreamItem::Text(chunk.to_string()));
+            return;
         }
         let mut rest = chunk;
         while let Some(pos) = rest.find('\n') {

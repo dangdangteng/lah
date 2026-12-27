@@ -13,7 +13,7 @@ pub const BOT_MAX_BOUND_SKILLS: usize = 256;
 pub const HISTORIES_VERSION: u32 = 1;
 pub const THINKING_VERSION: u32 = 1;
 pub const UI_VERSION: u32 = 1;
-pub const GLOBAL_VERSION: u32 = 2;
+pub const GLOBAL_VERSION: u32 = 4;
 /// `boss.json` 版本号（展示自我模块的独立配置）。
 /// Schema version of `boss.json` (the independent 展示自我 module config).
 pub const BOSS_VERSION: u32 = 1;
@@ -79,6 +79,8 @@ pub enum Provider {
     Crush,
     Amp,
     Continue,
+    /// Declarative user-defined CLI loaded from custom_clis.json.
+    Custom,
     /// Group recorder bot: never invokes a CLI, only records the group's chat.
     Leader,
 }
@@ -127,6 +129,7 @@ impl Provider {
             Provider::Crush => "Crush CLI",
             Provider::Amp => "Amp CLI",
             Provider::Continue => "Continue CLI",
+            Provider::Custom => "自定义 CLI",
             Provider::Leader => "分组记录",
         }
     }
@@ -152,6 +155,7 @@ impl Provider {
             Provider::Crush => "Crush 助手",
             Provider::Amp => "Amp 助手",
             Provider::Continue => "Continue 助手",
+            Provider::Custom => "自定义助手",
             Provider::Leader => "Leader",
         }
     }
@@ -177,6 +181,7 @@ impl Provider {
             Provider::Crush => "Cr",
             Provider::Amp => "Am",
             Provider::Continue => "Cn",
+            Provider::Custom => "自",
             Provider::Leader => "L",
         }
     }
@@ -202,6 +207,7 @@ impl Provider {
             Provider::Crush => 3,
             Provider::Amp => 1,
             Provider::Continue => 2,
+            Provider::Custom => 5,
             Provider::Leader => 0,
         }
     }
@@ -233,6 +239,7 @@ impl Provider {
             Provider::Crush => "crush".to_string(),
             Provider::Amp => "amp".to_string(),
             Provider::Continue => "cn".to_string(),
+            Provider::Custom => String::new(),
             Provider::Leader => String::new(),
         }
     }
@@ -260,6 +267,7 @@ impl Provider {
             Provider::Crush => "npm install -g @charmland/crush",
             Provider::Amp => "npm install -g @sourcegraph/amp",
             Provider::Continue => "npm install -g @continuedev/cli",
+            Provider::Custom => "",
             Provider::Leader => "",
         }
     }
@@ -319,6 +327,9 @@ impl Provider {
             Provider::Continue => {
                 "使用 npm 安装 @continuedev/cli；命令名为 cn，需在 Continue 配置中设置模型。"
             }
+            Provider::Custom => {
+                "自定义 CLI 由用户在创建页声明命令与参数模板后使用；请自行安装该 CLI 并确保可执行。"
+            }
             Provider::Leader => {
                 "Leader 机器人不连接任何 CLI，只把分组内的对话记录到 Markdown 文件。"
             }
@@ -350,6 +361,7 @@ impl Provider {
             Provider::Crush => "https://github.com/charmbracelet/crush",
             Provider::Amp => "https://ampcode.com/docs/cli/execute-mode",
             Provider::Continue => "https://docs.continue.dev",
+            Provider::Custom => "",
             Provider::Leader => "",
         }
     }
@@ -375,6 +387,7 @@ impl Provider {
             Provider::Crush => "非交互调用：crush run -q <任务>",
             Provider::Amp => "非交互调用：amp --execute --stream-json <任务>",
             Provider::Continue => "非交互调用：cn -p <任务>",
+            Provider::Custom => "按自定义参数模板调用非交互 CLI（{prompt} 或 stdin 传任务）",
             Provider::Leader => "不连接 CLI：记录分组内用户与各机器人的对话到 分组名称.md",
         }
     }
@@ -545,7 +558,7 @@ impl Provider {
                 "deepseek/deepseek-v4.1-flash",
                 "ollama/qwen3-coder",
             ],
-            Provider::Dsh | Provider::Leader => &[],
+            Provider::Dsh | Provider::Custom | Provider::Leader => &[],
         }
     }
 
@@ -621,6 +634,7 @@ impl Provider {
                 | Provider::WorkBuddy
                 | Provider::Qwen
                 | Provider::Goose
+                | Provider::Custom
         )
     }
 
@@ -634,6 +648,7 @@ impl Provider {
                 | Provider::WorkBuddy
                 | Provider::Qwen
                 | Provider::Goose
+                | Provider::Custom
         )
     }
 }
@@ -694,7 +709,18 @@ pub struct BotConfig {
     /// Owning group id; empty means the bot is not in a group.
     #[serde(default)]
     pub group_id: String,
+    /// Foreign key to custom_clis.json when provider is Provider::Custom.
+    #[serde(default)]
+    pub custom_cli_id: String,
+    /// 单任务超时秒数；0 表示不限制，超时后杀掉整个进程组。
+    /// Per-run timeout in seconds; zero means unlimited, otherwise kills the process group.
+    #[serde(default)]
+    pub timeout_secs: u64,
 }
+
+/// 单任务超时的最大允许秒数（24 小时）。
+/// Maximum allowed per-run timeout in seconds (24 hours).
+pub const MAX_BOT_TIMEOUT_SECS: u64 = 86_400;
 
 impl BotConfig {
     /// 该机器人是否通过 SSH 在远程主机上运行。
@@ -738,6 +764,8 @@ impl BotConfig {
             ssh_key: String::new(),
             ssh_extra_args: String::new(),
             group_id: String::new(),
+            custom_cli_id: String::new(),
+            timeout_secs: 0,
         }
     }
 }
@@ -847,7 +875,7 @@ pub fn sanitize_notify_stop(raw: &str) -> String {
 /// Splits a stop-condition string into keywords (`|`, full-width `｜` or newline), trimming each entry and deduplicating.
 pub fn notify_stop_keywords(raw: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for part in raw.split(|ch| matches!(ch, '|' | '｜' | '\n' | '\r')) {
+    for part in raw.split(['|', '｜', '\n', '\r']) {
         let keyword = part.trim();
         if !keyword.is_empty() && !out.iter().any(|existing| existing.as_str() == keyword) {
             out.push(keyword.to_string());
@@ -1053,6 +1081,45 @@ pub struct GlobalFile {
     /// Enabled skill ids injected as extra instructions during a compact merge.
     #[serde(default)]
     pub merge_compact_skills: Vec<String>,
+    /// Whether to check configured CLIs for updates on startup.
+    #[serde(default = "default_auto_cli_update_check")]
+    pub auto_cli_update_check: bool,
+    /// 精简上下文：Skills 只注入清单与路径，记忆默认注入摘要而非全文。
+    /// Lean context: inject only a Skills manifest and memory excerpts instead of full text.
+    #[serde(default)]
+    pub lean_context: bool,
+    /// 单请求预估输入 token 上限；0 表示不限制。
+    /// Per-request estimated input token cap; zero means unlimited.
+    #[serde(default)]
+    pub max_request_input_tokens: u64,
+    /// 每日总 token 预算，仅拦截定时/通知等自动触发；0 表示不限制。
+    /// Daily total token budget for automatic triggers only; zero means unlimited.
+    #[serde(default)]
+    pub daily_budget_tokens: u64,
+    /// 内部辅助任务（凝练精华、记忆合并）使用的机器人 id；为空则沿用当前机器人。
+    /// Bot id used for internal tasks (skill distillation, memory merge); empty uses the current bot.
+    #[serde(default)]
+    pub internal_bot_id: String,
+    /// 短时间完全相同提交去重，防止误触重复消耗 token。
+    /// Suppress identical submissions within a short window to avoid accidental duplicate spend.
+    #[serde(default)]
+    pub dedupe_requests: bool,
+    /// 输入单价（每百万 token，¥）；0 表示不展示费用。
+    /// Input price per million tokens (¥); zero disables cost display.
+    #[serde(default)]
+    pub input_price_per_million: f64,
+    /// 输出单价（每百万 token，¥）；0 表示不展示费用。
+    /// Output price per million tokens (¥); zero disables cost display.
+    #[serde(default)]
+    pub output_price_per_million: f64,
+    /// 每日费用预算（¥），仅拦截自动触发；0 表示不限制。
+    /// Daily cost budget (¥) for automatic triggers only; zero means unlimited.
+    #[serde(default)]
+    pub daily_cost_budget: f64,
+}
+
+fn default_auto_cli_update_check() -> bool {
+    true
 }
 
 impl Default for GlobalFile {
@@ -1067,6 +1134,15 @@ impl Default for GlobalFile {
             merge_compact_prompt: String::new(),
             merge_lossless_skills: Vec::new(),
             merge_compact_skills: Vec::new(),
+            auto_cli_update_check: default_auto_cli_update_check(),
+            lean_context: false,
+            max_request_input_tokens: 0,
+            daily_budget_tokens: 0,
+            internal_bot_id: String::new(),
+            dedupe_requests: false,
+            input_price_per_million: 0.0,
+            output_price_per_million: 0.0,
+            daily_cost_budget: 0.0,
         }
     }
 }
@@ -1074,6 +1150,13 @@ impl Default for GlobalFile {
 /// 修剪设置字段，空目录回退内置默认目录。
 /// Trims fields and falls back to the built-in default directory when empty.
 pub fn sanitize_global(mut file: GlobalFile) -> GlobalFile {
+    sanitize_global_in_place(&mut file);
+    file
+}
+
+/// 原地修剪设置字段，避免保存时克隆整份配置。
+/// Normalises global settings in place to avoid cloning on save.
+pub fn sanitize_global_in_place(file: &mut GlobalFile) {
     file.version = GLOBAL_VERSION;
     file.default_cwd = file.default_cwd.trim().to_string();
     if file.default_cwd.is_empty() {
@@ -1082,9 +1165,20 @@ pub fn sanitize_global(mut file: GlobalFile) -> GlobalFile {
     file.global_env = file.global_env.trim().to_string();
     file.merge_lossless_prompt = file.merge_lossless_prompt.trim().to_string();
     file.merge_compact_prompt = file.merge_compact_prompt.trim().to_string();
-    file.merge_lossless_skills = sanitize_skill_ids(file.merge_lossless_skills);
-    file.merge_compact_skills = sanitize_skill_ids(file.merge_compact_skills);
-    file
+    file.merge_lossless_skills =
+        sanitize_skill_ids(std::mem::take(&mut file.merge_lossless_skills));
+    file.merge_compact_skills = sanitize_skill_ids(std::mem::take(&mut file.merge_compact_skills));
+    file.internal_bot_id = clip_chars(&file.internal_bot_id.trim().replace('\0', ""), 128);
+    let clean_price = |value: f64| {
+        if value.is_finite() {
+            value.clamp(0.0, 1_000_000.0)
+        } else {
+            0.0
+        }
+    };
+    file.input_price_per_million = clean_price(file.input_price_per_million);
+    file.output_price_per_million = clean_price(file.output_price_per_million);
+    file.daily_cost_budget = clean_price(file.daily_cost_budget);
 }
 
 /// 规范化 Skill id 列表：trim、去空、去重并限制数量（保持原顺序）。
@@ -1124,6 +1218,13 @@ impl Default for BossFile {
 /// 规范化展示自我配置：归一版本并清洗模块机器人字段。
 /// Sanitises the 展示自我 config: fixes the version and cleans the module bot.
 pub fn sanitize_boss(mut file: BossFile) -> BossFile {
+    sanitize_boss_in_place(&mut file);
+    file
+}
+
+/// 原地规范化展示自我配置，避免保存时克隆整份配置。
+/// Normalises the 展示自我 config in place to avoid cloning on save.
+pub fn sanitize_boss_in_place(file: &mut BossFile) {
     file.version = BOSS_VERSION;
     if let Some(bot) = file.bot.as_mut() {
         if bot.provider.is_leader() {
@@ -1158,7 +1259,6 @@ pub fn sanitize_boss(mut file: BossFile) -> BossFile {
         bot.skill_ids = Some(sanitize_skill_ids(bot.skill_ids.take().unwrap_or_default()));
         bot.group_id.clear();
     }
-    file
 }
 
 /// 读取 `boss.json`，缺失或损坏时回退默认值。
@@ -1176,9 +1276,10 @@ pub fn load_boss(dir: &Path) -> BossFile {
 
 /// 保存 `boss.json`。
 /// Saves `boss.json` into `dir`.
-pub fn save_boss(dir: &Path, file: &BossFile) -> Result<(), String> {
-    let data = serde_json::to_string_pretty(&sanitize_boss(file.clone()))
-        .map_err(|e| format!("序列化展示自我配置失败：{e}"))?;
+pub fn save_boss(dir: &Path, file: &mut BossFile) -> Result<(), String> {
+    sanitize_boss_in_place(file);
+    let data =
+        serde_json::to_string_pretty(file).map_err(|e| format!("序列化展示自我配置失败：{e}"))?;
     write_private_json(dir, "boss.json", &data)
 }
 
@@ -1197,9 +1298,9 @@ pub fn load_global(dir: &Path) -> GlobalFile {
 
 /// 保存 `global.json`。
 /// Saves `global.json` into `dir`.
-pub fn save_global(dir: &Path, file: &GlobalFile) -> Result<(), String> {
-    let data = serde_json::to_string_pretty(&sanitize_global(file.clone()))
-        .map_err(|e| format!("序列化设置失败：{e}"))?;
+pub fn save_global(dir: &Path, file: &mut GlobalFile) -> Result<(), String> {
+    sanitize_global_in_place(file);
+    let data = serde_json::to_string_pretty(file).map_err(|e| format!("序列化设置失败：{e}"))?;
     write_private_json(dir, "global.json", &data)
 }
 
@@ -1237,15 +1338,15 @@ pub fn expand_tilde(input: &str) -> Result<PathBuf, String> {
 /// 把主目录前缀缩写为 `~` 用于界面展示。
 /// Replaces a leading home-directory prefix with `~` for display.
 pub fn shorten_home(path: &Path) -> String {
-    if let Some(home) = home_dir() {
-        if let Ok(rest) = path.strip_prefix(&home) {
-            let rest = rest.display().to_string();
-            return if rest.is_empty() {
-                "~".to_string()
-            } else {
-                format!("~/{rest}")
-            };
-        }
+    if let Some(home) = home_dir()
+        && let Ok(rest) = path.strip_prefix(&home)
+    {
+        let rest = rest.display().to_string();
+        return if rest.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{rest}")
+        };
     }
     path.display().to_string()
 }
@@ -1307,10 +1408,10 @@ pub fn new_session_id() -> String {
 /// Environment override for the config directory (`ISME_CONFIG_DIR`; legacy `LIGHT_AGENT_CONFIG_DIR` is still honoured).
 pub fn config_dir_override() -> Option<PathBuf> {
     for key in ["ISME_CONFIG_DIR", "LIGHT_AGENT_CONFIG_DIR"] {
-        if let Some(dir) = std::env::var_os(key) {
-            if !dir.is_empty() {
-                return Some(PathBuf::from(dir));
-            }
+        if let Some(dir) = std::env::var_os(key)
+            && !dir.is_empty()
+        {
+            return Some(PathBuf::from(dir));
         }
     }
     None
@@ -1465,6 +1566,8 @@ pub fn normalize(mut file: BotsFile) -> BotsFile {
                 .collect()
         });
         bot.group_id = bot.group_id.trim().to_string();
+        bot.custom_cli_id = bot.custom_cli_id.trim().to_string();
+        bot.timeout_secs = bot.timeout_secs.min(MAX_BOT_TIMEOUT_SECS);
     }
     normalize_groups(&mut file);
     normalize_notify_rules(&mut file);
@@ -1620,11 +1723,11 @@ pub fn load_or_migrate(dir: &Path, legacy: Option<&Path>) -> (BotsFile, Option<S
             (file, warning)
         }
         Ok(None) => {
-            if let Some(legacy) = legacy.filter(|legacy| *legacy != dir) {
-                if let Ok(Some(file)) = load_existing(legacy) {
-                    let warning = save_to(dir, &file).err();
-                    return (file, warning);
-                }
+            if let Some(legacy) = legacy.filter(|legacy| *legacy != dir)
+                && let Ok(Some(file)) = load_existing(legacy)
+            {
+                let warning = save_to(dir, &file).err();
+                return (file, warning);
             }
             let file = default_state();
             let warning = save_to(dir, &file).err();
@@ -1816,10 +1919,10 @@ pub fn save_thinking(dir: &Path, file: &ThinkingFile) -> Result<(), String> {
 /// 返回分组记录目录（`~/.isme/chat`，`ISME_CHAT_DIR` 可覆盖）。
 /// Default directory for group chat transcripts (`~/.isme/chat`); `ISME_CHAT_DIR` overrides it for testing.
 pub fn chat_dir() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("ISME_CHAT_DIR") {
-        if !dir.is_empty() {
-            return Ok(PathBuf::from(dir));
-        }
+    if let Some(dir) = std::env::var_os("ISME_CHAT_DIR")
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir));
     }
     home_dir()
         .map(|home| home.join(".isme").join("chat"))
@@ -2046,7 +2149,7 @@ pub fn configured_models_in(provider: Provider, home: &Path, cwd: Option<&Path>)
         Provider::Crush => collect_crush_models(&mut out, home, cwd),
         Provider::Amp => collect_amp_models(&mut out, home),
         Provider::Continue => collect_continue_models(&mut out, home),
-        Provider::Dsh | Provider::Leader => {}
+        Provider::Dsh | Provider::Custom | Provider::Leader => {}
     }
     out.models
 }
@@ -2199,11 +2302,11 @@ fn collect_provider_models(
 /// 从 Pi 本地配置收集模型。
 /// Collects models configured for Pi.
 fn collect_pi_models(out: &mut ModelCollector, home: &Path) {
-    if let Some(value) = read_json_file(&home.join(".pi/agent/models.json"), false) {
-        if let Some(providers) = value.get("providers").and_then(|v| v.as_object()) {
-            for (provider_id, provider) in providers {
-                collect_provider_models(out, provider_id, provider.get("models"));
-            }
+    if let Some(value) = read_json_file(&home.join(".pi/agent/models.json"), false)
+        && let Some(providers) = value.get("providers").and_then(|v| v.as_object())
+    {
+        for (provider_id, provider) in providers {
+            collect_provider_models(out, provider_id, provider.get("models"));
         }
     }
     if let Some(value) = read_json_file(&home.join(".pi/agent/settings.json"), false) {
@@ -2307,10 +2410,10 @@ fn collect_claude_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Pat
 /// 从 WorkBuddy / CodeBuddy 本地配置收集模型。
 /// Collects models configured for WorkBuddy / CodeBuddy.
 fn collect_codebuddy_models(out: &mut ModelCollector, home: &Path) {
-    if let Some(value) = read_json_file(&home.join(".codebuddy/settings.json"), false) {
-        if let Some(model) = value.get("model").and_then(|v| v.as_str()) {
-            out.push(model);
-        }
+    if let Some(value) = read_json_file(&home.join(".codebuddy/settings.json"), false)
+        && let Some(model) = value.get("model").and_then(|v| v.as_str())
+    {
+        out.push(model);
     }
     for name in [
         "chat-model-preferences-v2.json",
@@ -2581,10 +2684,11 @@ fn collect_kimi_toml(out: &mut ModelCollector, text: &str) {
         }
         if line.starts_with('[') && line.ends_with(']') {
             let parts = split_toml_path(&line[1..line.len() - 1]);
-            if parts.len() == 2 && parts[0] == "models" {
-                if let Some(alias) = unquote_toml_key(&parts[1]) {
-                    out.push(&alias);
-                }
+            if parts.len() == 2
+                && parts[0] == "models"
+                && let Some(alias) = unquote_toml_key(&parts[1])
+            {
+                out.push(&alias);
             }
             section = Some(parts);
             continue;
@@ -2666,11 +2770,11 @@ fn collect_aider_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Path
                 }
             }
         }
-        if let Some(value) = read_json_file(&dir.join(".aider.model.metadata.json"), false) {
-            if let Some(map) = value.as_object() {
-                for key in map.keys() {
-                    out.push(key);
-                }
+        if let Some(value) = read_json_file(&dir.join(".aider.model.metadata.json"), false)
+            && let Some(map) = value.as_object()
+        {
+            for key in map.keys() {
+                out.push(key);
             }
         }
     }
@@ -2848,10 +2952,11 @@ fn collect_amp_models(out: &mut ModelCollector, home: &Path) {
         };
         if let Some(map) = value.as_object() {
             for (key, item) in map {
-                if (key == "model" || key.ends_with(".model")) && item.is_string() {
-                    if let Some(model) = item.as_str() {
-                        out.push(model);
-                    }
+                if (key == "model" || key.ends_with(".model"))
+                    && item.is_string()
+                    && let Some(model) = item.as_str()
+                {
+                    out.push(model);
                 }
             }
         }
@@ -3496,7 +3601,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         // Missing file yields defaults (default directory ~, empty global env).
         assert_eq!(load_global(&dir), GlobalFile::default());
-        let file = GlobalFile {
+        let mut file = GlobalFile {
             version: 0,
             default_cwd: "  ~/Work  ".to_string(),
             global_env: " FOO=1; BAR=2 ".to_string(),
@@ -3504,8 +3609,17 @@ mod tests {
             merge_compact_prompt: " 压缩  ".to_string(),
             merge_lossless_skills: vec!["  s1 ".to_string(), "".to_string(), "s1".to_string()],
             merge_compact_skills: vec!["s2".to_string()],
+            auto_cli_update_check: false,
+            lean_context: true,
+            max_request_input_tokens: 12_000,
+            daily_budget_tokens: 100_000,
+            internal_bot_id: "  bot-1  ".to_string(),
+            dedupe_requests: true,
+            input_price_per_million: 3.0,
+            output_price_per_million: 15.0,
+            daily_cost_budget: 12.5,
         };
-        save_global(&dir, &file).unwrap();
+        save_global(&dir, &mut file).unwrap();
         let loaded = load_global(&dir);
         assert_eq!(loaded.version, GLOBAL_VERSION);
         assert_eq!(loaded.default_cwd, "~/Work");
@@ -3514,6 +3628,12 @@ mod tests {
         assert_eq!(loaded.merge_compact_prompt, "压缩");
         assert_eq!(loaded.merge_lossless_skills, vec!["s1".to_string()]);
         assert_eq!(loaded.merge_compact_skills, vec!["s2".to_string()]);
+        assert!(!loaded.auto_cli_update_check);
+        assert!(loaded.lean_context);
+        assert_eq!(loaded.max_request_input_tokens, 12_000);
+        assert_eq!(loaded.daily_budget_tokens, 100_000);
+        assert_eq!(loaded.internal_bot_id, "bot-1");
+        assert!(loaded.dedupe_requests);
         // Corrupt file falls back to defaults without crashing.
         fs::write(dir.join("global.json"), "{not json").unwrap();
         assert_eq!(load_global(&dir), GlobalFile::default());
@@ -3888,11 +4008,11 @@ mod tests {
         bot.command = "   ".to_string();
         bot.group_id = "g1".to_string();
         bot.skill_ids = Some(vec![" s1 ".to_string(), String::new(), "s1".to_string()]);
-        let file = BossFile {
+        let mut file = BossFile {
             version: 0,
             bot: Some(bot),
         };
-        save_boss(&dir, &file).unwrap();
+        save_boss(&dir, &mut file).unwrap();
         let loaded = load_boss(&dir);
         assert_eq!(loaded.version, BOSS_VERSION);
         let bot = loaded.bot.unwrap();

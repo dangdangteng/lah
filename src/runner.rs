@@ -4,7 +4,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -213,7 +213,7 @@ pub fn install_cli(provider: Provider) -> Result<InstallResult, String> {
 
 /// 在增强后的搜索路径中解析 CLI 可执行文件。
 /// Resolves the CLI executable in the augmented search path.
-fn resolve_command(provider: Provider, command: &str) -> Result<PathBuf, String> {
+pub fn resolve_command(provider: Provider, command: &str) -> Result<PathBuf, String> {
     let raw = command.trim();
     if raw.is_empty() {
         return Err("未填写命令".to_string());
@@ -451,6 +451,28 @@ pub fn validate_bot(bot: &BotConfig) -> Result<(), String> {
     parse_env(&bot.env)?;
     split_args(&bot.extra_args)?;
 
+    if bot.provider == Provider::Custom {
+        let spec = crate::custom_cli::find_spec(&bot.custom_cli_id)
+            .ok_or_else(|| "未找到对应的自定义 CLI 声明".to_string())?;
+        crate::custom_cli::validate_spec(&spec)?;
+        if !bot.thinking.trim().is_empty() {
+            return Err("自定义 CLI 不支持推理强度预设".to_string());
+        }
+        if !bot.permission_mode.trim().is_empty() || !bot.approval_policy.trim().is_empty() {
+            return Err("自定义 CLI 不支持权限模式与审批策略".to_string());
+        }
+        if !spec.supports_model && !bot.model.trim().is_empty() {
+            return Err("该自定义 CLI 未启用模型参数".to_string());
+        }
+        if !spec.supports_system_prompt && !bot.system_prompt.trim().is_empty() {
+            return Err("该自定义 CLI 未启用系统提示词参数".to_string());
+        }
+        if !spec.supports_max_turns && !bot.max_turns.trim().is_empty() {
+            return Err("该自定义 CLI 未启用最大轮数参数".to_string());
+        }
+        return Ok(());
+    }
+
     let thinking = bot.thinking.trim();
     if !thinking.is_empty() && !bot.provider.thinking_levels().contains(&thinking) {
         return Err(format!(
@@ -535,6 +557,8 @@ pub struct Invocation {
     /// When set, `program`/`args` invoke `ssh` and the CLI runs remotely;
     /// `cwd`/`envs` describe the remote side and local process env stays clean.
     pub remote: Option<RemoteSpec>,
+    /// Per-run timeout in seconds; zero means unlimited.
+    pub timeout_secs: u64,
 }
 
 /// 按机器人配置构建结构化 CLI 调用。
@@ -605,6 +629,62 @@ pub fn validate_global(global: &config::GlobalFile) -> Result<(), String> {
 
 /// 共享调用构建器：按 provider 装配程序、参数、提示传递方式与流格式。
 /// Shared invocation builder: assembles program, arguments, prompt delivery and stream format per provider.
+/// 按声明式模板展开自定义 CLI 的参数（提示词始终由调用方经参数或 stdin 传入）。
+/// Expands a custom CLI argument template; the prompt is always appended by the caller.
+fn build_custom_args(
+    bot: &BotConfig,
+    spec: &crate::custom_cli::CustomCliSpec,
+    extra: &[String],
+) -> Result<(Vec<String>, bool, bool), String> {
+    let model = bot.model.trim();
+    let system_prompt = bot.system_prompt.trim();
+    let max_turns = bot.max_turns.trim();
+    let mut args = Vec::new();
+    let mut saw_extra = false;
+    for token in split_args(&spec.args_template)? {
+        match token.as_str() {
+            "{prompt}" => {}
+            "{model}" => {
+                if spec.supports_model && !model.is_empty() {
+                    if !spec.model_flag.trim().is_empty() {
+                        args.push(spec.model_flag.trim().to_string());
+                    }
+                    args.push(model.to_string());
+                }
+            }
+            "{system}" => {
+                if spec.supports_system_prompt && !system_prompt.is_empty() {
+                    if !spec.system_prompt_flag.trim().is_empty() {
+                        args.push(spec.system_prompt_flag.trim().to_string());
+                    }
+                    args.push(system_prompt.to_string());
+                }
+            }
+            "{max_turns}" => {
+                if spec.supports_max_turns && !max_turns.is_empty() {
+                    if !spec.max_turns_flag.trim().is_empty() {
+                        args.push(spec.max_turns_flag.trim().to_string());
+                    }
+                    args.push(max_turns.to_string());
+                }
+            }
+            "{extra_args}" => {
+                saw_extra = true;
+                args.extend(extra.iter().cloned());
+            }
+            _ => args.push(token),
+        }
+    }
+    if !saw_extra {
+        args.extend(extra.iter().cloned());
+    }
+    if spec.prompt_mode == crate::custom_cli::PromptMode::Stdin {
+        Ok((args, false, true))
+    } else {
+        Ok((args, true, false))
+    }
+}
+
 fn build_invocation_inner(bot: &BotConfig, structured: bool) -> Result<Invocation, String> {
     validate_bot(bot)?;
     let remote = bot.is_remote();
@@ -1044,6 +1124,15 @@ fn build_invocation_inner(bot: &BotConfig, structured: bool) -> Result<Invocatio
             args.push("-p".to_string());
             prompt_arg = true;
         }
+        Provider::Custom => {
+            let spec = crate::custom_cli::find_spec(&bot.custom_cli_id)
+                .ok_or_else(|| "未找到对应的自定义 CLI 声明".to_string())?;
+            let (custom_args, custom_prompt_arg, custom_stdin) =
+                build_custom_args(bot, &spec, &extra)?;
+            args = custom_args;
+            prompt_arg = custom_prompt_arg;
+            stdin_prompt = custom_stdin;
+        }
         Provider::Leader => {
             return Err("Leader 机器人不连接 CLI，只记录分组对话".to_string());
         }
@@ -1075,6 +1164,7 @@ fn build_invocation_inner(bot: &BotConfig, structured: bool) -> Result<Invocatio
         envs,
         stream,
         remote: None,
+        timeout_secs: bot.timeout_secs,
     })
 }
 
@@ -1147,6 +1237,7 @@ fn wrap_remote_invocation(
             envs,
             prompt_arg,
         }),
+        timeout_secs: bot.timeout_secs,
     })
 }
 
@@ -1203,11 +1294,11 @@ pub fn remote_command_line(spec: &RemoteSpec, prompt: Option<&str>) -> String {
             line.push_str(&shell_single_quote(part));
         }
     }
-    if spec.prompt_arg {
-        if let Some(prompt) = prompt {
-            line.push(' ');
-            line.push_str(&shell_single_quote(prompt));
-        }
+    if spec.prompt_arg
+        && let Some(prompt) = prompt
+    {
+        line.push(' ');
+        line.push_str(&shell_single_quote(prompt));
     }
     line
 }
@@ -1215,6 +1306,8 @@ pub fn remote_command_line(spec: &RemoteSpec, prompt: Option<&str>) -> String {
 pub struct RunControl {
     pid: i32,
     stop_requested: AtomicBool,
+    /// 0 = running, 1 = user stopped, 2 = timed out.
+    stop_reason: AtomicU8,
     exited: AtomicBool,
 }
 
@@ -1225,6 +1318,7 @@ impl RunControl {
         RunControl {
             pid,
             stop_requested: AtomicBool::new(false),
+            stop_reason: AtomicU8::new(0),
             exited: AtomicBool::new(false),
         }
     }
@@ -1238,6 +1332,7 @@ impl RunControl {
         if self.stop_requested.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.stop_reason.store(1, Ordering::SeqCst);
         unsafe {
             libc::kill(-self.pid, libc::SIGTERM);
         }
@@ -1252,6 +1347,20 @@ impl RunControl {
         });
     }
 
+    /// 超时触发：立即杀掉进程组并标记为超时（区别于用户停止）。
+    /// Kills the process group on timeout and marks the reason as timeout.
+    fn kill_for_timeout(&self) {
+        if self.exited.load(Ordering::SeqCst) {
+            return;
+        }
+        if !self.stop_requested.swap(true, Ordering::SeqCst) {
+            self.stop_reason.store(2, Ordering::SeqCst);
+            unsafe {
+                libc::kill(-self.pid, libc::SIGKILL);
+            }
+        }
+    }
+
     /// 应用关闭时使用：立即杀死子进程，绝不遗留后台进程。
     /// Used when the app is closing: never leave a child process behind.
     pub fn kill_now(&self) {
@@ -1259,6 +1368,9 @@ impl RunControl {
             return;
         }
         self.stop_requested.store(true, Ordering::SeqCst);
+        let _ = self
+            .stop_reason
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
         unsafe {
             libc::kill(-self.pid, libc::SIGKILL);
         }
@@ -1280,10 +1392,14 @@ pub enum RunEvent {
     /// Tool call or notice update for the thinking-process panel.
     Activity(Activity),
     Stderr(String),
+    /// Real token usage reported by the CLI output (not emitted for estimates).
+    Usage(crate::usage::UsageSample),
     Finished {
         code: Option<i32>,
         signal: Option<i32>,
         cancelled: bool,
+        /// True when the run was killed by the per-bot timeout.
+        timed_out: bool,
         stdout_truncated: bool,
         stderr_truncated: bool,
     },
@@ -1298,6 +1414,13 @@ impl Utf8Decoder {
     /// 流式 UTF-8 解码：追加字节并返回当前可完整解码的文本。
     /// Streaming UTF-8 decoder: appends bytes and returns the decodable prefix.
     pub fn push(&mut self, bytes: &[u8]) -> String {
+        // Fast path: a complete UTF-8 chunk with no leftover bytes needs no
+        // intermediate Vec allocation or copy.
+        if self.pending.is_empty()
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            return text.to_string();
+        }
         let mut data = std::mem::take(&mut self.pending);
         data.extend_from_slice(bytes);
         let mut out = String::new();
@@ -1310,10 +1433,10 @@ impl Utf8Decoder {
                 }
                 Err(err) => {
                     let valid = err.valid_up_to();
-                    if valid > 0 {
-                        if let Ok(text) = std::str::from_utf8(&rest[..valid]) {
-                            out.push_str(text);
-                        }
+                    if valid > 0
+                        && let Ok(text) = std::str::from_utf8(&rest[..valid])
+                    {
+                        out.push_str(text);
                     }
                     match err.error_len() {
                         Some(len) => {
@@ -1370,7 +1493,23 @@ impl Cleaner {
     /// Cleans output text of ANSI escapes and terminal control content, normalising carriage returns.
     pub fn clean(&mut self, text: &str) -> String {
         let mut out = String::with_capacity(text.len());
-        for ch in text.chars() {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            // Fast path: copy printable ASCII runs in one shot instead of
+            // decoding and pushing every character individually.
+            if self.state == CleanState::Normal && !self.last_was_cr {
+                let start = i;
+                while i < bytes.len() && (0x20..0x7F).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i > start {
+                    out.push_str(&text[start..i]);
+                    continue;
+                }
+            }
+            let ch = text[i..].chars().next().unwrap_or('\u{FFFD}');
+            i += ch.len_utf8();
             match self.state {
                 CleanState::Normal => {
                     if ch == '\u{1b}' {
@@ -1497,6 +1636,19 @@ impl Pump {
     }
 }
 
+/// 扫描输出块中的真实 token 用量并发送事件，返回接收端是否存活。
+/// Scans one output chunk for real token usage and emits an event.
+fn emit_usage(
+    scanner: &mut crate::usage::UsageScanner,
+    chunk: &str,
+    tx: &Sender<RunEvent>,
+) -> bool {
+    match scanner.push(chunk) {
+        Some(sample) => tx.try_send(RunEvent::Usage(sample)).is_ok(),
+        None => true,
+    }
+}
+
 /// 启动线程读取一个输出流并转发清理后的事件。
 /// Spawns a thread that reads one stream and forwards cleaned events.
 fn spawn_pump<R: Read + Send + 'static>(
@@ -1507,6 +1659,7 @@ fn spawn_pump<R: Read + Send + 'static>(
 ) -> thread::JoinHandle<bool> {
     thread::spawn(move || {
         let mut pump = Pump::new();
+        let mut usage = crate::usage::UsageScanner::new();
         let mut buf = [0u8; 8192];
         let mut receiver_open = true;
         loop {
@@ -1518,6 +1671,9 @@ fn spawn_pump<R: Read + Send + 'static>(
                     }
                     let decoded = pump.decoder.push(&buf[..n]);
                     let cleaned = pump.cleaner.clean(&decoded);
+                    if stdout && !emit_usage(&mut usage, &cleaned, &tx) {
+                        receiver_open = false;
+                    }
                     if !pump.forward(&cleaned, stdout, cap, &tx) {
                         receiver_open = false;
                     }
@@ -1529,9 +1685,18 @@ fn spawn_pump<R: Read + Send + 'static>(
         if receiver_open {
             let tail = pump.decoder.finish();
             let cleaned = pump.cleaner.clean(&tail);
+            if stdout {
+                let _ = emit_usage(&mut usage, &cleaned, &tx);
+            }
             let _ = pump.forward(&cleaned, stdout, cap, &tx);
             let cleaned = pump.cleaner.finish();
+            if stdout {
+                let _ = emit_usage(&mut usage, &cleaned, &tx);
+            }
             let _ = pump.forward(&cleaned, stdout, cap, &tx);
+            if stdout && let Some(sample) = usage.finish() {
+                let _ = tx.try_send(RunEvent::Usage(sample));
+            }
         }
         pump.truncated
     })
@@ -1667,6 +1832,7 @@ fn spawn_structured_pump<R: Read + Send + 'static>(
         let mut cleaner = Cleaner::default();
         let mut decoder = StreamDecoder::new(format);
         let mut state = StructuredState::new();
+        let mut usage = crate::usage::UsageScanner::new();
         let mut raw_seen = 0usize;
         let mut note_sent = false;
         let mut receiver_open = true;
@@ -1699,6 +1865,9 @@ fn spawn_structured_pump<R: Read + Send + 'static>(
                     }
                     let decoded = utf8.push(&buf[..allowed]);
                     let cleaned = cleaner.clean(&decoded);
+                    if !emit_usage(&mut usage, &cleaned, &tx) {
+                        receiver_open = false;
+                    }
                     let mut items = Vec::new();
                     decoder.push(&cleaned, &mut items);
                     if !state.forward(&mut items, &tx) {
@@ -1712,12 +1881,17 @@ fn spawn_structured_pump<R: Read + Send + 'static>(
         if receiver_open {
             let tail = utf8.finish();
             let cleaned = cleaner.clean(&tail);
+            let _ = emit_usage(&mut usage, &cleaned, &tx);
             let mut items = Vec::new();
             decoder.push(&cleaned, &mut items);
             let end = cleaner.finish();
+            let _ = emit_usage(&mut usage, &end, &tx);
             decoder.push(&end, &mut items);
             decoder.finish(&mut items);
             let _ = state.forward(&mut items, &tx);
+            if let Some(sample) = usage.finish() {
+                let _ = tx.try_send(RunEvent::Usage(sample));
+            }
         }
         state.truncated
     })
@@ -1725,7 +1899,7 @@ fn spawn_structured_pump<R: Read + Send + 'static>(
 
 /// 移除从宿主进程继承的沙箱环境变量（`NODE_OPTIONS`、`BASH_ENV`、`PYTHONPATH`、`CODEBUDDY_*` 等）。
 /// Removes sandbox-runtime variables inherited from the host process (`NODE_OPTIONS`, `BASH_ENV`, `PYTHONPATH`, `CODEBUDDY_*` …).
-fn strip_injected_env(cmd: &mut Command) {
+pub(crate) fn strip_injected_env(cmd: &mut Command) {
     for (key, value) in std::env::vars_os() {
         let name = key.to_string_lossy();
         let injected = name.starts_with("CODEBUDDY_")
@@ -1826,6 +2000,22 @@ pub fn spawn_run(
         .take()
         .map(|stderr| spawn_pump(stderr, false, STDERR_CAP, tx.clone()));
 
+    if invocation.timeout_secs > 0 {
+        let control_timeout = Arc::clone(&control);
+        let steps = invocation.timeout_secs.saturating_mul(5);
+        thread::spawn(move || {
+            for _ in 0..steps {
+                thread::sleep(Duration::from_millis(200));
+                if control_timeout.exited.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
+            if !control_timeout.exited.load(Ordering::SeqCst) {
+                control_timeout.kill_for_timeout();
+            }
+        });
+    }
+
     let tx_finish = tx.clone();
     let control_finish = Arc::clone(&control);
     thread::spawn(move || {
@@ -1844,11 +2034,14 @@ pub fn spawn_run(
             Ok(st) => (st.code(), st.signal()),
             Err(_) => (None, None),
         };
-        let cancelled = control_finish.stop_requested.load(Ordering::SeqCst);
+        let reason = control_finish.stop_reason.load(Ordering::SeqCst);
+        let cancelled = reason == 1;
+        let timed_out = reason == 2;
         let _ = tx_finish.try_send(RunEvent::Finished {
             code,
             signal,
             cancelled,
+            timed_out,
             stdout_truncated,
             stderr_truncated,
         });

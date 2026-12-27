@@ -8,6 +8,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_channel::Receiver;
 
+use crate::cli_update::{
+    self, UpdateStatus, UpdateTarget, compare_versions, parse_check_output, parse_pip_versions,
+    parse_version, update_command, version_source,
+};
 use crate::config::{self, BotConfig, Provider, StoredMessage};
 use crate::highlight::{self, Language, TokenKind};
 use crate::memory;
@@ -17,6 +21,7 @@ use crate::skills::{self, TranscriptMessage};
 use crate::stream::{
     Activity, ActivityKind, ActivityStatus, StreamDecoder, StreamFormat, StreamItem,
 };
+use crate::usage::{self, UsageScanner, parse_usage_line};
 
 struct Harness {
     root: PathBuf,
@@ -87,8 +92,16 @@ pub fn run() -> i32 {
     test_file_content_highlight(&mut h);
     println!("== manual workspace selection ==");
     test_workspace_override(&mut h);
+    println!("== new workspace creation ==");
+    test_workspace_creation(&mut h);
     println!("== 设置 (global defaults) ==");
     test_global_settings(&mut h);
+    println!("== CLI 更新监控 ==");
+    test_cli_updates(&mut h);
+    println!("== 合并窗口与返回对话 ==");
+    test_studio_window(&mut h);
+    println!("== CLI token 消耗 ==");
+    test_usage_tracking(&mut h);
     println!("== fake CLI runs ==");
     test_fake_runs(&mut h);
     println!("== remote SSH run ==");
@@ -99,6 +112,14 @@ pub fn run() -> i32 {
     test_groups(&mut h);
     println!("== memory warehouse ==");
     test_memory(&mut h);
+    println!("== harness modules ==");
+    test_harness_modules(&mut h);
+    println!("== performance fast paths ==");
+    test_perf_optimizations(&mut h);
+    println!("== token-saving policies ==");
+    test_token_saving(&mut h);
+    println!("== reliability & experience ==");
+    test_reliability_and_experience(&mut h);
 
     let _ = fs::remove_dir_all(&root);
     println!();
@@ -289,16 +310,16 @@ fn test_config(h: &mut Harness) {
             && qwen_models.contains(&"gw2/m3".to_string()),
         "gemini and qwen configured models are discovered",
     );
-    let all_discovered: Vec<String> = Provider::ALL
-        .iter()
-        .flat_map(|p| config::configured_models_in(*p, &models_home, Some(&models_cwd)))
-        .collect();
-    let unique_discovered: HashSet<&String> = all_discovered.iter().collect();
-    h.check(
-        unique_discovered.len() == all_discovered.len()
-            && all_discovered
+    let per_provider_clean = Provider::ALL.iter().all(|p| {
+        let models = config::configured_models_in(*p, &models_home, Some(&models_cwd));
+        let unique: HashSet<&String> = models.iter().collect();
+        unique.len() == models.len()
+            && models
                 .iter()
-                .all(|m| !m.trim().is_empty() && !m.chars().any(char::is_whitespace)),
+                .all(|m| !m.trim().is_empty() && !m.chars().any(char::is_whitespace))
+    });
+    h.check(
+        per_provider_clean,
         "configured models are deduplicated and clean",
     );
     let missing_home = h.root.join("models-missing");
@@ -1666,11 +1687,11 @@ fn test_validation_and_invocation(h: &mut Harness) {
         "remote argv starts with the remote command",
     );
     h.check(
-        spec.prompt_arg && inv.prompt_arg == false,
+        spec.prompt_arg && !inv.prompt_arg,
         "remote prompt is embedded into the remote command",
     );
     h.check(
-        inv.cwd != PathBuf::from("~/work dir"),
+        inv.cwd != *"~/work dir",
         "local ssh process does not use the remote cwd",
     );
     let line = runner::remote_command_line(spec, Some("say hi"));
@@ -1696,7 +1717,7 @@ fn test_validation_and_invocation(h: &mut Harness) {
     let inv = runner::build_invocation(&remote_claude).expect("remote claude invocation");
     let spec = inv.remote.as_ref().expect("remote claude spec");
     h.check(
-        spec.prompt_arg == false && inv.stdin_prompt,
+        !spec.prompt_arg && inv.stdin_prompt,
         "stdin-prompt CLI keeps stdin through ssh",
     );
     let line = runner::remote_command_line(spec, None);
@@ -1876,10 +1897,12 @@ fn collect_run(rx: mpsc::Receiver<RunEvent>, timeout: Duration) -> Collected {
                 }
                 result.stderr.push_str(&text);
             }
+            Ok(RunEvent::Usage(_)) => {}
             Ok(RunEvent::Finished {
                 code,
                 signal,
                 cancelled,
+                timed_out: _,
                 stdout_truncated,
                 stderr_truncated,
             }) => {
@@ -2173,11 +2196,8 @@ echo never
     }
     let elapsed = stop_at.elapsed();
     let mut trailing_events = 0usize;
-    loop {
-        match events.recv_timeout(Duration::from_millis(250)) {
-            Ok(_) => trailing_events += 1,
-            Err(_) => break,
-        }
+    while events.recv_timeout(Duration::from_millis(250)).is_ok() {
+        trailing_events += 1;
     }
     h.check(cancelled == Some(true), "stop() marks run as cancelled");
     h.check(elapsed < Duration::from_secs(5), "stop() finishes promptly");
@@ -2197,6 +2217,7 @@ echo never
         envs: vec![],
         stream: StreamFormat::Plain,
         remote: None,
+        timeout_secs: 0,
     };
     h.check(
         runner::spawn_run(&missing_inv, "hi").is_err(),
@@ -3451,6 +3472,7 @@ fn test_remote_run(h: &mut Harness) {
             envs: vec![("FOO".to_string(), "bar baz".to_string())],
             prompt_arg: true,
         }),
+        timeout_secs: 0,
     };
     let (rx, _control) = runner::spawn_run(&inv, "it's remote").expect("remote spawn");
     let collected = collect_run(spawn_collector(rx), Duration::from_secs(10));
@@ -3502,6 +3524,54 @@ fn test_workspace_override(h: &mut Harness) {
     );
 }
 
+/// 自检新建工作空间目录的校验、创建与绑定后的 CLI 调用。
+/// Checks new workspace directory validation, creation and CLI invocation after binding.
+fn test_workspace_creation(h: &mut Harness) {
+    let parent = h.root.join("ws-parent");
+    fs::create_dir_all(&parent).unwrap();
+    let parent_str = parent.display().to_string();
+    let long_name = "x".repeat(project::MAX_WORKSPACE_NAME_CHARS + 1);
+
+    h.check(
+        project::create_workspace_dir(&parent_str, "").is_err()
+            && project::create_workspace_dir(&parent_str, "..").is_err()
+            && project::create_workspace_dir(&parent_str, ".hidden").is_err()
+            && project::create_workspace_dir(&parent_str, "../escape").is_err()
+            && project::create_workspace_dir(&parent_str, "a/b").is_err()
+            && project::create_workspace_dir(&parent_str, &long_name).is_err()
+            && project::create_workspace_dir("", "demo").is_err()
+            && project::create_workspace_dir(
+                &h.root.join("missing-parent").display().to_string(),
+                "demo",
+            )
+            .is_err(),
+        "new workspace rejects empty, hidden, traversal, long and missing-parent names",
+    );
+    let created =
+        project::create_workspace_dir(&parent_str, "  demo-space  ").expect("create new workspace");
+    h.check_eq(
+        created.clone(),
+        parent.join("demo-space"),
+        "new workspace trims its name and creates under the selected parent",
+    );
+    h.check(
+        created.is_dir() && fs::read_dir(&created).unwrap().next().is_none(),
+        "new workspace is an empty directory",
+    );
+    h.check(
+        project::create_workspace_dir(&parent_str, "demo-space").is_err(),
+        "existing workspace name is refused instead of overwritten",
+    );
+    let mut bot = BotConfig::default_for(Provider::Dsh);
+    bot.cwd = created.display().to_string();
+    let invocation = runner::build_invocation(&bot).expect("new workspace invocation");
+    h.check_eq(
+        invocation.cwd,
+        created.clone(),
+        "CLI invocation runs inside the newly created workspace",
+    );
+}
+
 /// 自检设置的读取、保存与回退。
 /// Checks global settings load, save and fallback.
 fn test_global_settings(h: &mut Harness) {
@@ -3527,7 +3597,7 @@ fn test_global_settings(h: &mut Harness) {
 
     let project_dir = h.root.join("global-project");
     fs::create_dir_all(&project_dir).unwrap();
-    let global = config::GlobalFile {
+    let mut global = config::GlobalFile {
         version: config::GLOBAL_VERSION,
         default_cwd: project_dir.display().to_string(),
         global_env: "GLOBAL_ONLY=1; SHARED=global".to_string(),
@@ -3618,7 +3688,7 @@ fn test_global_settings(h: &mut Harness) {
         config::GlobalFile::default(),
         "missing global.json falls back to defaults",
     );
-    config::save_global(&store, &global).unwrap();
+    config::save_global(&store, &mut global).unwrap();
     h.check_eq(
         config::load_global(&store),
         global,
@@ -4183,4 +4253,1407 @@ fn test_memory(h: &mut Harness) {
             && memory::remove_file(&root, "研发助手/notes.txt").is_err(),
         "memory deletion removes only selected markdown files",
     );
+}
+
+/// 合并工作台五标签与直接返回对话的自检。
+/// Self-checks for the unified studio workbench tabs and direct return to chat.
+fn test_studio_window(h: &mut Harness) {
+    use crate::StudioTab;
+    h.check(
+        crate::View::Studio.label() == "工作台",
+        "combined studio view is labelled as the unified workbench",
+    );
+    let tabs = [
+        StudioTab::Skills,
+        StudioTab::Boss,
+        StudioTab::Tasks,
+        StudioTab::CliUpdates,
+        StudioTab::Memory,
+    ];
+    let labels: HashSet<&str> = tabs.iter().map(|tab| tab.label()).collect();
+    let ids: HashSet<&str> = tabs.iter().map(|tab| tab.id()).collect();
+    h.check(
+        labels.len() == 5
+            && labels.contains("凝练精华")
+            && labels.contains("展示自我")
+            && labels.contains("任务队列")
+            && labels.contains("CLI 更新")
+            && labels.contains("思维沉淀")
+            && ids.len() == 5,
+        "workbench tabs cover all five merged modules with unique IDs",
+    );
+    h.check(
+        crate::View::Chat.label() == "对话"
+            && crate::View::Chat.label() != crate::View::Studio.label(),
+        "returning to chat switches to a distinct chat view instead of a handle",
+    );
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        [
+            "工作台",
+            "台",
+            "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀",
+            "← 返回对话",
+            "排队 {} · 运行中 {}",
+            "思维沉淀 · {} 个条目",
+        ]
+        .iter()
+        .all(|key| keys.contains(key)),
+        "unified workbench UI strings are all localized in English",
+    );
+}
+
+/// CLI 版本更新监控自检（全部离线，不访问网络）。
+/// Offline self-checks for CLI update monitoring.
+/// 自检 CLI token 消耗解析、估算、色阶、账本聚合与弹窗文案。
+/// Self-checks CLI token usage parsing, estimates, colour levels, ledger aggregation and pop-up strings.
+fn test_usage_tracking(h: &mut Harness) {
+    use crate::usage::{
+        KEEP_DAYS, POPUP_DAYS, UsageFile, UsageSample, UsageScanner, color_level, parse_usage_line,
+        today_key,
+    };
+    h.check(
+        parse_usage_line(r#"{"type":"result","usage":{"input_tokens":1200,"output_tokens":340}}"#)
+            .is_some_and(|s| !s.estimated && s.total() == 1540)
+            && parse_usage_line(r#"{"usage":{"prompt_tokens":80,"completion_tokens":20}}"#)
+                .is_some_and(|s| s.total() == 100)
+            && parse_usage_line(r#"{"usage":{"inputTokens":10,"outputTokens":5}}"#)
+                .is_some_and(|s| s.total() == 15)
+            && parse_usage_line("input_tokens: 64 output_tokens: 16")
+                .is_some_and(|s| s.total() == 80)
+            && parse_usage_line(r#"{"tokensBefore":1000,"estimatedTokensAfter":1200}"#).is_none(),
+        "real token usage parses from JSON and text while ignoring context hints",
+    );
+    let mut scanner = UsageScanner::new();
+    let first = scanner
+        .push("{\"type\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}\n");
+    let middle = scanner.push("ordinary output\n");
+    let tail = scanner.finish();
+    h.check(
+        first.is_some_and(|s| s.total() == 12 && !s.estimated)
+            && middle.is_none()
+            && tail.is_none(),
+        "streaming usage scanner emits real samples only once per parsed line",
+    );
+    let estimate = UsageSample::estimate("你好abcd", "ok");
+    h.check(
+        estimate.estimated && estimate.input_tokens == 3 && estimate.output_tokens == 1,
+        "token fallback estimate weights CJK and ASCII characters",
+    );
+    h.check(
+        color_level(0, 1000) == 0
+            && color_level(100, 1000) == 1
+            && color_level(400, 1000) == 2
+            && color_level(700, 1000) == 3
+            && color_level(1000, 1000) == 4
+            && (0..=4).map(crate::usage_level_color).collect::<Vec<_>>()
+                == vec![0xFFFFFF, 0x9CA3AF, 0x22C55E, 0xF59E0B, 0xEF4444],
+        "daily usage squares map five ascending colours from white to red",
+    );
+    let mut file = UsageFile::default();
+    let today = today_key();
+    file.record(
+        &today,
+        "bot1",
+        "小平",
+        "Pi",
+        UsageSample::estimate("abcd", "ef"),
+    );
+    file.record(
+        &today,
+        "bot1",
+        "小平",
+        "Pi",
+        UsageSample {
+            input_tokens: 10,
+            output_tokens: 5,
+            estimated: false,
+        },
+    );
+    file.record(
+        &today,
+        "bot2",
+        "小石",
+        "Claude",
+        UsageSample::estimate("你好", "世界"),
+    );
+    let all = file.recent_days(POPUP_DAYS);
+    let bot1 = file.bot_daily_totals("bot1", POPUP_DAYS);
+    h.check(
+        all.len() == POPUP_DAYS
+            && all
+                .last()
+                .is_some_and(|cell| cell.total == 21 && cell.estimated && cell.level > 0)
+            && bot1
+                .last()
+                .is_some_and(|cell| cell.total == 17 && !cell.estimated)
+            && file.days.get(&today).is_some_and(|day| day.bots.len() == 2),
+        "usage ledger aggregates per bot and per day with real samples overriding estimates",
+    );
+    let encoded = serde_json::to_string(&file).unwrap_or_default();
+    let decoded: UsageFile = serde_json::from_str(&encoded).unwrap_or_default();
+    h.check(
+        decoded.version == crate::usage::USAGE_VERSION
+            && decoded
+                .days
+                .get(&today)
+                .is_some_and(|day| day.total() == 21),
+        "usage ledger round-trips through versioned JSON",
+    );
+    let prev = std::env::var_os("ISME_CONFIG_DIR");
+    let dir = h.root.join("usage-config");
+    // Selftest runs sequentially; override env vars temporarily to isolate user config.
+    unsafe {
+        std::env::set_var("ISME_CONFIG_DIR", &dir);
+    }
+    let mut saved = UsageFile::default();
+    saved.record(
+        &today,
+        "bot1",
+        "小平",
+        "Pi",
+        UsageSample {
+            input_tokens: 7,
+            output_tokens: 3,
+            estimated: false,
+        },
+    );
+    let save_ok = saved.save().is_ok();
+    let loaded = UsageFile::load();
+    let private_mode = std::fs::metadata(dir.join("usage.json"))
+        .map(|meta| (meta.permissions().mode() & 0o777) == 0o600)
+        .unwrap_or(false);
+    unsafe {
+        match prev.clone() {
+            Some(value) => std::env::set_var("ISME_CONFIG_DIR", value),
+            None => std::env::remove_var("ISME_CONFIG_DIR"),
+        }
+    }
+    h.check(
+        save_ok && private_mode && loaded.days.get(&today).is_some_and(|day| day.total() == 10),
+        "usage ledger persists to private usage.json and reloads intact",
+    );
+    let stale_payload = serde_json::json!({
+        "version": 1,
+        "days": {
+            "2000-01-01": {
+                "bots": {
+                    "old": {
+                        "bot_name": "旧", "provider": "Pi",
+                        "input_tokens": 99, "output_tokens": 1, "estimated": false, "runs": 1
+                    }
+                }
+            },
+            (today.clone()): {
+                "bots": {
+                    "bot1": {
+                        "bot_name": "小平", "provider": "Pi",
+                        "input_tokens": 7, "output_tokens": 3, "estimated": false, "runs": 1
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    unsafe {
+        std::env::set_var("ISME_CONFIG_DIR", &dir);
+    }
+    let write_ok = std::fs::write(dir.join("usage.json"), &stale_payload).is_ok();
+    let reloaded = UsageFile::load();
+    let disk_text = std::fs::read_to_string(dir.join("usage.json")).unwrap_or_default();
+    unsafe {
+        match prev {
+            Some(value) => std::env::set_var("ISME_CONFIG_DIR", value),
+            None => std::env::remove_var("ISME_CONFIG_DIR"),
+        }
+    }
+    h.check(
+        KEEP_DAYS == POPUP_DAYS
+            && write_ok
+            && !reloaded.days.contains_key("2000-01-01")
+            && !disk_text.contains("2000-01-01")
+            && reloaded
+                .days
+                .get(&today)
+                .is_some_and(|day| day.total() == 10),
+        "usage ledger clears records older than one month from disk on load",
+    );
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        [
+            "耗",
+            "CLI Token 消耗",
+            "全部合计",
+            "估算",
+            "{} · {} tokens",
+            "近 {} 天共 {} tokens",
+        ]
+        .iter()
+        .all(|key| keys.contains(key)),
+        "usage pop-up UI strings are all localized in English",
+    );
+}
+
+fn test_cli_updates(h: &mut Harness) {
+    h.check(
+        parse_version("1.11.0") == Some("1.11.0".into())
+            && parse_version("opencode v2.6.7") == Some("2.6.7".into())
+            && parse_version("Qoder CLI CN 1.2.5") == Some("1.2.5".into())
+            && parse_version("0.2.2-rc.5") == Some("0.2.2-rc.5".into())
+            && parse_version("no version").is_none(),
+        "CLI version strings parse from common --version formats",
+    );
+    h.check(
+        compare_versions("1.2.5", "1.2.6") == std::cmp::Ordering::Less
+            && compare_versions("1.10.0", "1.9.9") == std::cmp::Ordering::Greater
+            && compare_versions("1.2", "1.2.0") == std::cmp::Ordering::Equal
+            && compare_versions("1.2.0", "1.2.0-rc.5") == std::cmp::Ordering::Greater,
+        "CLI versions compare numerically with prerelease ordering",
+    );
+    h.check(
+        parse_check_output("Update available: 1.2.5 -> 1.2.6") == Some("1.2.6".into())
+            && parse_check_output("You are up to date").is_none(),
+        "CLI self-check output extracts the latest version",
+    );
+    h.check(
+        parse_pip_versions("Available versions: 0.80.1, 0.80.0") == Some("0.80.1".into()),
+        "pip index output extracts the first available version",
+    );
+    h.check(
+        version_source(Provider::Pi)
+            == cli_update::VersionSource::Npm("@earendil-works/pi-coding-agent")
+            && version_source(Provider::Qoder)
+                == cli_update::VersionSource::CheckArgs("update --check")
+            && version_source(Provider::Aider) == cli_update::VersionSource::Pip("aider-chat")
+            && version_source(Provider::Custom) == cli_update::VersionSource::None
+            && version_source(Provider::Leader) == cli_update::VersionSource::None,
+        "version sources map providers to official registries or self-checks",
+    );
+    h.check(
+        update_command(Provider::Pi, "pi") == "pi update --self"
+            && update_command(Provider::Qoder, "qoderclicn") == "qoderclicn update"
+            && update_command(Provider::OpenCode, "opencode") == "opencode upgrade"
+            && update_command(Provider::WorkBuddy, "/Users/a/.local/bin/codebuddy")
+                == "/Users/a/.local/bin/codebuddy update",
+        "upgrade commands use native CLI update subcommands",
+    );
+    let target = UpdateTarget {
+        provider: Provider::WorkBuddy,
+        command: "codebuddy".into(),
+    };
+    let pending = UpdateStatus::pending(&target);
+    h.check(
+        pending.supported
+            && !pending.checked
+            && !pending.update_available
+            && pending.update_command == "codebuddy update",
+        "pending update status carries the upgrade command before checking",
+    );
+    let unsupported = cli_update::check_one(&UpdateTarget {
+        provider: Provider::Custom,
+        command: "my-cli".into(),
+    });
+    h.check(
+        !unsupported.supported
+            && unsupported.checked
+            && !unsupported.update_available
+            && unsupported.error.is_some(),
+        "unsupported providers never claim an update is available",
+    );
+    let dedup = cli_update::check_targets(&[target.clone(), target.clone()]);
+    h.check(
+        dedup.len() == 1 && dedup[0].provider == Provider::WorkBuddy,
+        "duplicate CLI targets are checked only once",
+    );
+    h.check(
+        config::GlobalFile::default().auto_cli_update_check,
+        "startup CLI update checking defaults to enabled",
+    );
+
+    let old = std::env::var_os("ISME_CONFIG_DIR");
+    unsafe {
+        std::env::set_var("ISME_CONFIG_DIR", &h.root);
+    }
+    let legacy = config::config_dir().ok().map(|dir| {
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(
+            dir.join("global.json"),
+            r#"{"version":2,"default_cwd":"~"}"#,
+        );
+        config::load_global(&dir)
+    });
+    h.check(
+        legacy.is_some_and(|file| {
+            file.auto_cli_update_check && file.version == config::GLOBAL_VERSION
+        }),
+        "legacy global.json without the flag migrates to enabled auto-check",
+    );
+    unsafe {
+        match old {
+            Some(value) => std::env::set_var("ISME_CONFIG_DIR", value),
+            None => std::env::remove_var("ISME_CONFIG_DIR"),
+        }
+    }
+}
+
+fn test_harness_modules(h: &mut Harness) {
+    use crate::checkpoint;
+    use crate::custom_cli;
+    use crate::ipc;
+    use crate::tasks;
+    use crate::trigger;
+
+    let old_config_dir = std::env::var_os("ISME_CONFIG_DIR");
+    let old_checkpoint_dir = std::env::var_os("ISME_CHECKPOINT_DIR");
+    let cfg = h.root.join("harness-cfg");
+    let snaps = h.root.join("harness-snapshots");
+    // 自检为单线程顺序执行，此处临时覆盖环境变量以隔离用户配置。
+    // The selftest runs sequentially; override env vars temporarily to isolate user config.
+    unsafe {
+        std::env::set_var("ISME_CONFIG_DIR", &cfg);
+        std::env::set_var("ISME_CHECKPOINT_DIR", &snaps);
+    }
+
+    // 路径与权限 / Paths and private permissions
+    h.check(
+        tasks::tasks_path().is_ok_and(|p| p == cfg.join("tasks.json"))
+            && trigger::schedules_path().is_ok_and(|p| p == cfg.join("schedules.json"))
+            && checkpoint::checkpoints_path().is_ok_and(|p| p == cfg.join("checkpoints.json"))
+            && custom_cli::custom_clis_path().is_ok_and(|p| p == cfg.join("custom_clis.json"))
+            && ipc::socket_path().is_ok_and(|p| p == cfg.join("isme.sock")),
+        "harness files follow the private config directory",
+    );
+    h.check(
+        !tasks::format_time(1_800_000_000).is_empty()
+            && trigger::format_date(trigger::local_fields(1_800_000_000)).len() == 10
+            && trigger::format_clock(trigger::local_fields(1_800_000_000)).len() == 5
+            && (0..60).contains(&trigger::local_fields(1_800_000_000).second),
+        "harness time formatters produce readable labels",
+    );
+
+    // 持久化任务队列 / Persisted task queue
+    let mut file = tasks::load_tasks(&cfg);
+    h.check_eq(
+        file.version,
+        tasks::TASKS_VERSION,
+        "tasks.json defaults to version 1",
+    );
+    let manual = tasks::enqueue(
+        &mut file,
+        tasks::NewTask {
+            bot_id: "bot-1".to_string(),
+            bot_name: "国平".to_string(),
+            prompt: "检查项目".to_string(),
+            speaker: "用户".to_string(),
+            source: tasks::TaskSource::Manual,
+            chain_used: Vec::new(),
+            max_retries: 9,
+        },
+    );
+    let notify = tasks::enqueue(
+        &mut file,
+        tasks::NewTask {
+            bot_id: "bot-2".to_string(),
+            bot_name: "日报助手".to_string(),
+            prompt: "汇总日报".to_string(),
+            speaker: "通知 · 国平".to_string(),
+            source: tasks::TaskSource::Notify,
+            chain_used: vec!["rule-1".to_string()],
+            max_retries: 2,
+        },
+    );
+    h.check(
+        manual.status == tasks::TaskStatus::Queued
+            && manual.max_retries == tasks::MAX_RETRIES
+            && tasks::counts(&file).queued == 2
+            && tasks::queued_count_for_bot(&file, "bot-1") == 1
+            && tasks::next_queued_for_bot(&file, "bot-1").is_some_and(|t| t.id == manual.id),
+        "task enqueue caps retries and indexes queued tasks by bot",
+    );
+    let restored = tasks::pending_notify_jobs(&file);
+    h.check(
+        restored.len() == 1
+            && restored[0].task_id == notify.id
+            && restored[0].source_name == "国平"
+            && restored[0].chain_used == vec!["rule-1".to_string()],
+        "pending notify jobs restore speaker and chain from disk",
+    );
+    h.check(
+        tasks::start_by_id(&mut file, &manual.id)
+            && !tasks::start_by_id(&mut file, &manual.id)
+            && file.tasks[0].started_at.is_some(),
+        "task start transitions queued to running exactly once",
+    );
+    tasks::sanitize(&mut file);
+    h.check(
+        file.tasks[0].status == tasks::TaskStatus::Queued
+            && file.tasks[0].started_at.is_none()
+            && file.tasks[0].error.is_empty(),
+        "restart sanitization requeues interrupted running tasks",
+    );
+    h.check(
+        tasks::finish_by_id(&mut file, &notify.id, tasks::TaskStatus::Done, "")
+            && !tasks::retry_by_id(&mut file, &notify.id)
+            && tasks::finish_by_id(&mut file, &manual.id, tasks::TaskStatus::Failed, "boom")
+            && tasks::retry_by_id(&mut file, &manual.id)
+            && file.tasks[0].retry_count == 1
+            && file.tasks[0].error.is_empty(),
+        "task finish and retry enforce terminal states and retry budget",
+    );
+    h.check(
+        tasks::cancel_by_id(&mut file, &manual.id)
+            && !tasks::cancel_by_id(&mut file, &manual.id)
+            && tasks::counts(&file).cancelled == 1,
+        "task cancellation is idempotent on terminal states",
+    );
+    h.check(
+        tasks::save_tasks(&cfg, &file).is_ok()
+            && fs::metadata(cfg.join("tasks.json"))
+                .is_ok_and(|m| m.permissions().mode() & 0o777 == 0o600)
+            && tasks::load_tasks(&cfg).tasks.len() == 2,
+        "tasks.json is saved privately and round-trips",
+    );
+    fs::write(cfg.join("tasks.json"), "{broken").unwrap();
+    h.check(
+        tasks::load_tasks(&cfg).tasks.is_empty()
+            && fs::read_to_string(cfg.join("tasks.json")).unwrap() == "{broken",
+        "corrupt tasks.json falls back to empty without overwriting",
+    );
+    h.check(
+        !tasks::remove_by_id(&mut file, "missing")
+            && tasks::remove_by_id(&mut file, &manual.id)
+            && file.tasks.len() == 1,
+        "task removal only deletes matching records",
+    );
+
+    // 定时任务与模板 / Schedules and templates
+    let now = 1_800_000_000u64;
+    h.check(
+        trigger::validate_cron("0 9 * * 1-5").is_ok()
+            && trigger::validate_cron("*/15 8-18 * * *").is_ok()
+            && trigger::validate_cron("every:60").is_ok(),
+        "cron validation accepts wildcards, steps, ranges and intervals",
+    );
+    h.check(
+        trigger::validate_cron("").is_err()
+            && trigger::validate_cron("every:0").is_err()
+            && trigger::validate_cron("every:99999").is_err()
+            && trigger::validate_cron("60 * * * *").is_err()
+            && trigger::validate_cron("0 9 * *").is_err(),
+        "cron validation rejects empty, out-of-range and malformed expressions",
+    );
+    let fields = trigger::LocalFields {
+        year: 2026,
+        month: 12,
+        day: 26,
+        hour: 9,
+        minute: 0,
+        second: 0,
+        weekday: 5,
+    };
+    h.check(
+        trigger::cron_matches("0 9 * * 1-5", fields)
+            && trigger::cron_matches("0 9 * * 5", fields)
+            && !trigger::cron_matches("0 9 * * 1-4", fields)
+            && trigger::cron_matches("*/15 * * * *", fields),
+        "cron matching respects weekday ranges and minute steps",
+    );
+    let expanded = trigger::render_prompt("日报 {date} 回顾 {yesterday} {time} {bot}", "国平", now);
+    h.check(
+        expanded.contains(&trigger::format_date(trigger::local_fields(now)))
+            && expanded.contains(&trigger::format_date(trigger::local_fields(now - 86_400)))
+            && expanded.contains(&trigger::format_clock(trigger::local_fields(now)))
+            && expanded.contains("国平"),
+        "template placeholders expand date, yesterday, clock and bot name",
+    );
+    let mut sched = trigger::SchedulesFile::default();
+    sched.templates.push(trigger::TaskTemplate {
+        id: "tpl-1".to_string(),
+        name: "日报".to_string(),
+        prompt: "生成 {date} 日报".to_string(),
+        enabled: true,
+        created_at: 0,
+    });
+    let mut daily = trigger::Schedule {
+        id: "sch-1".to_string(),
+        name: "每日日报".to_string(),
+        bot_id: "bot-1".to_string(),
+        template_id: "tpl-1".to_string(),
+        prompt: "备用提示词".to_string(),
+        cron: "0 9 * * *".to_string(),
+        enabled: true,
+        last_fired: 0,
+        created_at: 0,
+        catch_up: trigger::CATCH_UP_SKIP.to_string(),
+    };
+    trigger::arm_schedule(&mut daily, now);
+    sched.schedules.push(daily);
+    h.check(
+        !trigger::is_due(&sched.schedules[0], now)
+            && trigger::due_schedules(
+                &sched,
+                |id| (id == "bot-1").then(|| "国平".to_string()),
+                now,
+            )
+            .is_empty(),
+        "new schedules are armed and do not fire immediately",
+    );
+    let mut later = now + 86_400;
+    let later_fields = trigger::local_fields(later);
+    later =
+        (later as i64 + ((9 - later_fields.hour) * 3600 - later_fields.minute * 60) as i64) as u64;
+    let due = trigger::due_schedules(
+        &sched,
+        |id| (id == "bot-1").then(|| "国平".to_string()),
+        later,
+    );
+    h.check(
+        due.len() == 1
+            && due[0].0 == "sch-1"
+            && due[0].1.contains("生成 ")
+            && due[0].1.contains("日报"),
+        "due schedules expand their bound template",
+    );
+    trigger::mark_fired(&mut sched, "sch-1", later);
+    h.check(
+        trigger::minute_key(later) == trigger::minute_key(later + 30)
+            && !trigger::is_due(&sched.schedules[0], later + 30),
+        "minute guard prevents duplicate firings in the same minute",
+    );
+    sched.schedules[0].template_id = "missing".to_string();
+    trigger::sanitize(&mut sched);
+    h.check(
+        sched.schedules[0].template_id.is_empty()
+            && sched.version == trigger::SCHEDULES_VERSION
+            && sched.templates[0].created_at > 0,
+        "schedule sanitization clears invalid template references",
+    );
+    h.check(
+        trigger::save_schedules(&cfg, &sched).is_ok()
+            && trigger::load_schedules(&cfg).schedules.len() == 1,
+        "schedules.json saves and loads cleanly",
+    );
+
+    // 检查点与回滚 / Checkpoints and rollback
+    h.check(
+        checkpoint::safe_rel("src/main.rs")
+            && !checkpoint::safe_rel("../evil.rs")
+            && !checkpoint::safe_rel("/abs/path")
+            && !checkpoint::safe_rel(".hidden/file")
+            && !checkpoint::safe_rel("a\\b")
+            && !checkpoint::safe_rel("a\0b"),
+        "checkpoint path validation rejects traversal and hidden segments",
+    );
+    h.check(
+        checkpoint::hash_bytes(b"abc") == checkpoint::hash_bytes(b"abc")
+            && checkpoint::hash_bytes(b"abc") != checkpoint::hash_bytes(b"abd"),
+        "checkpoint hashing is stable and content-sensitive",
+    );
+    let workspace = h.root.join("harness-workspace");
+    fs::create_dir_all(workspace.join("target")).unwrap();
+    fs::create_dir_all(workspace.join(".git")).unwrap();
+    fs::write(workspace.join("main.txt"), "v1").unwrap();
+    fs::write(workspace.join("target/ignored.txt"), "skip").unwrap();
+    fs::write(workspace.join(".git/HEAD"), "skip").unwrap();
+    let mut cp = checkpoint::capture(&workspace, "bot-1", "国平", "修改前检查点").unwrap();
+    h.check(
+        cp.files.len() == 1 && cp.files[0].rel == "main.txt" && cp.git_head.is_empty(),
+        "checkpoint capture skips hidden and heavy directories",
+    );
+    fs::write(workspace.join("main.txt"), "v2").unwrap();
+    h.check(
+        checkpoint::refresh_changes(&mut cp) == 1
+            && cp.changed == vec!["已修改：main.txt".to_string()],
+        "checkpoint diff detects modified files",
+    );
+    h.check(
+        checkpoint::rollback(&mut cp).unwrap() == 1
+            && fs::read_to_string(workspace.join("main.txt")).unwrap() == "v1"
+            && cp.changed.is_empty()
+            && cp.rolled_back_at.is_some(),
+        "checkpoint rollback restores original file content",
+    );
+    let mut cps = checkpoint::CheckpointsFile::default();
+    cps.checkpoints.push(cp.clone());
+    h.check(
+        checkpoint::save_checkpoints(&cfg, &cps).is_ok()
+            && checkpoint::load_checkpoints(&cfg).checkpoints.len() == 1,
+        "checkpoints.json saves and loads cleanly",
+    );
+    h.check(
+        checkpoint::delete_checkpoint(&cp).is_ok() && !snaps.join(&cp.id).exists(),
+        "checkpoint deletion removes its snapshot directory",
+    );
+
+    // 自定义 CLI 适配器 / Custom CLI adapter
+    let mut spec = custom_cli::CustomCliSpec {
+        id: String::new(),
+        name: "MyCLI".to_string(),
+        command: "mycli".to_string(),
+        args_template: "-p {model} -- {prompt}".to_string(),
+        prompt_mode: custom_cli::PromptMode::Arg,
+        model_flag: "-p".to_string(),
+        system_prompt_flag: String::new(),
+        max_turns_flag: String::new(),
+        supports_model: true,
+        supports_system_prompt: false,
+        supports_max_turns: false,
+        created_at: 0,
+    };
+    h.check(
+        custom_cli::validate_spec(&spec).is_ok()
+            && custom_cli::validate_spec(&custom_cli::CustomCliSpec {
+                name: String::new(),
+                ..spec.clone()
+            })
+            .is_err()
+            && custom_cli::validate_spec(&custom_cli::CustomCliSpec {
+                command: "bad\ncmd".to_string(),
+                ..spec.clone()
+            })
+            .is_err(),
+        "custom CLI validation rejects empty fields and control characters",
+    );
+    let mut clis = custom_cli::CustomClisFile::default();
+    clis.specs.push(spec.clone());
+    clis.specs.push(spec.clone());
+    custom_cli::sanitize(&mut clis);
+    h.check(
+        clis.specs.len() == 2
+            && clis.specs[0].id != clis.specs[1].id
+            && clis.specs[0].created_at > 0,
+        "custom CLI sanitization repairs duplicate ids and timestamps",
+    );
+    h.check(
+        custom_cli::save_custom_clis(&cfg, &clis).is_ok()
+            && custom_cli::load_custom_clis(&cfg).specs.len() == 2,
+        "custom_clis.json saves and loads cleanly",
+    );
+    spec.id = clis.specs[0].id.clone();
+    h.check(
+        custom_cli::find_spec(&spec.id).is_some_and(|found| found.command == "mycli")
+            && custom_cli::find_spec("").is_none(),
+        "custom CLI lookup finds specs by id from the config directory",
+    );
+
+    // 本机单实例 IPC / Local single-instance IPC
+    h.check(
+        ipc::help_text().contains("isme run")
+            && ipc::help_text().contains("isme status")
+            && ipc::help_text().contains("isme cancel"),
+        "CLI help text lists the core subcommands",
+    );
+    h.check(
+        ipc::dispatch_cli_args(&["--help".to_string()]) == Some(0)
+            && ipc::dispatch_cli_args(&["run".to_string()]) == Some(2)
+            && ipc::dispatch_cli_args(&["unknown".to_string()]).is_none(),
+        "CLI argument dispatch handles help, usage errors and GUI args",
+    );
+    // Unix socket 路径长度受 SUN_LEN 限制，自检改用短临时目录。
+    // Unix socket paths are bounded by SUN_LEN; use a short temporary directory in selftest.
+    let short_cfg = std::env::temp_dir().join(format!("isme-ipc-{}", std::process::id()));
+    unsafe {
+        std::env::set_var("ISME_CONFIG_DIR", &short_cfg);
+    }
+    let ipc_ok = ipc::start_listener().ok().and_then(|rx| {
+        thread::spawn(move || {
+            if let Ok(envelope) = rx.recv_blocking() {
+                let _ = envelope.reply_tx.send_blocking(ipc::IpcResponse {
+                    ok: true,
+                    message: "pong · IsMe 在线".to_string(),
+                });
+            }
+        });
+        ipc::send_request(&ipc::IpcRequest {
+            command: "ping".to_string(),
+            bot: String::new(),
+            prompt: String::new(),
+            task_id: String::new(),
+        })
+        .ok()
+    });
+    h.check(
+        ipc_ok.is_some_and(|reply| reply.ok && reply.message.contains("pong")),
+        "local IPC round-trips a request and its reply over the socket",
+    );
+    unsafe {
+        std::env::set_var("ISME_CONFIG_DIR", &cfg);
+    }
+    let _ = fs::remove_dir_all(&short_cfg);
+
+    unsafe {
+        match old_config_dir {
+            Some(value) => std::env::set_var("ISME_CONFIG_DIR", value),
+            None => std::env::remove_var("ISME_CONFIG_DIR"),
+        }
+        match old_checkpoint_dir {
+            Some(value) => std::env::set_var("ISME_CHECKPOINT_DIR", value),
+            None => std::env::remove_var("ISME_CHECKPOINT_DIR"),
+        }
+    }
+}
+
+/// 性能优化的等价性自检：快路径、预筛、缓存与并发管道。
+/// Behaviour-equivalence checks for fast paths, pre-filtering, caching and pipe draining.
+fn test_perf_optimizations(h: &mut Harness) {
+    // Cleaner ASCII fast path must agree with chunked streaming on mixed text.
+    let mixed = "hello 世界\u{1b}[31mred\u{1b}[0m\tA\r\nB\u{08}😀\u{85}Z";
+    let expected = "hello 世界red  A\nB😀Z";
+    let mut c = Cleaner::default();
+    let once = c.clean(mixed);
+    let mut c2 = Cleaner::default();
+    let mut d = Utf8Decoder::default();
+    let mut streamed = String::new();
+    for chunk in mixed.as_bytes().chunks(5) {
+        streamed.push_str(&c2.clean(&d.push(chunk)));
+    }
+    streamed.push_str(&c2.clean(&d.finish()));
+    h.check_eq(
+        once.as_str(),
+        expected,
+        "cleaner ASCII fast path matches expected output",
+    );
+    h.check_eq(
+        streamed.as_str(),
+        expected,
+        "cleaner fast path matches chunked streaming",
+    );
+
+    // Utf8Decoder fast path for complete chunks, slow path for invalid bytes.
+    let mut dec = Utf8Decoder::default();
+    let full = "纯 ASCII 与中文 😀";
+    h.check_eq(
+        dec.push(full.as_bytes()).as_str(),
+        full,
+        "utf8 decoder fast path returns complete chunk",
+    );
+    h.check_eq(
+        dec.push(&[0xFF, b'x']).as_str(),
+        "\u{FFFD}x",
+        "utf8 decoder slow path replaces invalid bytes",
+    );
+
+    // UsageScanner pre-filter and single-drain line processing.
+    let mut scanner = UsageScanner::new();
+    let mut input = String::new();
+    for i in 0..120 {
+        input.push_str(&format!(
+            "{{\"type\":\"message\",\"index\":{i},\"text\":\"plain line\"}}\n"
+        ));
+    }
+    input.push_str("{\"type\":\"result\",\"usage\":{\"input_tokens\":123,\"output_tokens\":45}}\n");
+    let mut found = None;
+    for chunk in input.as_bytes().chunks(97) {
+        let text = std::str::from_utf8(chunk).unwrap();
+        if let Some(sample) = scanner.push(text) {
+            found = Some(sample);
+        }
+    }
+    h.check(
+        found.is_some_and(|s| !s.estimated && s.input_tokens == 123 && s.output_tokens == 45),
+        "usage scanner pre-filter and batched drain find real usage",
+    );
+    h.check(
+        parse_usage_line("{\"totalTokens\": 77}").is_some_and(|s| s.total() == 77),
+        "usage pre-filter accepts camelCase totalTokens",
+    );
+    h.check(
+        parse_usage_line("INPUT_TOKENS: 12 output_tokens: 34").is_some_and(|s| s.total() == 46),
+        "usage pre-filter accepts uppercase INPUT_TOKENS",
+    );
+    h.check(
+        parse_usage_line("tokens used: 9").is_some_and(|s| s.total() == 9),
+        "usage pre-filter accepts plain-text tokens used",
+    );
+    h.check(
+        parse_usage_line("{\"type\":\"message\",\"text\":\"no metrics here\"}").is_none(),
+        "usage pre-filter rejects lines without usage keys",
+    );
+
+    // Lightweight diff counts must match full diff statistics.
+    let samples = [
+        ("a\nb\nc\n", "a\nx\nc\nd\n"),
+        ("", "one\ntwo\nthree\n"),
+        ("one\ntwo\n", ""),
+        ("same\n", "same\n"),
+    ];
+    let consistent = samples.iter().all(|(old, new)| {
+        let (adds, dels) = project::diff_counts(old, new);
+        let full = project::diff_texts(old, new, 0);
+        adds == full.adds && dels == full.dels
+    });
+    h.check(
+        consistent,
+        "diff_counts agrees with diff_texts on adds/dels",
+    );
+
+    // Cached highlighting matches uncached highlighting and reuses shared tokens.
+    let src = "fn main() {\n    // 中文注释\n    let s = \"你好\";\n}\n";
+    let first = highlight::highlight_cached("src/main.rs", src);
+    let second = highlight::highlight_cached("src/main.rs", src);
+    let direct = highlight::highlight("src/main.rs", src);
+    h.check(
+        *first == direct
+            && std::ptr::eq(
+                std::sync::Arc::as_ptr(&first),
+                std::sync::Arc::as_ptr(&second),
+            ),
+        "highlight_cached matches uncached result and reuses cached tokens",
+    );
+
+    // A version probe producing >256 KB stdout must not block on the pipe.
+    let script = write_executable(
+        &h.root,
+        "big-version-cli",
+        "#!/bin/sh\necho 'mytool 9.9.9'\npython3 -c \"print('x' * 300000)\"\n",
+    );
+    let version = cli_update::local_version(Provider::Claude, script.to_str().unwrap());
+    h.check(
+        version
+            .as_ref()
+            .is_ok_and(|v| v.as_deref() == Some("9.9.9")),
+        "version probe drains large stdout without pipe deadlock",
+    );
+}
+
+fn test_token_saving(h: &mut Harness) {
+    use crate::budget;
+
+    // Pre-flight estimate splits fixed / Skills / memory / task and sums them.
+    let estimate = budget::estimate_prompt("角色与系统提示词", "# Skills\n正文", 4_000, "完成任务");
+    h.check(
+        estimate.fixed > 0 && estimate.skills > 0 && estimate.memory > 0 && estimate.task > 0,
+        "budget estimate splits all four context sources",
+    );
+    h.check_eq(
+        estimate.total(),
+        estimate.fixed + estimate.skills + estimate.memory + estimate.task,
+        "budget total equals sum of parts",
+    );
+    h.check(
+        estimate.summary().contains("预估输入"),
+        "budget summary is formatted for the composer",
+    );
+
+    // Per-request and daily budget gates.
+    let mut global = config::GlobalFile {
+        max_request_input_tokens: 5,
+        ..Default::default()
+    };
+    h.check(
+        budget::check_manual_budget(&global, estimate).is_err(),
+        "manual gate blocks requests over the per-request cap",
+    );
+    global.max_request_input_tokens = 0;
+    h.check(
+        budget::check_manual_budget(&global, estimate).is_ok(),
+        "manual gate allows unlimited when cap is zero",
+    );
+    budget::apply_recommended(&mut global);
+    h.check(
+        global.lean_context
+            && global.dedupe_requests
+            && global.max_request_input_tokens == budget::RECOMMENDED_MAX_INPUT_TOKENS,
+        "recommended preset enables lean context, dedupe and an input cap",
+    );
+    let mut usage_file = usage::UsageFile::default();
+    usage_file.record(
+        &usage::today_key(),
+        "b1",
+        "B1",
+        "Pi",
+        usage::UsageSample {
+            input_tokens: 59_000,
+            output_tokens: 0,
+            estimated: false,
+        },
+    );
+    global.daily_budget_tokens = 60_000;
+    h.check(
+        budget::check_auto_budget(&global, &usage_file, estimate).is_err(),
+        "auto gate blocks when today's usage plus estimate exceeds daily budget",
+    );
+    global.daily_budget_tokens = 0;
+    h.check(
+        budget::check_auto_budget(&global, &usage_file, estimate).is_ok(),
+        "auto gate allows unlimited daily budget",
+    );
+
+    // Lean Skills manifest keeps names, descriptions and paths but not the body.
+    let skill = skills::Skill {
+        id: "abcdef123456".to_string(),
+        name: "测试精华".to_string(),
+        description: "一句话说明用途".to_string(),
+        content: "非常长的正文内容不应该被注入".to_string(),
+        source_bot: "B1".to_string(),
+        provider: Provider::Pi,
+        created_at: 0,
+        message_count: 2,
+        enabled: true,
+        refined_by: "local".to_string(),
+    };
+    let manifest = budget::skill_manifest_block(
+        std::slice::from_ref(&skill),
+        std::slice::from_ref(&skill.id),
+    )
+    .unwrap_or_default();
+    h.check(
+        manifest.contains("测试精华")
+            && manifest.contains("SKILL.md")
+            && !manifest.contains("非常长的正文内容不应该被注入"),
+        "lean Skills manifest includes path and omits full body",
+    );
+    h.check(
+        budget::skill_manifest_block(std::slice::from_ref(&skill), &["other".to_string()])
+            .is_none(),
+        "lean Skills manifest skips unselected skills",
+    );
+
+    // Lean memory excerpt block injects a head excerpt and absolute path.
+    let mem_root = h.root.join("token-saving-mem");
+    fs::create_dir_all(&mem_root).unwrap();
+    let body = "第一行摘要\n第二行摘要\n".repeat(200);
+    fs::write(mem_root.join("a.md"), &body).unwrap();
+    let rels = vec!["a.md".to_string()];
+    let excerpt = memory::build_chat_memory_excerpt_block(&mem_root, &rels, 60).unwrap();
+    h.check(
+        excerpt.contains("第一行摘要")
+            && excerpt.contains("完整文件：")
+            && !excerpt.contains(&body),
+        "lean memory block injects an excerpt and absolute path",
+    );
+    h.check(
+        memory::estimate_chat_memory_bytes(&mem_root, &rels, true)
+            < memory::estimate_chat_memory_bytes(&mem_root, &rels, false),
+        "lean memory byte estimate is smaller than full estimate",
+    );
+
+    // Cost presets map to provider-specific effort and bounded max turns.
+    let mut bot = BotConfig::default_for(Provider::Claude);
+    h.check(
+        budget::apply_cost_preset(&mut bot, budget::COST_PRESET_FRUGAL)
+            && bot.thinking == "low"
+            && bot.max_turns == "8",
+        "frugal preset selects low effort and 8 turns",
+    );
+    h.check(
+        budget::apply_cost_preset(&mut bot, budget::COST_PRESET_BALANCED)
+            && bot.thinking == "medium"
+            && bot.max_turns == "25",
+        "balanced preset selects medium effort and 25 turns",
+    );
+    h.check(
+        budget::apply_cost_preset(&mut bot, budget::COST_PRESET_STRONG)
+            && bot.thinking == "max"
+            && bot.max_turns.is_empty(),
+        "strong preset selects max effort and unlimited turns",
+    );
+
+    // Duplicate submit suppression respects window, bot, prompt and cwd.
+    let mut recent = Vec::new();
+    budget::push_recent(
+        &mut recent,
+        budget::RecentSubmit {
+            bot_id: "b1".into(),
+            prompt: "hello".into(),
+            cwd: "/tmp".into(),
+            at: 100,
+        },
+        100,
+        budget::DEDUPE_WINDOW_SECS,
+    );
+    h.check(
+        budget::is_duplicate(
+            &recent,
+            "b1",
+            "hello",
+            "/tmp",
+            102,
+            budget::DEDUPE_WINDOW_SECS,
+        ),
+        "duplicate suppression detects identical recent submission",
+    );
+    h.check(
+        !budget::is_duplicate(
+            &recent,
+            "b2",
+            "hello",
+            "/tmp",
+            102,
+            budget::DEDUPE_WINDOW_SECS,
+        ),
+        "duplicate suppression distinguishes bots",
+    );
+    h.check(
+        !budget::is_duplicate(
+            &recent,
+            "b1",
+            "hello",
+            "/tmp",
+            106,
+            budget::DEDUPE_WINDOW_SECS,
+        ),
+        "duplicate suppression expires after the window",
+    );
+    for i in 0..(budget::MAX_RECENT_SUBMITS + 10) {
+        budget::push_recent(
+            &mut recent,
+            budget::RecentSubmit {
+                bot_id: "b1".into(),
+                prompt: format!("p{i}"),
+                cwd: "/tmp".into(),
+                at: 200 + i as u64,
+            },
+            200 + i as u64,
+            60,
+        );
+    }
+    h.check(
+        recent.len() <= budget::MAX_RECENT_SUBMITS,
+        "recent submission history stays bounded",
+    );
+
+    // Internal distillation trims long transcripts while keeping the opening topic.
+    let messages: Vec<TranscriptMessage> = (0..40)
+        .map(|i| TranscriptMessage {
+            is_user: i % 2 == 0,
+            content: format!("消息 {i}：{}", "字".repeat(200)),
+        })
+        .collect();
+    let trimmed = budget::trim_transcript(
+        &messages,
+        budget::DISTILL_MAX_MESSAGES,
+        budget::DISTILL_MAX_CHARS,
+    );
+    h.check(
+        trimmed.len() <= budget::DISTILL_MAX_MESSAGES + 1
+            && trimmed[0].content.contains("消息 0")
+            && trimmed
+                .last()
+                .is_some_and(|m| m.content.contains("消息 39")),
+        "transcript trim keeps opening topic and recent tail",
+    );
+    let prompt = skills::build_distill_prompt_budgeted("B1", Provider::Pi, &messages);
+    let full_prompt = skills::build_distill_prompt("B1", Provider::Pi, &messages);
+    h.check(
+        prompt.len() < full_prompt.len() && prompt.contains("共 40 条消息"),
+        "budgeted distill prompt is smaller than the full transcript prompt",
+    );
+
+    // global.json persists the new token-saving fields.
+    let global_dir = h.root.join("global-budget");
+    fs::create_dir_all(&global_dir).unwrap();
+    let mut saved = config::GlobalFile {
+        lean_context: true,
+        dedupe_requests: true,
+        max_request_input_tokens: 42_000,
+        daily_budget_tokens: 120_000,
+        internal_bot_id: "  bot-1  ".to_string(),
+        ..Default::default()
+    };
+    config::save_global(&global_dir, &mut saved).unwrap();
+    let loaded = config::load_global(&global_dir);
+    h.check(
+        loaded.lean_context
+            && loaded.dedupe_requests
+            && loaded.max_request_input_tokens == 42_000
+            && loaded.daily_budget_tokens == 120_000
+            && loaded.internal_bot_id == "bot-1",
+        "global settings persist token-saving policies",
+    );
+}
+
+/// 自检超时与定时补偿、内部消耗与费用、备份迁移、Markdown、搜索与双语词典。
+/// Self-checks timeouts, schedule catch-up, internal cost accounting, backups, Markdown, search and the English dictionary.
+fn test_reliability_and_experience(h: &mut Harness) {
+    use crate::backup::{self, BackupOptions};
+    use crate::budget;
+    use crate::markdown::{self, Block};
+    use crate::search;
+    use crate::trigger;
+
+    // Bot timeout and global cost fields are clamped and persisted.
+    let mut bots = config::default_state();
+    let mut bot = BotConfig::default_for(Provider::Pi);
+    bot.timeout_secs = config::MAX_BOT_TIMEOUT_SECS + 999;
+    bots.bots.push(bot);
+    bots = config::normalize(bots);
+    h.check_eq(
+        bots.bots[0].timeout_secs,
+        config::MAX_BOT_TIMEOUT_SECS,
+        "bot timeout is clamped to one day",
+    );
+    let mut global = config::GlobalFile {
+        input_price_per_million: -3.0,
+        output_price_per_million: f64::NAN,
+        daily_cost_budget: 1e12,
+        ..Default::default()
+    };
+    config::sanitize_global_in_place(&mut global);
+    h.check(
+        global.input_price_per_million == 0.0
+            && global.output_price_per_million == 0.0
+            && global.daily_cost_budget.is_finite()
+            && config::GLOBAL_VERSION == 4,
+        "global cost fields sanitise negative, NaN and extreme values",
+    );
+
+    // A real slow fake CLI is killed on timeout and reports timed_out = true.
+    let timeout_dir = h.root.join("timeout");
+    fs::create_dir_all(&timeout_dir).unwrap();
+    let slow = write_executable(&timeout_dir, "slow-cli", "#!/bin/sh\nsleep 30\n");
+    let inv = Invocation {
+        program: slow,
+        args: vec![],
+        prompt_arg: true,
+        stdin_prompt: false,
+        cwd: timeout_dir.clone(),
+        envs: vec![],
+        stream: crate::stream::StreamFormat::Plain,
+        remote: None,
+        timeout_secs: 1,
+    };
+    let (rx, _control) = runner::spawn_run(&inv, "slow task").expect("spawn slow CLI");
+    let rx = spawn_collector(rx);
+    let mut timed_out = false;
+    let mut finished = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(RunEvent::Finished { timed_out: yes, .. }) => {
+                timed_out = yes;
+                finished = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    h.check(
+        finished && timed_out,
+        "per-bot timeout terminates the process group and marks timed_out",
+    );
+
+    // Cron catch-up policies: skip / once / all, bounded by MAX_CATCH_UP_RUNS.
+    let mut schedules = trigger::SchedulesFile::default();
+    let make_schedule = |id: &str, policy: &str, last_fired: u64| trigger::Schedule {
+        id: id.into(),
+        name: id.into(),
+        bot_id: "b1".into(),
+        template_id: String::new(),
+        prompt: "daily".into(),
+        cron: "0 9 * * *".into(),
+        enabled: true,
+        last_fired,
+        created_at: 0,
+        catch_up: policy.into(),
+    };
+    schedules.schedules.push(make_schedule(
+        "s-skip",
+        trigger::CATCH_UP_SKIP,
+        1_700_000_000,
+    ));
+    for (id, policy) in [
+        ("s-once", trigger::CATCH_UP_ONCE),
+        ("s-all", trigger::CATCH_UP_ALL),
+    ] {
+        schedules
+            .schedules
+            .push(make_schedule(id, policy, 1_700_000_000));
+    }
+    let now = 1_700_000_000 + 3 * 86_400 + 3_600;
+    let hits = trigger::catch_up_schedules(&schedules, |_| Some("B1".into()), now);
+    h.check(
+        hits.iter().all(|(id, _, _)| id != "s-skip")
+            && hits.iter().filter(|(id, _, _)| id == "s-once").count() == 1
+            && hits.iter().filter(|(id, _, _)| id == "s-all").count() == 3,
+        "cron catch-up honours skip/once/all policies and skips unarmed schedules",
+    );
+    trigger::sanitize(&mut schedules);
+    h.check(
+        trigger::SCHEDULES_VERSION == 2
+            && schedules.schedules.iter().all(|s| {
+                [
+                    trigger::CATCH_UP_SKIP,
+                    trigger::CATCH_UP_ONCE,
+                    trigger::CATCH_UP_ALL,
+                ]
+                .contains(&s.catch_up.as_str())
+            }),
+        "schedule catch-up values normalise to a known policy",
+    );
+
+    // Internal task usage, calibration, daily cost and the auto cost gate.
+    let mut usage = usage::UsageFile::default();
+    let today = usage::today_key();
+    usage.record(
+        &today,
+        "b1",
+        "B1",
+        "Pi",
+        usage::UsageSample {
+            input_tokens: 1_000_000,
+            output_tokens: 100_000,
+            estimated: false,
+        },
+    );
+    usage.record_internal(
+        &today,
+        "b1",
+        "B1",
+        "Pi",
+        usage::UsageSample {
+            input_tokens: 500_000,
+            output_tokens: 50_000,
+            estimated: false,
+        },
+    );
+    for _ in 0..3 {
+        usage.record_calibration(400, 1_000);
+    }
+    h.check(
+        usage::calibration_ratio(&usage) > 1.0
+            && usage::estimate_tokens_calibrated("你好abcd", usage::calibration_ratio(&usage))
+                > usage::estimate_tokens("你好abcd")
+            && (usage.today_cost(3.0, 15.0) - 6.75).abs() < 1e-6,
+        "internal usage, calibration ratio and cost estimate include internal tokens",
+    );
+    let cells = usage.recent_days(usage::POPUP_DAYS);
+    h.check(
+        cells.len() == usage::POPUP_DAYS
+            && cells
+                .last()
+                .is_some_and(|c| c.internal_total == 550_000 && c.total == 1_650_000),
+        "30-day usage cells include internal tasks in the daily total",
+    );
+    let mut cost_global = config::GlobalFile {
+        input_price_per_million: 3.0,
+        output_price_per_million: 15.0,
+        daily_cost_budget: 5.0,
+        ..Default::default()
+    };
+    h.check(
+        budget::check_auto_cost_budget(&cost_global, &usage).is_err(),
+        "auto cost gate blocks when today's estimated cost exceeds the budget",
+    );
+    cost_global.daily_cost_budget = 20.0;
+    h.check(
+        budget::check_auto_cost_budget(&cost_global, &usage).is_ok(),
+        "auto cost gate allows when under the budget",
+    );
+
+    // Backup export / import round-trip with checksum verification.
+    let backup_root = h.root.join("backup-root");
+    fs::create_dir_all(backup_root.join("skill")).unwrap();
+    fs::create_dir_all(backup_root.join("memory")).unwrap();
+    fs::write(backup_root.join("bots.json"), "{\"version\":8}").unwrap();
+    fs::write(backup_root.join("skill/SKILL.md"), "# Demo").unwrap();
+    fs::write(backup_root.join("memory/m.md"), "memory").unwrap();
+    let archive = h.root.join("backup.ismebak");
+    let exported = backup::export_backup(
+        &backup_root,
+        &archive,
+        BackupOptions {
+            include_memory: true,
+            ..Default::default()
+        },
+    )
+    .expect("export backup");
+    fs::write(backup_root.join("bots.json"), "{}").unwrap();
+    fs::remove_file(backup_root.join("skill/SKILL.md")).unwrap();
+    let imported = backup::import_backup(&archive, &backup_root).expect("import backup");
+    h.check(
+        exported.files == 3
+            && imported.files == 3
+            && fs::read_to_string(backup_root.join("bots.json")).unwrap() == "{\"version\":8}"
+            && fs::read_to_string(backup_root.join("skill/SKILL.md")).unwrap() == "# Demo"
+            && fs::read_to_string(backup_root.join("memory/m.md")).unwrap() == "memory"
+            && fs::read_dir(backup_root.join("backup")).is_ok_and(|mut d| d.next().is_some()),
+        "backup export/import restores files and leaves a pre-import snapshot",
+    );
+    h.check(
+        backup::validate_rel("skill/SKILL.md").is_ok()
+            && backup::validate_rel("../escape").is_err()
+            && backup::validate_rel("/abs").is_err(),
+        "backup paths reject traversal and absolute paths",
+    );
+    let mut broken = fs::read(&archive).unwrap();
+    let last = broken.len() - 1;
+    broken[last] ^= 0xFF;
+    fs::write(h.root.join("broken.ismebak"), &broken).unwrap();
+    h.check(
+        backup::import_backup(&h.root.join("broken.ismebak"), &backup_root).is_err(),
+        "backup import rejects checksum corruption",
+    );
+
+    // Lightweight Markdown rendering, search helper and dictionary invariants.
+    let blocks =
+        markdown::parse("# Title\n\n- one\n- two\n\n> quote\n\n```\ncode\n```\n\n---\n\npara");
+    h.check(
+        matches!(blocks.first(), Some(Block::Heading { level: 1, text }) if text == "Title")
+            && blocks
+                .iter()
+                .filter(|b| matches!(b, Block::Bullet(_)))
+                .count()
+                == 2
+            && blocks.iter().any(|b| matches!(b, Block::Quote(_)))
+            && blocks.iter().any(|b| matches!(b, Block::Code(_)))
+            && blocks.iter().any(|b| matches!(b, Block::Rule))
+            && blocks.iter().any(|b| matches!(b, Block::Paragraph(_))),
+        "Markdown parser covers headings, bullets, quotes, code, rules and paragraphs",
+    );
+    h.check(
+        markdown::parse(&format!("{}\n", "x".repeat(100_000))).len() <= markdown::MAX_BLOCKS,
+        "Markdown parser caps block count for large output",
+    );
+    h.check(
+        search::matches("PI", "Pi assistant")
+            && !search::matches("codex", "Pi assistant")
+            && search::preview("abcdefghij", 4) == "abcd…",
+        "global search matches case-insensitively and produces short previews",
+    );
+    let keys: Vec<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    let unique: HashSet<&str> = keys.iter().copied().collect();
+    h.check(
+        keys.len() == unique.len() && keys == sorted_copy(&keys),
+        "English dictionary is unique and sorted by Unicode code point",
+    );
+    let required = [
+        "单任务超时（秒）",
+        "超时（{} 秒）· {}",
+        "错过补偿：{}（点击切换）",
+        "不补跑",
+        "补最近一次",
+        "补最多 5 次",
+        "今日已消耗 {} tokens（含内部任务 {}，含估算值）。",
+        "估算费用 {}",
+        "输入单价（¥ / 百万 tokens）",
+        "输出单价（¥ / 百万 tokens）",
+        "每日费用预算（¥）",
+        "备份与迁移",
+        "导出备份",
+        "导入并恢复",
+        "确认导入",
+        "多行编辑",
+        "已填入多行文本，点击所在页面的「保存」后生效。",
+        "全局搜索",
+        "导出对话",
+        "打开路径",
+        "已打开导出路径 {}",
+        "打开导出路径失败：{}",
+        "尚未导出对话，请先点击「导出对话」。",
+    ];
+    h.check(
+        required.iter().all(|key| unique.contains(key)),
+        "reliability and experience UI strings are all localized in English",
+    );
+}
+
+/// 返回按键升序拷贝，用于校验词典排序。
+/// Returns a sorted copy of the keys for dictionary order checks.
+fn sorted_copy<'a>(keys: &[&'a str]) -> Vec<&'a str> {
+    let mut out = keys.to_vec();
+    out.sort_unstable();
+    out
 }

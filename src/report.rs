@@ -186,10 +186,10 @@ pub fn calendar_cells(year: i32, month: u32) -> Vec<Option<Date>> {
 /// 解析报告根目录（默认 `~/.isme/report`，`ISME_REPORT_DIR` 可覆盖）。
 /// Resolves the report root (`~/.isme/report`); `ISME_REPORT_DIR` overrides it.
 pub fn report_root() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("ISME_REPORT_DIR") {
-        if !dir.is_empty() {
-            return Ok(PathBuf::from(dir));
-        }
+    if let Some(dir) = std::env::var_os("ISME_REPORT_DIR")
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir));
     }
     crate::config::home_dir()
         .map(|home| home.join(".isme").join("report"))
@@ -448,10 +448,11 @@ fn find_date_in_name(name: &str) -> Option<Date> {
         let end = start + 10;
         let prev_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
         let next_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
-        if prev_ok && next_ok {
-            if let Some(date) = Date::parse_dash(&name[start..end]) {
-                return Some(date);
-            }
+        if prev_ok
+            && next_ok
+            && let Some(date) = Date::parse_dash(&name[start..end])
+        {
+            return Some(date);
         }
     }
     None
@@ -478,11 +479,11 @@ pub fn filter_chat_entries_in_range(text: &str, start: Date, end: Date) -> Strin
     let mut kept = String::new();
     let mut current: Option<(Option<Date>, String)> = None;
     let flush = |current: &mut Option<(Option<Date>, String)>, kept: &mut String| {
-        if let Some((date, block)) = current.take() {
-            if date.is_some_and(|date| date >= start && date <= end) {
-                kept.push_str(&block);
-                kept.push('\n');
-            }
+        if let Some((date, block)) = current.take()
+            && date.is_some_and(|date| date >= start && date <= end)
+        {
+            kept.push_str(&block);
+            kept.push('\n');
         }
     };
     for line in text.lines() {
@@ -566,12 +567,11 @@ fn candidate_date(rel: &Path, path: &Path) -> Date {
     let modified = fs::symlink_metadata(path)
         .ok()
         .and_then(|meta| meta.modified().ok());
-    if let Some(time) = modified {
-        if let Ok(duration) = time.duration_since(std::time::UNIX_EPOCH) {
-            if let Some(date) = date_from_unix(duration.as_secs() as i64) {
-                return date;
-            }
-        }
+    if let Some(time) = modified
+        && let Ok(duration) = time.duration_since(std::time::UNIX_EPOCH)
+        && let Some(date) = date_from_unix(duration.as_secs() as i64)
+    {
+        return date;
     }
     Date::today()
 }
@@ -910,7 +910,7 @@ mod tests {
             ),
         ];
         let prompt = build_boss_prompt("展示自我", start, end, &materials).unwrap();
-        assert!(prompt.contains("突出成果"));
+        assert!(prompt.contains("突出已完成成果"));
         assert!(prompt.contains("2026-12-20 ~ 2026-12-25"));
         assert!(prompt.contains("另有 1 份材料未附上"));
         let huge = vec![("超大".to_string(), "x".repeat(MAX_BOSS_INPUT_BYTES + 10))];

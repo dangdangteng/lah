@@ -22,10 +22,10 @@ pub const MAX_MEMORY_NAME_CHARS: usize = 80;
 /// 解析记忆根目录（默认 `~/.isme/memory`，`ISME_MEMORY_DIR` 可覆盖）。
 /// Resolves the memory root (`~/.isme/memory`); `ISME_MEMORY_DIR` overrides it.
 pub fn memory_dir() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("ISME_MEMORY_DIR") {
-        if !dir.is_empty() {
-            return Ok(PathBuf::from(dir));
-        }
+    if let Some(dir) = std::env::var_os("ISME_MEMORY_DIR")
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir));
     }
     crate::config::home_dir()
         .map(|home| home.join(".isme").join("memory"))
@@ -726,7 +726,7 @@ pub fn build_chat_memory_block(root: &Path, rels: &[String]) -> Result<String, S
             Ok((text, false)) => {
                 total += text.len();
                 if total > MAX_CHAT_MEMORY_BYTES {
-                    let total_kb = (total + 1023) / 1024;
+                    let total_kb = total.div_ceil(1024);
                     let limit_kb = MAX_CHAT_MEMORY_BYTES / 1024;
                     return Err(format!(
                         "所选记忆内容合计约 {total_kb} KB，超过单次喂给 AI 的上限 {limit_kb} KB；请减少选择数量。"
@@ -760,6 +760,97 @@ pub fn build_chat_memory_block(root: &Path, rels: &[String]) -> Result<String, S
         out.push_str("\n\n");
     }
     Ok(out.trim_end().to_string())
+}
+
+/// 估算勾选记忆文件在精简/全量模式下注入的字节数，只做 stat 不读全文。
+/// Estimates injected bytes for checked memory files without reading full contents.
+pub fn estimate_chat_memory_bytes(root: &Path, rels: &[String], lean: bool) -> usize {
+    let cap = if lean {
+        crate::budget::MEMORY_EXCERPT_CHARS * 3
+    } else {
+        MAX_CHAT_MEMORY_BYTES
+    };
+    let mut total = 0usize;
+    for rel in rels {
+        let rel = rel.trim();
+        if rel.is_empty() {
+            continue;
+        }
+        if let Ok(meta) = std::fs::metadata(root.join(rel))
+            && meta.is_file()
+        {
+            total = total.saturating_add((meta.len() as usize).min(cap));
+        }
+    }
+    total.min(MAX_CHAT_MEMORY_BYTES)
+}
+
+/// 精简上下文模式下构建记忆摘要块：每份只取前若干字符并附绝对路径，供 CLI 按需读取全文。
+/// Builds a lean memory excerpt block with file paths so the CLI can read full files on demand.
+pub fn build_chat_memory_excerpt_block(
+    root: &Path,
+    rels: &[String],
+    max_chars: usize,
+) -> Result<String, String> {
+    if rels.is_empty() {
+        return Ok(String::new());
+    }
+    let mut loaded: Vec<(String, String, String)> = Vec::with_capacity(rels.len());
+    for rel in rels {
+        let rel = rel.trim();
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        match read_file(root, rel) {
+            Ok((_, true)) => {
+                return Err(format!(
+                    "记忆「{name}」超过 512 KB，无法完整参与摘要；请改选较小的记忆文件。"
+                ));
+            }
+            Ok((text, false)) => {
+                let excerpt = excerpt_head(&text, max_chars);
+                let abs = root.join(rel).to_string_lossy().into_owned();
+                loaded.push((rel.to_string(), excerpt, abs));
+            }
+            Err(err) => return Err(format!("读取记忆「{name}」失败：{err}")),
+        }
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "## 思维沉淀参考（{} 份记忆摘要，按需读取全文）\n\n",
+        loaded.len()
+    ));
+    out.push_str("以下是用户勾选的历史记忆摘要；仅在本轮任务确实需要细节时，按给出的绝对路径自行读取完整文件。\n\n");
+    for (index, (rel, excerpt, abs)) in loaded.iter().enumerate() {
+        out.push_str(&format!("### 记忆 {}：{}\n\n", index + 1, rel));
+        out.push_str(excerpt);
+        out.push_str(&format!("\n\n完整文件：{}\n\n", abs));
+    }
+    Ok(out.trim_end().to_string())
+}
+
+fn excerpt_head(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for line in text.lines() {
+        let line_chars = line.chars().count();
+        if count + line_chars > max_chars {
+            let remain = max_chars.saturating_sub(count);
+            if remain > 0 {
+                let clipped: String = line.chars().take(remain).collect();
+                out.push_str(&clipped);
+                out.push_str("…\n");
+            }
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        count += line_chars + 1;
+    }
+    if out.is_empty() && !text.is_empty() {
+        let clipped: String = text.chars().take(max_chars).collect();
+        out.push_str(&clipped);
+        out.push('…');
+    }
+    out.trim_end().to_string()
 }
 
 /// 删除一份 `.md` 记忆文件，拒绝路径穿越、非 Markdown、目录与符号链接。
@@ -929,7 +1020,7 @@ pub fn build_merge_prompt_with_custom(
     };
     let total: usize = sources.iter().map(|(_, text)| text.len()).sum();
     if total > MAX_MERGE_INPUT_BYTES {
-        let total_kb = (total + 1023) / 1024;
+        let total_kb = total.div_ceil(1024);
         let limit_kb = MAX_MERGE_INPUT_BYTES / 1024;
         return Err(format!(
             "所选记忆内容合计约 {total_kb} KB，超过单次合并上限 {limit_kb} KB；请减少选择数量后分批合并。"
@@ -1158,7 +1249,7 @@ mod tests {
         assert!(text.contains("只报严重问题"));
         assert!(text.contains("代码审查"));
         assert!(text.contains("只输出严重问题"));
-        assert!(text.contains("已修复并补充测试"));
+        assert!(text.contains("包含 ``` 围栏的输出"));
         assert!(text.contains("- `M` `src/login.rs`（+12 -3）"));
         assert!(text.contains("## 八、复现指引"));
         assert!(text.contains("喂给 AI 了 1 份记忆"));

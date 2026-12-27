@@ -177,6 +177,30 @@ pub fn build_distill_prompt(
     provider: Provider,
     messages: &[TranscriptMessage],
 ) -> String {
+    build_distill_prompt_inner(bot_name, provider, messages, messages.len())
+}
+
+/// 省 token 版凝练提示词：本地先保留起始主题与最近对话，再按字符预算裁剪。
+/// Budgeted distillation prompt: locally keeps the opening topic and recent turns within a char cap.
+pub fn build_distill_prompt_budgeted(
+    bot_name: &str,
+    provider: Provider,
+    messages: &[TranscriptMessage],
+) -> String {
+    let trimmed = crate::budget::trim_transcript(
+        messages,
+        crate::budget::DISTILL_MAX_MESSAGES,
+        crate::budget::DISTILL_MAX_CHARS,
+    );
+    build_distill_prompt_inner(bot_name, provider, &trimmed, messages.len())
+}
+
+fn build_distill_prompt_inner(
+    bot_name: &str,
+    provider: Provider,
+    messages: &[TranscriptMessage],
+    original_count: usize,
+) -> String {
     let transcript = format_transcript(messages);
     let mut prompt = String::new();
     prompt.push_str("你是一个凝练精华提炼助手。请把下面用户与助手之间的对话（机器人「");
@@ -196,7 +220,11 @@ pub fn build_distill_prompt(
     prompt.push_str(
         "5. 确保输出是合法 JSON（换行写成 \\n，引号正确转义），整个 JSON 尽量不超过 800 字。\n\n",
     );
-    prompt.push_str(&format!("对话如下（共 {} 条消息）：\n", messages.len()));
+    prompt.push_str(&format!(
+        "对话如下（共 {} 条消息，已发送 {} 条）：\n",
+        original_count,
+        messages.len()
+    ));
     prompt.push_str(&transcript);
     prompt.push('\n');
     prompt
@@ -866,8 +894,8 @@ pub fn sync_skill_cache(skills: &[Skill]) -> Result<PathBuf, String> {
 /// 在指定根目录下同步 Skill 缓存并清理过期条目。
 /// Syncs the skill cache under `root`, pruning stale managed entries.
 fn sync_skill_cache_at(root: &Path, skills: &[Skill]) -> Result<(), String> {
-    fs::create_dir_all(&root)
-        .map_err(|e| format!("创建缓存目录 {} 失败：{e}", config::shorten_home(&root)))?;
+    fs::create_dir_all(root)
+        .map_err(|e| format!("创建缓存目录 {} 失败：{e}", config::shorten_home(root)))?;
     let mut keep: HashSet<String> = HashSet::new();
     for skill in skills {
         let entry = cache_entry_name(skill);
@@ -883,7 +911,7 @@ fn sync_skill_cache_at(root: &Path, skills: &[Skill]) -> Result<(), String> {
         let _ = fs::write(dir.join(".isme-skill"), &skill.id);
         keep.insert(entry);
     }
-    if let Ok(entries) = fs::read_dir(&root) {
+    if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_dir() {
@@ -926,25 +954,25 @@ pub fn parse_skill_markdown(text: &str, fallback_name: &str) -> SkillDraft {
     let mut name = String::new();
     let mut description = String::new();
     let mut content = body_text.to_string();
-    if let Some(rest) = body_text.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---") {
-            let front = &rest[..end];
-            let after = &rest[end + 4..];
-            let after = after.strip_prefix('\n').unwrap_or(after);
-            for line in front.lines() {
-                if let Some((key, value)) = line.split_once(':') {
-                    match key.trim().to_ascii_lowercase().as_str() {
-                        "name" => name = unquote_yaml(value),
-                        "description" => description = unquote_yaml(value),
-                        _ => {}
-                    }
+    if let Some(rest) = body_text.strip_prefix("---\n")
+        && let Some(end) = rest.find("\n---")
+    {
+        let front = &rest[..end];
+        let after = &rest[end + 4..];
+        let after = after.strip_prefix('\n').unwrap_or(after);
+        for line in front.lines() {
+            if let Some((key, value)) = line.split_once(':') {
+                match key.trim().to_ascii_lowercase().as_str() {
+                    "name" => name = unquote_yaml(value),
+                    "description" => description = unquote_yaml(value),
+                    _ => {}
                 }
             }
-            if !after.trim().is_empty() {
-                content = after.trim().to_string();
-            } else {
-                content = rest[end + 4..].trim().to_string();
-            }
+        }
+        if !after.trim().is_empty() {
+            content = after.trim().to_string();
+        } else {
+            content = rest[end + 4..].trim().to_string();
         }
     }
     if name.trim().is_empty() || description.trim().is_empty() {
@@ -957,12 +985,12 @@ pub fn parse_skill_markdown(text: &str, fallback_name: &str) -> SkillDraft {
                 }
                 continue;
             }
-            if name.trim().is_empty() {
-                if let Some(heading) = trimmed.strip_prefix('#') {
-                    let heading = heading.trim_start_matches('#').trim();
-                    if !heading.is_empty() {
-                        name = heading.to_string();
-                    }
+            if name.trim().is_empty()
+                && let Some(heading) = trimmed.strip_prefix('#')
+            {
+                let heading = heading.trim_start_matches('#').trim();
+                if !heading.is_empty() {
+                    name = heading.to_string();
                 }
             }
             if first_para.is_none() {
@@ -1201,7 +1229,7 @@ mod tests {
         let not_md = root.join("notes.txt");
         fs::write(&not_md, "hello").unwrap();
         assert!(import_skills_from_files(&[not_md], Provider::Pi).is_err());
-        assert!(import_skills_from_files(&[root.clone()], Provider::Pi).is_err());
+        assert!(import_skills_from_files(std::slice::from_ref(&root), Provider::Pi).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -10,6 +10,10 @@ use gpui::{
     actions, div, fill, point, prelude::*, px, relative, rgb, size,
 };
 
+/// 输入框回车回调类型。
+/// Type of the callback invoked when Enter is pressed in a text input.
+pub type EnterCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
 const LIGHT_TEXT: u32 = 0x141A17;
 const LIGHT_PLACEHOLDER: u32 = 0x8A938C;
 const LIGHT_SURFACE: u32 = 0xFFFFFF;
@@ -41,7 +45,7 @@ fn light_theme() -> bool {
 
 /// 当前主题下的输入文字颜色。
 /// Input text color for the active theme.
-fn text_color() -> u32 {
+pub fn text_color() -> u32 {
     if light_theme() { LIGHT_TEXT } else { DARK_TEXT }
 }
 
@@ -57,7 +61,7 @@ fn placeholder_color() -> u32 {
 
 /// 当前主题下的输入框底色。
 /// Input background color for the active theme.
-fn surface_color() -> u32 {
+pub fn surface_color() -> u32 {
     if light_theme() {
         LIGHT_SURFACE
     } else {
@@ -67,13 +71,13 @@ fn surface_color() -> u32 {
 
 /// 当前主题下的输入框边框颜色。
 /// Input border color for the active theme.
-fn line_color() -> u32 {
+pub fn line_color() -> u32 {
     if light_theme() { LIGHT_LINE } else { DARK_LINE }
 }
 
 /// 当前主题下的强调色（聚焦边框、光标与选区）。
 /// Accent color for the active theme (focus border, caret and selection).
-fn accent_color() -> u32 {
+pub fn accent_color() -> u32 {
     if light_theme() {
         LIGHT_ACCENT
     } else {
@@ -132,9 +136,7 @@ pub enum InputEvent {
 /// 把输入清洗为单行文本（去换行与控制字符）。
 /// Cleans input into a single line without newlines or control characters.
 fn clean_single_line(text: &str) -> String {
-    text.replace('\n', " ")
-        .replace('\r', " ")
-        .replace('\t', " ")
+    text.replace(['\n', '\r', '\t'], " ")
 }
 
 pub struct TextInput {
@@ -151,7 +153,7 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     last_scroll_x: Pixels,
     is_selecting: bool,
-    on_enter: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    on_enter: Option<EnterCallback>,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -227,7 +229,7 @@ impl TextInput {
 
     /// 设置按下回车时调用的回调。
     /// Sets the callback invoked when Enter is pressed.
-    pub fn set_on_enter(&mut self, callback: Rc<dyn Fn(&mut Window, &mut App)>) {
+    pub fn set_on_enter(&mut self, callback: EnterCallback) {
         self.on_enter = Some(callback);
     }
 
