@@ -18,11 +18,6 @@ use crate::{config, highlight};
 /// Tree display is capped independently of file scanning, so a large tree never
 /// hides changed files from the task's file record.
 pub const MAX_TREE_NODES: usize = 2500;
-/// Maximum directory nesting shown in the tree below the root.
-pub const MAX_DEPTH: usize = 7;
-/// Safety cap on filesystem recursion depth; deeper paths are not scanned.
-/// Far above real-world macOS path lengths, kept to bound stack usage.
-pub const MAX_SCAN_DEPTH: usize = 64;
 /// Total baseline text bytes kept in memory for one run.
 pub const MAX_BASELINE_TEXT_BYTES: usize = 3 * 1024 * 1024;
 /// Per-file size limit for baseline / current text comparison.
@@ -159,7 +154,7 @@ pub struct Scan {
     pub files: Vec<(String, FileMeta)>,
     /// True when the displayed tree was capped (files are still scanned fully).
     pub truncated: bool,
-    /// True when recursion hit [`MAX_SCAN_DEPTH`] and some files were skipped.
+    /// True when the scan hit the entry or time budget and some files were skipped.
     pub scan_truncated: bool,
     pub error: Option<String>,
 }
@@ -302,7 +297,7 @@ pub struct Refresh {
     pub error: Option<String>,
     /// All changed files, ranked by churn, kind, then path.
     pub changes: Vec<FileChange>,
-    /// True when recursion hit [`MAX_SCAN_DEPTH`] and some files were skipped.
+    /// True when the scan hit the entry or time budget and some files were skipped.
     pub scan_truncated: bool,
     /// Diff for the selected file if it still changed, otherwise for the top one.
     pub display: Option<DisplayDiff>,
@@ -405,8 +400,9 @@ impl WalkBudget {
     }
 }
 
-/// 递归遍历目录树，并应用深度、数量与预算上限。
-/// Recursively walks the directory tree under `abs`, applying depth, count and budget caps.
+/// 递归遍历任意深度的目录树，仅应用条目数与耗时预算。
+/// Recursively walks the directory tree under `abs` at any depth, applying only entry/time budgets.
+/// Nesting is naturally bounded by the OS path length limit; symlinks are never followed.
 fn walk(
     abs: &Path,
     rel: &str,
@@ -418,10 +414,6 @@ fn walk(
     // Tree display and file scanning are intentionally decoupled: cap the tree
     // for UI/memory reasons, but keep walking so every changed file is recorded.
     // Paths in `keep` (changed files and their ancestors) always stay visible.
-    if depth >= MAX_SCAN_DEPTH {
-        out.scan_truncated = true;
-        return;
-    }
     if out.scan_truncated {
         return;
     }
@@ -476,8 +468,7 @@ fn walk(
         } else {
             format!("{rel}/{name}")
         };
-        let tree_open =
-            keep.contains(&child_rel) || (out.tree.len() < MAX_TREE_NODES && depth < MAX_DEPTH);
+        let tree_open = keep.contains(&child_rel) || out.tree.len() < MAX_TREE_NODES;
         if !tree_open {
             out.truncated = true;
         }
@@ -506,8 +497,8 @@ fn walk(
     }
 }
 
-/// 扫描工作区并返回上限内的扁平化目录树。
-/// Walks `root` and returns the flattened directory tree within the caps.
+/// 扫描工作区任意深度的目录并返回扁平化目录树。
+/// Walks `root` at any depth and returns the flattened directory tree within the node cap.
 pub fn scan(root: &Path) -> Scan {
     scan_with_keep(root, &HashSet::new())
 }

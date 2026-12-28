@@ -496,3 +496,24 @@ pub fn delete_checkpoint(checkpoint: &Checkpoint) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// 删除某个机器人的全部检查点元数据及对应快照目录，返回被删 ID 与快照删除错误。
+/// Removes all checkpoints owned by a bot along with their snapshot directories.
+pub fn remove_for_bot(file: &mut CheckpointsFile, bot_id: &str) -> (Vec<String>, Vec<String>) {
+    let mut removed = Vec::new();
+    let mut errors = Vec::new();
+    let mut keep = Vec::with_capacity(file.checkpoints.len());
+    for item in std::mem::take(&mut file.checkpoints) {
+        if item.bot_id == bot_id {
+            let id = item.id.clone();
+            if let Err(err) = delete_checkpoint(&item) {
+                errors.push(err);
+            }
+            removed.push(id);
+        } else {
+            keep.push(item);
+        }
+    }
+    file.checkpoints = keep;
+    (removed, errors)
+}

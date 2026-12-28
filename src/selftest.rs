@@ -13,6 +13,7 @@ use crate::cli_update::{
     parse_version, update_command, version_source,
 };
 use crate::config::{self, BotConfig, Provider, StoredMessage};
+use crate::group_context;
 use crate::highlight::{self, Language, TokenKind};
 use crate::memory;
 use crate::project::{self, ChangeKind, DiffLineKind};
@@ -22,6 +23,7 @@ use crate::stream::{
     Activity, ActivityKind, ActivityStatus, StreamDecoder, StreamFormat, StreamItem,
 };
 use crate::usage::{self, UsageScanner, parse_usage_line};
+use crate::webhook;
 
 struct Harness {
     root: PathBuf,
@@ -120,6 +122,30 @@ pub fn run() -> i32 {
     test_token_saving(&mut h);
     println!("== reliability & experience ==");
     test_reliability_and_experience(&mut h);
+    println!("== dawnlight colour-blind theme ==");
+    test_dawnlight_theme(&mut h);
+    println!("== starfield warp theme ==");
+    test_starfield_warp_theme(&mut h);
+    println!("== rainbow realm theme ==");
+    test_rainbow_realm_theme(&mut h);
+    println!("== robot group task dispatch ==");
+    test_group_task_dispatch(&mut h);
+    println!("== shared group context & unique names ==");
+    test_group_context_and_names(&mut h);
+    println!("== My Role identities & webhook forwarding ==");
+    test_me_roles_and_forwarding(&mut h);
+    println!("== click-to-open thinking panel ==");
+    test_thinking_panel_toggle(&mut h);
+    println!("== group transcript parsing ==");
+    test_group_transcript_parsing(&mut h);
+    println!("== Me name, tags & bot push decision ==");
+    test_me_role_name_tags_and_push(&mut h);
+    println!("== Me inbound webhook ==");
+    test_me_inbound_webhook(&mut h);
+    println!("== Me execution queue & w/r bot counts ==");
+    test_me_execution_queue_and_bot_counts(&mut h);
+    println!("== per-bot periodic group memory read ==");
+    test_group_memory_periodic_read(&mut h);
 
     let _ = fs::remove_dir_all(&root);
     println!();
@@ -192,7 +218,7 @@ fn test_config(h: &mut Harness) {
     );
 
     // Every model-capable CLI exposes a clean, duplicate-free dropdown catalog;
-    // DSH headless and Leader do not support models.
+    // DSH headless does not support models.
     let mut catalogs_ok = true;
     for provider in Provider::ALL {
         let models = provider.models();
@@ -214,10 +240,7 @@ fn test_config(h: &mut Harness) {
         catalogs_ok,
         "provider model catalogs are per-CLI, non-empty and unique",
     );
-    h.check(
-        Provider::Dsh.models().is_empty() && Provider::Leader.models().is_empty(),
-        "DSH and Leader expose no models",
-    );
+    h.check(Provider::Dsh.models().is_empty(), "DSH exposes no models");
 
     // Models configured in each CLI's own local files (custom providers,
     // locally hosted models, configured defaults) are discovered read-only.
@@ -328,8 +351,7 @@ fn test_config(h: &mut Harness) {
         .all(|p| config::configured_models_in(*p, &missing_home, None).is_empty());
     h.check(
         empty_without_config
-            && config::configured_models_in(Provider::Dsh, &models_home, None).is_empty()
-            && config::configured_models_in(Provider::Leader, &models_home, None).is_empty(),
+            && config::configured_models_in(Provider::Dsh, &models_home, None).is_empty(),
         "configured models stay empty without matching local config",
     );
 
@@ -352,6 +374,7 @@ fn test_config(h: &mut Harness) {
             },
         ],
         groups: Vec::new(),
+        me_roles: Vec::new(),
         notify_rules: Vec::new(),
         selected: 99,
     };
@@ -391,6 +414,7 @@ fn test_config(h: &mut Harness) {
             ..BotConfig::default_for(Provider::Pi)
         }],
         groups: Vec::new(),
+        me_roles: Vec::new(),
         notify_rules: Vec::new(),
         selected: 0,
     };
@@ -444,6 +468,7 @@ fn test_config(h: &mut Harness) {
         version: config::CONFIG_VERSION,
         bots: vec![bound],
         groups: Vec::new(),
+        me_roles: Vec::new(),
         notify_rules: Vec::new(),
         selected: 0,
     });
@@ -471,6 +496,7 @@ fn test_config(h: &mut Harness) {
             .map(|p| BotConfig::default_for(*p))
             .collect(),
         groups: Vec::new(),
+        me_roles: Vec::new(),
         notify_rules: Vec::new(),
         selected: 2,
     };
@@ -498,6 +524,7 @@ fn test_config(h: &mut Harness) {
             .map(|p| BotConfig::default_for(*p))
             .collect(),
         groups: Vec::new(),
+        me_roles: Vec::new(),
         notify_rules: Vec::new(),
         selected: 1,
     };
@@ -560,6 +587,7 @@ fn test_config(h: &mut Harness) {
             BotConfig::default_for(Provider::Qoder),
         ],
         groups: Vec::new(),
+        me_roles: Vec::new(),
         notify_rules: Vec::new(),
         selected: 1,
     };
@@ -649,6 +677,7 @@ fn test_persistence_and_skills(h: &mut Harness) {
         version: 2,
         bots: vec![first.clone(), missing_id],
         groups: Vec::new(),
+        me_roles: Vec::new(),
         notify_rules: Vec::new(),
         selected: 0,
     });
@@ -695,6 +724,7 @@ fn test_persistence_and_skills(h: &mut Harness) {
         version: config::CONFIG_VERSION,
         bots: vec![dup_a.clone(), dup_b, empty_id],
         groups: Vec::new(),
+        me_roles: Vec::new(),
         notify_rules: Vec::new(),
         selected: 0,
     });
@@ -729,6 +759,7 @@ fn test_persistence_and_skills(h: &mut Harness) {
         version: config::CONFIG_VERSION,
         bots: vec![legacy_bot],
         groups: Vec::new(),
+        me_roles: Vec::new(),
         notify_rules: Vec::new(),
         selected: 0,
     };
@@ -790,6 +821,7 @@ fn test_persistence_and_skills(h: &mut Harness) {
         detail: String::new(),
         truncated: false,
         log_truncated: false,
+        timestamp: Some(1_800_000_000),
     };
     let stored_assistant = StoredMessage {
         role: "assistant".to_string(),
@@ -799,6 +831,7 @@ fn test_persistence_and_skills(h: &mut Harness) {
         detail: "完成 · 0.2s".to_string(),
         truncated: true,
         log_truncated: false,
+        timestamp: Some(1_800_000_005),
     };
     let mut histories_file = config::HistoriesFile::default();
     histories_file.histories.insert(
@@ -827,6 +860,18 @@ fn test_persistence_and_skills(h: &mut Harness) {
         config::load_histories(&bad_history_dir).is_err(),
         "invalid histories.json returns error",
     );
+    let legacy_dir = h.root.join("histories-legacy");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(
+        legacy_dir.join("histories.json"),
+        r#"{"version":1,"histories":{"bot-a":[{"role":"user","content":"旧消息","log":"","status":"done","detail":"","truncated":false,"log_truncated":false}]}}"#,
+    )
+    .unwrap();
+    let legacy = config::load_histories(&legacy_dir).expect("legacy histories");
+    h.check(
+        legacy.histories["bot-a"][0].timestamp.is_none(),
+        "legacy histories without timestamp still load",
+    );
 
     // ---- in-memory Message <-> StoredMessage mapping ----
     let running = crate::Message::assistant_running();
@@ -841,19 +886,24 @@ fn test_persistence_and_skills(h: &mut Harness) {
     h.check(
         restored_user.role == crate::Role::User
             && restored_user.content == "你好"
-            && restored_user.status == crate::RunStatus::Done,
-        "user message roundtrips through storage",
+            && restored_user.status == crate::RunStatus::Done
+            && restored_user.timestamp.is_some()
+            && !restored_user.time_label().is_empty(),
+        "user message roundtrips through storage with send time",
     );
     let mut finished = crate::Message::assistant_running();
     finished.status = crate::RunStatus::Done;
     finished.content = "最终回答".to_string();
     finished.detail = "完成 · 1.0s".to_string();
+    finished.timestamp = Some(1_800_000_012);
     let restored_finished = crate::Message::from_stored(finished.to_stored());
     h.check(
         restored_finished.status == crate::RunStatus::Done
             && restored_finished.content == "最终回答"
-            && restored_finished.detail == "完成 · 1.0s",
-        "finished assistant message roundtrips through storage",
+            && restored_finished.detail == "完成 · 1.0s"
+            && restored_finished.timestamp == Some(1_800_000_012)
+            && restored_finished.time_label() == config::format_local_time(1_800_000_012),
+        "finished assistant message roundtrips through storage with reply time",
     );
 
     // ---- distillation helpers ----
@@ -3040,6 +3090,10 @@ fn test_project(h: &mut Harness) {
     let deep_abs = root.join(deep_rel);
     fs::create_dir_all(deep_abs.parent().unwrap()).unwrap();
     fs::write(&deep_abs, "deep\n").unwrap();
+    let deeper_rel = "deeper/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/final.txt";
+    let deeper_abs = root.join(deeper_rel);
+    fs::create_dir_all(deeper_abs.parent().unwrap()).unwrap();
+    fs::write(&deeper_abs, "final\n").unwrap();
 
     let full = project::refresh(&root, &cap.baseline, None);
     h.check(
@@ -3047,17 +3101,29 @@ fn test_project(h: &mut Harness) {
         "full refresh succeeds without scan truncation",
     );
     h.check(full.tree_truncated, "displayed tree is still capped");
-    let plain = project::scan(&root);
+    let deep_root = h.root.join("deep-only");
+    let deep_only_rel = "1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17/18/19/20/final.txt";
+    let deep_only_abs = deep_root.join(deep_only_rel);
+    fs::create_dir_all(deep_only_abs.parent().unwrap()).unwrap();
+    fs::write(&deep_only_abs, "final\n").unwrap();
+    let plain_deep = project::scan(&deep_root);
+    let plain_paths: HashSet<String> = plain_deep
+        .tree
+        .iter()
+        .map(|node| node.path.clone())
+        .collect();
     h.check(
-        plain
-            .tree
-            .iter()
-            .all(|node| node.depth < project::MAX_DEPTH),
-        "plain tree depth is still capped",
+        !plain_deep.scan_truncated
+            && plain_paths.contains(deep_only_rel)
+            && plain_deep
+                .files
+                .iter()
+                .any(|(path, _)| path == deep_only_rel),
+        "plain tree walks arbitrarily deep directories without a depth cap",
     );
     h.check_eq(
         full.changes.len(),
-        refreshed.changes.len() + bulk_count + 1,
+        refreshed.changes.len() + bulk_count + 2,
         "every changed file is recorded beyond the old caps",
     );
     let tree_paths: HashSet<String> = full.tree.iter().map(|node| node.path.clone()).collect();
@@ -3720,43 +3786,52 @@ fn test_global_settings(h: &mut Harness) {
     from_bot.name = "甲".to_string();
     let mut to_bot = BotConfig::default_for(Provider::Claude);
     to_bot.name = "乙".to_string();
-    let mut leader = BotConfig::default_for(Provider::Leader);
-    leader.name = "组长".to_string();
+    let mut third_bot = BotConfig::default_for(Provider::Goose);
+    third_bot.name = "丙".to_string();
     let raw_rules = config::BotsFile {
         version: 6,
-        bots: vec![from_bot.clone(), to_bot.clone(), leader.clone()],
+        bots: vec![from_bot.clone(), to_bot.clone(), third_bot.clone()],
         groups: Vec::new(),
+        me_roles: Vec::new(),
         notify_rules: vec![
             config::NotifyRule {
                 id: String::new(),
                 from_bot_id: from_bot.id.clone(),
                 to_bot_id: to_bot.id.clone(),
+                to_me_id: String::new(),
                 template: String::new(),
                 enabled: true,
+                trigger_keyword: String::new(),
                 stop_keyword: "  通过  ".to_string(),
             },
             config::NotifyRule {
                 id: "dup".to_string(),
                 from_bot_id: from_bot.id.clone(),
                 to_bot_id: to_bot.id.clone(),
+                to_me_id: String::new(),
                 template: "不应保留".to_string(),
                 enabled: true,
+                trigger_keyword: String::new(),
                 stop_keyword: String::new(),
             },
             config::NotifyRule {
-                id: "leader-edge".to_string(),
+                id: "stale-edge".to_string(),
                 from_bot_id: from_bot.id.clone(),
-                to_bot_id: leader.id.clone(),
+                to_bot_id: "missing-bot".to_string(),
+                to_me_id: String::new(),
                 template: String::new(),
                 enabled: true,
+                trigger_keyword: String::new(),
                 stop_keyword: String::new(),
             },
             config::NotifyRule {
                 id: "back".to_string(),
                 from_bot_id: to_bot.id.clone(),
                 to_bot_id: from_bot.id.clone(),
+                to_me_id: String::new(),
                 template: "请 {from} 检查：{result}".to_string(),
                 enabled: false,
+                trigger_keyword: String::new(),
                 stop_keyword: "通过|done".to_string(),
             },
         ],
@@ -3771,7 +3846,7 @@ fn test_global_settings(h: &mut Harness) {
     h.check_eq(
         fixed.notify_rules.len(),
         2,
-        "notify rules drop duplicates and Leader/self edges",
+        "notify rules drop duplicates and self edges",
     );
     h.check_eq(
         fixed.notify_rules[0].from_bot_id.as_str(),
@@ -3834,25 +3909,40 @@ fn test_global_settings(h: &mut Harness) {
             && config::match_notify_stop("", "通过").is_none(),
         "empty stop keyword or empty result never stops",
     );
+    h.check(
+        config::notify_trigger_matches("", "任意输出")
+            && config::notify_trigger_matches("  |  ", "任意输出")
+            && config::notify_trigger_matches("通过 | done", "验收结论：通过")
+            && config::notify_trigger_matches("通过 | done", "RESULT: DONE")
+            && !config::notify_trigger_matches("通过 | done", "验收结论：未通过")
+            && !config::notify_trigger_matches("通过", "验收结论：无需通过")
+            && !config::notify_trigger_matches("通过", ""),
+        "notify trigger keyword gates delivery with negation guard",
+    );
     let v7 = config::BotsFile {
         version: 7,
         bots: vec![from_bot.clone(), to_bot.clone()],
         groups: Vec::new(),
+        me_roles: Vec::new(),
         notify_rules: vec![
             config::NotifyRule {
                 id: "stop".to_string(),
                 from_bot_id: from_bot.id.clone(),
                 to_bot_id: to_bot.id.clone(),
+                to_me_id: String::new(),
                 template: String::new(),
                 enabled: false,
+                trigger_keyword: String::new(),
                 stop_keyword: "通过".to_string(),
             },
             config::NotifyRule {
                 id: "off".to_string(),
                 from_bot_id: to_bot.id.clone(),
                 to_bot_id: from_bot.id.clone(),
+                to_me_id: String::new(),
                 template: String::new(),
                 enabled: false,
+                trigger_keyword: String::new(),
                 stop_keyword: String::new(),
             },
         ],
@@ -3871,15 +3961,16 @@ fn test_global_settings(h: &mut Harness) {
     );
 }
 
-/// 自检分组、Leader、分组记录文件与删除。
-/// Checks groups, Leader bots, group transcript logs and deletion.
+/// 自检微信群聊、群聊记录文件与删除。
+/// Checks group chats, group transcript logs and deletion.
 fn test_groups(h: &mut Harness) {
     let chat_root = h.root.join("chat-logs");
     let groups = vec![config::Group {
         id: "g1".to_string(),
         name: "研发组".to_string(),
-        leader_id: "l1".to_string(),
         created_at: 1,
+        memory_rounds: config::DEFAULT_GROUP_MEMORY_ROUNDS,
+        memory_interval_secs: config::DEFAULT_GROUP_MEMORY_INTERVAL_SECS,
     }];
     h.check(
         config::validate_group_name("研发组", &groups).is_err(),
@@ -3907,14 +3998,14 @@ fn test_groups(h: &mut Harness) {
         (String::new(), false),
         "reading a missing group transcript returns empty text",
     );
-    config::append_group_chat(&chat_root, "研发组", "用户", "整理需求").unwrap();
+    config::append_group_chat(&chat_root, "研发组", config::ME_ROLE_NAME, "整理需求").unwrap();
     config::append_group_chat(&chat_root, "研发组", "Pi 助手", "已整理").unwrap();
     let md = chat_root.join("研发组.md");
     let text = fs::read_to_string(&md).unwrap();
     h.check_eq(
         config::read_group_chat(&chat_root, "研发组").unwrap(),
         (text.clone(), false),
-        "leader pane reads the full group transcript",
+        "group chat reads the full group transcript",
     );
     h.check(
         config::read_group_chat(&chat_root, "../evil").is_err(),
@@ -3925,7 +4016,8 @@ fn test_groups(h: &mut Harness) {
         "group transcript starts with group title",
     );
     h.check(
-        text.contains(" · 用户\n整理需求") && text.contains(" · Pi 助手\n已整理"),
+        text.contains(&format!(" · {}\n整理需求", config::ME_ROLE_NAME))
+            && text.contains(" · Pi 助手\n已整理"),
         "group transcript records both user and bot turns",
     );
     h.check_eq(
@@ -3957,43 +4049,80 @@ fn test_groups(h: &mut Harness) {
     );
     fs::remove_file(chat_root.join("大组.md")).unwrap();
 
-    let leader = BotConfig::default_for(Provider::Leader);
-    let detection = runner::detect_bot(&leader);
-    h.check(
-        detection.found && detection.detail.contains("不连接 CLI"),
-        "leader detection reports record-only mode",
-    );
-    h.check(
-        runner::build_invocation(&leader).is_err(),
-        "leader never builds a CLI invocation",
-    );
-    h.check(
-        runner::validate_bot(&leader).is_err(),
-        "leader is rejected by CLI validation",
-    );
-
     let mut file = config::default_state();
     file.groups.push(config::Group {
         id: "g1".to_string(),
         name: "测试组".to_string(),
-        leader_id: String::new(),
         created_at: 0,
+        memory_rounds: config::DEFAULT_GROUP_MEMORY_ROUNDS,
+        memory_interval_secs: config::DEFAULT_GROUP_MEMORY_INTERVAL_SECS,
     });
     let fixed = config::normalize(file);
     h.check_eq(fixed.groups.len(), 1, "normalize keeps a valid group");
     h.check_eq(
         fixed.bots.len(),
+        0,
+        "normalize never creates a pseudo-bot for a group",
+    );
+    let mut worker = BotConfig::default_for(Provider::Pi);
+    worker.name = "小王".to_string();
+    worker.group_id = "g1".to_string();
+    let mut legacy_value = serde_json::to_value(config::default_state()).unwrap();
+    legacy_value["bots"] = serde_json::json!([
+        {
+            "id": "old-leader",
+            "provider": "leader",
+            "name": "旧组长",
+            "command": "",
+            "avatar": "L",
+            "avatar_color": 0,
+            "group_id": "g1"
+        },
+        worker
+    ]);
+    legacy_value["groups"] = serde_json::json!([
+        {"id": "g1", "name": "测试组", "leader_id": "old-leader", "created_at": 0}
+    ]);
+    let legacy_json = legacy_value.to_string();
+    let legacy: config::BotsFile = serde_json::from_str(&legacy_json).unwrap();
+    let migrated = config::normalize(legacy);
+    h.check_eq(
+        migrated.bots.len(),
         1,
-        "normalize repairs a missing group leader",
+        "legacy Leader pseudo-bot is dropped when loading an older config",
     );
     h.check(
-        fixed.bots[0].provider.is_leader() && fixed.groups[0].leader_id == fixed.bots[0].id,
-        "repaired leader link points to the new leader bot",
+        migrated.bots[0].name == "小王" && migrated.groups.len() == 1,
+        "migration keeps real CLI bots and their group chat",
     );
-    h.check_eq(
-        fixed.bots[0].group_id.as_str(),
-        fixed.groups[0].id.as_str(),
-        "repaired leader belongs to its group",
+
+    let mut worker = BotConfig::default_for(Provider::Pi);
+    h.check(
+        config::reassign_bot_group(&mut worker, "g1", &groups).is_ok() && worker.group_id == "g1",
+        "existing bot can be moved into a group",
+    );
+    h.check(
+        config::reassign_bot_group(&mut worker, "  g1  ", &groups).is_ok()
+            && worker.group_id == "g1",
+        "reassignment trims the target group id",
+    );
+    h.check(
+        config::reassign_bot_group(&mut worker, "missing", &groups).is_err()
+            && worker.group_id == "g1",
+        "reassignment rejects an unknown group and keeps current membership",
+    );
+    h.check(
+        config::reassign_bot_group(&mut worker, "", &groups).is_ok() && worker.group_id.is_empty(),
+        "existing bot can be moved back to no group",
+    );
+    let mut state = config::default_state();
+    state.groups = groups;
+    worker.group_id = "g1".to_string();
+    state.bots.push(worker);
+    let reloaded = config::normalize(state);
+    h.check(
+        reloaded.bots.iter().any(|bot| bot.group_id == "g1"),
+        "normalize preserves a reassigned bot's group membership",
     );
 }
 
@@ -4525,8 +4654,7 @@ fn test_cli_updates(h: &mut Harness) {
             && version_source(Provider::Qoder)
                 == cli_update::VersionSource::CheckArgs("update --check")
             && version_source(Provider::Aider) == cli_update::VersionSource::Pip("aider-chat")
-            && version_source(Provider::Custom) == cli_update::VersionSource::None
-            && version_source(Provider::Leader) == cli_update::VersionSource::None,
+            && version_source(Provider::Custom) == cli_update::VersionSource::None,
         "version sources map providers to official registries or self-checks",
     );
     h.check(
@@ -4725,6 +4853,36 @@ fn test_harness_modules(h: &mut Harness) {
             && file.tasks.len() == 1,
         "task removal only deletes matching records",
     );
+    for status in [
+        tasks::TaskStatus::Queued,
+        tasks::TaskStatus::Running,
+        tasks::TaskStatus::Done,
+        tasks::TaskStatus::Failed,
+        tasks::TaskStatus::Cancelled,
+    ] {
+        let record = tasks::enqueue(
+            &mut file,
+            tasks::NewTask {
+                bot_id: "bot-gone".to_string(),
+                bot_name: "待删除".to_string(),
+                prompt: "任务".to_string(),
+                speaker: "用户".to_string(),
+                source: tasks::TaskSource::Manual,
+                chain_used: Vec::new(),
+                max_retries: 0,
+            },
+        );
+        if let Some(task) = file.tasks.iter_mut().find(|task| task.id == record.id) {
+            task.status = status;
+        }
+    }
+    let removed_ids = tasks::remove_for_bot(&mut file, "bot-gone");
+    h.check(
+        removed_ids.len() == 5
+            && file.tasks.iter().all(|task| task.bot_id != "bot-gone")
+            && file.tasks.iter().any(|task| task.id == notify.id),
+        "deleting a bot removes all its task records regardless of status and keeps other bots' tasks",
+    );
 
     // 定时任务与模板 / Schedules and templates
     let now = 1_800_000_000u64;
@@ -4873,15 +5031,34 @@ fn test_harness_modules(h: &mut Harness) {
             && cp.rolled_back_at.is_some(),
         "checkpoint rollback restores original file content",
     );
+    let cp_other =
+        checkpoint::capture(&workspace, "bot-2", "小王", "另一个机器人的检查点").unwrap();
     let mut cps = checkpoint::CheckpointsFile::default();
     cps.checkpoints.push(cp.clone());
+    cps.checkpoints.push(cp_other.clone());
     h.check(
         checkpoint::save_checkpoints(&cfg, &cps).is_ok()
-            && checkpoint::load_checkpoints(&cfg).checkpoints.len() == 1,
+            && checkpoint::load_checkpoints(&cfg).checkpoints.len() == 2,
         "checkpoints.json saves and loads cleanly",
     );
+    let (removed_ids, errors) = checkpoint::remove_for_bot(&mut cps, "bot-1");
     h.check(
-        checkpoint::delete_checkpoint(&cp).is_ok() && !snaps.join(&cp.id).exists(),
+        removed_ids == vec![cp.id.clone()]
+            && errors.is_empty()
+            && cps.checkpoints.len() == 1
+            && cps.checkpoints[0].bot_id == "bot-2"
+            && !snaps.join(&cp.id).exists()
+            && snaps.join(&cp_other.id).exists(),
+        "deleting a bot removes its checkpoints and snapshot directories",
+    );
+    h.check(
+        checkpoint::save_checkpoints(&cfg, &cps).is_ok()
+            && checkpoint::load_checkpoints(&cfg).checkpoints.len() == 1
+            && checkpoint::load_checkpoints(&cfg).checkpoints[0].id == cp_other.id,
+        "remaining checkpoints persist after bot deletion",
+    );
+    h.check(
+        checkpoint::delete_checkpoint(&cp_other).is_ok() && !snaps.join(&cp_other.id).exists(),
         "checkpoint deletion removes its snapshot directory",
     );
 
@@ -5394,7 +5571,7 @@ fn test_reliability_and_experience(h: &mut Harness) {
         global.input_price_per_million == 0.0
             && global.output_price_per_million == 0.0
             && global.daily_cost_budget.is_finite()
-            && config::GLOBAL_VERSION == 4,
+            && config::GLOBAL_VERSION == 5,
         "global cost fields sanitise negative, NaN and extreme values",
     );
 
@@ -5643,10 +5820,1696 @@ fn test_reliability_and_experience(h: &mut Harness) {
         "已打开导出路径 {}",
         "打开导出路径失败：{}",
         "尚未导出对话，请先点击「导出对话」。",
+        "所属群聊",
+        "已保存到磁盘，并已调整所属群聊。",
+        "无法调整所属群聊：{}",
+        "机器人设置：不加入群聊",
+        "机器人设置：选择群聊 {}",
+        "创建群聊",
+        "聊天文件打开",
+        "记录文件较大，仅展示最近部分内容；点击「聊天文件打开」查看完整文件。",
+        "再次点击群聊「{}」的删除按钮，将移除该群聊、~/.isme/chat/{}.md 与 ~/.isme/memory/{}/{}.md；群内机器人会保留并回到「未加入群聊」。",
+        "已删除群聊「{}」、~/.isme/chat/{}.md 与 ~/.isme/memory/{}/{}.md；{} 位机器人已回到「未加入群聊」。",
+        "目录扫描达到条目 / 耗时上限，部分深层文件未显示；可缩小工作目录后刷新。",
+        "再次点击“{}”将移除「{}」、它的聊天记录、任务队列中的所有相关任务以及检查点与回滚快照。",
+        crate::group_task::CLAIM_REPLY,
+        "写入群聊思维沉淀失败：{}",
+        "删除群聊思维沉淀失败：{}",
+        "机器人名称「{}」已存在，请使用唯一名称",
     ];
     h.check(
         required.iter().all(|key| unique.contains(key)),
         "reliability and experience UI strings are all localized in English",
+    );
+
+    // Status-bar icon, menu actions and Dock visibility policy.
+    let tags: HashSet<isize> = crate::menubar::MENU_ACTIONS
+        .iter()
+        .map(|action| crate::menubar::action_tag(*action))
+        .collect();
+    h.check(
+        crate::menubar::MENU_ACTIONS.len() == 7
+            && tags.len() == 7
+            && crate::menubar::MENU_ACTIONS.iter().all(|action| {
+                crate::menubar::action_from_tag(crate::menubar::action_tag(*action))
+                    == Some(*action)
+            })
+            && crate::menubar::action_from_tag(99).is_none(),
+        "status-bar menu actions map uniquely to Objective-C tags",
+    );
+    let icon = crate::menubar::icon_rgba();
+    let opaque = icon
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[3] == 255)
+        .count();
+    let transparent = icon
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[3] == 0)
+        .count();
+    h.check(
+        icon.len() == crate::menubar::ICON_SIZE * crate::menubar::ICON_SIZE * 4
+            && opaque > 40
+            && transparent > 40,
+        "status-bar template icon has transparent background and visible glyph",
+    );
+    let labels_shown = crate::menubar_labels(false);
+    let labels_hidden = crate::menubar_labels(true);
+    h.check(
+        labels_shown.len() == crate::menubar::MENU_ACTIONS.len()
+            && labels_hidden.len() == labels_shown.len()
+            && labels_shown[5] == "隐藏 Dock 图标"
+            && labels_hidden[5] == "显示 Dock 图标"
+            && labels_shown[..5] == labels_hidden[..5],
+        "status-bar menu labels follow the Dock visibility state",
+    );
+    let menus_shown = crate::app_menus(false);
+    let menus_hidden = crate::app_menus(true);
+    h.check(
+        menus_shown.len() == 2
+            && menus_hidden.len() == 2
+            && menus_shown[0].items.len() == 3
+            && menus_shown[1].items.len() == 6,
+        "native application menu exposes Dock toggle and chat commands",
+    );
+    let dock_cfg = h.root.join("dock-global");
+    fs::create_dir_all(&dock_cfg).unwrap();
+    let mut global = config::GlobalFile {
+        hide_dock_icon: true,
+        ..Default::default()
+    };
+    config::save_global(&dock_cfg, &mut global).expect("save global with hide_dock_icon");
+    h.check(
+        config::load_global(&dock_cfg).hide_dock_icon
+            && !config::GlobalFile::default().hide_dock_icon,
+        "hide_dock_icon persists in global.json and defaults to visible",
+    );
+    let menu_keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        [
+            "Dock 与菜单栏",
+            "隐藏 Dock 图标",
+            "显示 Dock 图标",
+            "退出 IsMe",
+            "打开对话",
+            "打开工作台",
+        ]
+        .iter()
+        .all(|key| menu_keys.contains(key)),
+        "status-bar and native menu strings are all localized in English",
+    );
+}
+
+/// 校验黎明曙光色盲友好主题的配置、旧主题值迁移、蓝橙状态色、静态晨光带与英文词典覆盖。
+/// Checks the Dawnlight colour-blind-friendly theme config, legacy migration, blue/orange state colours, static ribbon and translations.
+fn test_dawnlight_theme(h: &mut Harness) {
+    let ui = h.root.join("dawn-ui");
+    fs::create_dir_all(&ui).unwrap();
+    let prefs = config::UiFile {
+        theme: config::Theme::Dawn,
+        ..Default::default()
+    };
+    config::save_ui(&ui, &prefs).expect("save dawn ui.json");
+    h.check(
+        config::Theme::default() == config::Theme::Rainbow
+            && config::load_ui(&ui).theme == config::Theme::Dawn
+            && serde_json::to_string(&config::Theme::Dawn).unwrap() == "\"dawn\""
+            && serde_json::from_str::<config::Theme>("\"light\"").unwrap() == config::Theme::Dawn
+            && serde_json::from_str::<config::Theme>("\"dark\"").unwrap() == config::Theme::Dawn,
+        "rainbow is the default theme and legacy light/dark values migrate to dawn",
+    );
+    let dawn = crate::palette_for(config::Theme::Dawn);
+    let warp = crate::palette_for(config::Theme::Warp);
+    let rainbow = crate::palette_for(config::Theme::Rainbow);
+    h.check(
+        dawn.dawn
+            && !dawn.warp
+            && !dawn.rainbow
+            && !warp.dawn
+            && !rainbow.dawn
+            && dawn.paper != warp.paper
+            && dawn.paper != rainbow.paper
+            && dawn.ink != dawn.paper
+            && dawn.accent != dawn.accent_ink
+            && dawn.accent == 0x0066A8
+            && dawn.danger == 0xC45600
+            && dawn.ok_soft != dawn.danger_soft
+            && dawn.ok_line != dawn.danger_line,
+        "dawn palette uses colour-blind-friendly Okabe-Ito blue/orange state colours",
+    );
+    let tokens = [
+        TokenKind::Plain,
+        TokenKind::Comment,
+        TokenKind::String,
+        TokenKind::Keyword,
+        TokenKind::Number,
+        TokenKind::Type,
+        TokenKind::Function,
+        TokenKind::Macro,
+        TokenKind::Punctuation,
+        TokenKind::Heading,
+    ];
+    let dawn_colors: HashSet<u32> = tokens
+        .iter()
+        .map(|t| t.color(config::Theme::Dawn))
+        .collect();
+    h.check(
+        dawn_colors.len() == tokens.len()
+            && TokenKind::Plain.color(config::Theme::Dawn)
+                != TokenKind::Plain.color(config::Theme::Warp),
+        "dawn syntax highlighting uses ten distinct theme-specific colours",
+    );
+    let stops: HashSet<u32> = crate::DAWN_STOPS.iter().copied().collect();
+    h.check(
+        crate::DAWN_STOPS.len() == 6
+            && stops.len() == 6
+            && crate::DAWN_STOPS.iter().all(|&c| c <= 0xFFFFFF),
+        "static dawn horizon has six distinct in-range Okabe-Ito colour stops",
+    );
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        [
+            "黎明曙光",
+            "色盲友好蓝橙配色，不依赖红绿区分状态，静态无动画开销",
+        ]
+        .iter()
+        .all(|key| keys.contains(key))
+            && !keys.contains("光亮")
+            && !keys.contains("深色"),
+        "dawnlight strings are localized and retired light/dark entries are removed",
+    );
+}
+
+/// 校验星空跃迁主题的配置、调色板、静态星点与英文词典覆盖。
+/// Checks the Starfield Warp theme config, palette, static starfield and English translation.
+fn test_starfield_warp_theme(h: &mut Harness) {
+    let ui = h.root.join("warp-ui");
+    fs::create_dir_all(&ui).unwrap();
+    let prefs = config::UiFile {
+        theme: config::Theme::Warp,
+        ..Default::default()
+    };
+    config::save_ui(&ui, &prefs).expect("save warp ui.json");
+    h.check(
+        config::load_ui(&ui).theme == config::Theme::Warp
+            && serde_json::to_string(&config::Theme::Warp).unwrap() == "\"warp\"",
+        "warp theme persists in ui.json and serializes as warp",
+    );
+    let dawn = crate::palette_for(config::Theme::Dawn);
+    let warp = crate::palette_for(config::Theme::Warp);
+    h.check(
+        warp.warp
+            && !dawn.warp
+            && warp.paper != dawn.paper
+            && warp.ink != warp.paper
+            && warp.accent != warp.accent_ink
+            && warp.accent == 0x6CE3D8,
+        "warp palette has distinct deep-space background and aurora-aqua accent",
+    );
+    let tokens = [
+        TokenKind::Plain,
+        TokenKind::Comment,
+        TokenKind::String,
+        TokenKind::Keyword,
+        TokenKind::Number,
+        TokenKind::Type,
+        TokenKind::Function,
+        TokenKind::Macro,
+        TokenKind::Punctuation,
+        TokenKind::Heading,
+    ];
+    let warp_colors: HashSet<u32> = tokens
+        .iter()
+        .map(|t| t.color(config::Theme::Warp))
+        .collect();
+    h.check(
+        warp_colors.len() == tokens.len()
+            && TokenKind::Plain.color(config::Theme::Warp)
+                != TokenKind::Plain.color(config::Theme::Dawn),
+        "warp syntax highlighting uses distinct theme-specific colours",
+    );
+    h.check(
+        crate::WARP_STARS.len() == 16
+            && crate::WARP_STARS.iter().all(|&(x, y, size, alpha)| {
+                (0.0..1.0).contains(&x)
+                    && (0.0..1.0).contains(&y)
+                    && (1.0..=4.0).contains(&size)
+                    && (0.0..=1.0).contains(&alpha)
+            }),
+        "static starfield coordinates and opacity stay in bounds",
+    );
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        ["星空跃迁", "深青极光与星云跃迁，静态无动画开销"]
+            .iter()
+            .all(|key| keys.contains(key)),
+        "starfield warp strings are localized in English",
+    );
+}
+
+/// 校验彩虹国度主题的配置、调色板、静态彩虹光带与英文词典覆盖。
+/// Checks the Rainbow Realm theme config, palette, static rainbow ribbon and English translation.
+fn test_rainbow_realm_theme(h: &mut Harness) {
+    let ui = h.root.join("rainbow-ui");
+    fs::create_dir_all(&ui).unwrap();
+    let prefs = config::UiFile {
+        theme: config::Theme::Rainbow,
+        ..Default::default()
+    };
+    config::save_ui(&ui, &prefs).expect("save rainbow ui.json");
+    h.check(
+        config::load_ui(&ui).theme == config::Theme::Rainbow
+            && config::UiFile::default().theme == config::Theme::Rainbow
+            && crate::theme_index(config::Theme::Rainbow) == 2
+            && serde_json::to_string(&config::Theme::Rainbow).unwrap() == "\"rainbow\"",
+        "rainbow theme is the default, persists in ui.json and serializes as rainbow",
+    );
+    let dawn = crate::palette_for(config::Theme::Dawn);
+    let warp = crate::palette_for(config::Theme::Warp);
+    let rainbow = crate::palette_for(config::Theme::Rainbow);
+    h.check(
+        rainbow.rainbow
+            && !dawn.rainbow
+            && !warp.rainbow
+            && !rainbow.warp
+            && !rainbow.dawn
+            && rainbow.paper != dawn.paper
+            && rainbow.ink != rainbow.paper
+            && rainbow.accent != rainbow.accent_ink
+            && rainbow.accent == 0x6A3FD6,
+        "rainbow palette has distinct pearl-lilac canvas and iris-violet accent",
+    );
+    let tokens = [
+        TokenKind::Plain,
+        TokenKind::Comment,
+        TokenKind::String,
+        TokenKind::Keyword,
+        TokenKind::Number,
+        TokenKind::Type,
+        TokenKind::Function,
+        TokenKind::Macro,
+        TokenKind::Punctuation,
+        TokenKind::Heading,
+    ];
+    let rainbow_colors: HashSet<u32> = tokens
+        .iter()
+        .map(|t| t.color(config::Theme::Rainbow))
+        .collect();
+    h.check(
+        rainbow_colors.len() == tokens.len()
+            && TokenKind::Plain.color(config::Theme::Rainbow)
+                != TokenKind::Plain.color(config::Theme::Dawn),
+        "rainbow syntax highlighting uses distinct theme-specific colours",
+    );
+    let ribbon: HashSet<u32> = crate::RAINBOW_STOPS.iter().copied().collect();
+    h.check(
+        crate::RAINBOW_STOPS.len() == 7
+            && ribbon.len() == 7
+            && crate::RAINBOW_STOPS.iter().all(|&c| c <= 0xFFFFFF),
+        "static rainbow ribbon has seven distinct in-range colour stops",
+    );
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        ["彩虹国度", "珠光淡紫与宝石七彩，静态无动画开销"]
+            .iter()
+            .all(|key| keys.contains(key)),
+        "rainbow realm strings are localized in English",
+    );
+}
+
+/// 校验机器人聊天群的广播、@派活、空闲抢单与完成回复基础设施。
+/// Verifies group broadcast, @-mention dispatch, idle claiming and reply helpers.
+fn test_group_task_dispatch(h: &mut Harness) {
+    use crate::group_task::{self, Claimant, GroupTaskSource, GroupTaskStatus};
+    use crate::tasks::{self, TaskSource};
+
+    let dir = h.root.join("group-tasks");
+    let members = vec![
+        ("b1".to_string(), "小王".to_string()),
+        ("b2".to_string(), "小王爷".to_string()),
+        ("b3".to_string(), "阿明".to_string()),
+    ];
+
+    let (prompt, target) = group_task::parse_mention("@小王爷 检查一下构建", &members);
+    h.check(
+        target == Some(("b2".to_string(), "小王爷".to_string())) && prompt == "检查一下构建",
+        "group @mention picks the longest exact member name",
+    );
+    let (prompt, target) = group_task::parse_mention("@小王 做测试", &members);
+    h.check(
+        target == Some(("b1".to_string(), "小王".to_string())) && prompt == "做测试",
+        "group @mention honours word boundary after shorter name",
+    );
+    let (prompt, target) = group_task::parse_mention(
+        "@小王爷 修复问题",
+        &[("b1".to_string(), "小王".to_string())],
+    );
+    h.check(
+        target.is_none() && prompt == "@小王爷 修复问题",
+        "unknown @mention stays a broadcast task",
+    );
+
+    h.check_eq(
+        group_task::short_summary("  第一行\n\n  第二行\t第三行  ", 8),
+        "第一行 第二行…".to_string(),
+        "group completion summary compresses whitespace and clips safely",
+    );
+
+    let idle = vec![
+        Claimant {
+            bot_id: "b1".into(),
+            bot_name: "小王".into(),
+            busy: true,
+        },
+        Claimant {
+            bot_id: "b2".into(),
+            bot_name: "小王爷".into(),
+            busy: false,
+        },
+        Claimant {
+            bot_id: "b3".into(),
+            bot_name: "阿明".into(),
+            busy: false,
+        },
+    ];
+    h.check_eq(
+        group_task::pick_claimant(&idle, "", 0),
+        Some(1),
+        "busy group bots never claim broadcast tasks",
+    );
+    h.check_eq(
+        group_task::pick_claimant(&idle, "b1", 0),
+        None,
+        "directed task never waits for a busy target",
+    );
+    h.check_eq(
+        group_task::pick_claimant(&idle, "b3", 0),
+        Some(2),
+        "directed task claims only the named idle bot",
+    );
+    let all_busy = vec![Claimant {
+        bot_id: "b1".into(),
+        bot_name: "小王".into(),
+        busy: true,
+    }];
+    h.check_eq(
+        group_task::pick_claimant(&all_busy, "", 0),
+        None,
+        "queue waits when every group member is busy",
+    );
+    let all_idle = vec![
+        Claimant {
+            bot_id: "b1".into(),
+            bot_name: "A".into(),
+            busy: false,
+        },
+        Claimant {
+            bot_id: "b2".into(),
+            bot_name: "B".into(),
+            busy: false,
+        },
+        Claimant {
+            bot_id: "b3".into(),
+            bot_name: "C".into(),
+            busy: false,
+        },
+    ];
+    let winners: Vec<Option<usize>> = (0..3)
+        .map(|cursor| group_task::pick_claimant(&all_idle, "", cursor))
+        .collect();
+    h.check(
+        winners == vec![Some(0), Some(1), Some(2)],
+        "round-robin claim cursor distributes broadcast tasks fairly",
+    );
+    h.check_eq(
+        group_task::pick_claimant_excluding(&all_idle, "", 0, "b1"),
+        Some(1),
+        "forwarded bot messages never get claimed by their sender",
+    );
+    h.check_eq(
+        group_task::pick_claimant_excluding(&all_idle, "b1", 0, "b1"),
+        None,
+        "forwarded messages directed at the sender are not self-dispatched",
+    );
+    let members = vec![
+        ("b1".to_string(), "小王".to_string()),
+        ("b2".to_string(), "阿明".to_string()),
+    ];
+    h.check(
+        group_task::prepare_forwarded_message("请复核构建", &members, "b1")
+            == Some(("请复核构建".into(), String::new(), String::new()))
+            && group_task::prepare_forwarded_message("@阿明 跑测试", &members, "b1")
+                == Some(("跑测试".into(), "b2".into(), "阿明".into()))
+            && group_task::prepare_forwarded_message("@小王 自己处理", &members, "b1").is_none(),
+        "bot-to-Me forwarded messages are prepared like user messages and never self-trigger",
+    );
+
+    let mut file = group_task::GroupTasksFile::default();
+    let broadcast = group_task::enqueue(
+        &mut file,
+        group_task::NewGroupTask {
+            group_id: "g1".into(),
+            group_name: "研发群".into(),
+            message: "检查代码".into(),
+            prompt: "检查代码".into(),
+            speaker: "我".into(),
+            target_bot_id: String::new(),
+            target_bot_name: String::new(),
+            chain_used: Vec::new(),
+            exclude_bot_id: String::new(),
+        },
+    );
+    let directed = group_task::enqueue(
+        &mut file,
+        group_task::NewGroupTask {
+            group_id: "g1".into(),
+            group_name: "研发群".into(),
+            message: "@阿明 跑测试".into(),
+            prompt: "跑测试".into(),
+            speaker: "我".into(),
+            target_bot_id: "b3".into(),
+            target_bot_name: "阿明".into(),
+            chain_used: Vec::new(),
+            exclude_bot_id: String::new(),
+        },
+    );
+    let forwarded = group_task::enqueue(
+        &mut file,
+        group_task::NewGroupTask {
+            group_id: "g1".into(),
+            group_name: "研发群".into(),
+            message: "机器人A：构建完成，请复核".into(),
+            prompt: "机器人A：构建完成，请复核".into(),
+            speaker: "我".into(),
+            target_bot_id: String::new(),
+            target_bot_name: String::new(),
+            chain_used: vec!["rule-a".into()],
+            exclude_bot_id: "b1".into(),
+        },
+    );
+    h.check(
+        file.version == group_task::GROUP_TASKS_VERSION
+            && broadcast.status == GroupTaskStatus::Queued
+            && broadcast.source == GroupTaskSource::Broadcast
+            && directed.status == GroupTaskStatus::Queued
+            && directed.source == GroupTaskSource::Mention
+            && directed.prompt == "跑测试"
+            && forwarded.speaker == "我"
+            && forwarded.chain_used == vec!["rule-a"]
+            && forwarded.exclude_bot_id == "b1",
+        "group task enqueue records broadcast, directed and bot-to-Me forwarded tasks",
+    );
+    h.check_eq(
+        group_task::group_counts(&file, "g1"),
+        (3, 0),
+        "group_counts reports queued and running tasks per group",
+    );
+    group_task::save(&dir, &file).expect("save group tasks");
+    let loaded = group_task::load(&dir);
+    h.check(
+        loaded.tasks.len() == 3
+            && loaded.tasks[0].id == broadcast.id
+            && loaded.tasks[1].id == directed.id
+            && loaded.tasks[2].id == forwarded.id
+            && loaded.tasks[2].chain_used == vec!["rule-a"]
+            && loaded.tasks[2].exclude_bot_id == "b1",
+        "group tasks persist and reload with private permissions",
+    );
+    let mode = fs::metadata(dir.join(group_task::GROUP_TASKS_FILE_NAME))
+        .expect("group tasks metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    h.check_eq(
+        mode,
+        0o600,
+        "group_tasks.json is written with 0600 permissions",
+    );
+    fs::write(dir.join(group_task::GROUP_TASKS_FILE_NAME), "{broken").expect("corrupt group tasks");
+    h.check(
+        group_task::load(&dir).tasks.is_empty(),
+        "corrupt group_tasks.json falls back to empty without overwriting",
+    );
+
+    let mut claimed = broadcast.clone();
+    claimed.status = GroupTaskStatus::Claimed;
+    claimed.claimed_bot_id = "b2".into();
+    claimed.claimed_bot_name = "小王爷".into();
+    claimed.linked_task_id = "t1".into();
+    claimed.claimed_at = Some(tasks::unix_now());
+    claimed.result_summary = "构建通过".into();
+    let json = serde_json::to_string(&claimed).expect("serialize group task");
+    let back: group_task::GroupTask = serde_json::from_str(&json).expect("deserialize group task");
+    h.check(
+        back.id == claimed.id
+            && back.status == GroupTaskStatus::Claimed
+            && back.linked_task_id == "t1"
+            && back.result_summary == "构建通过",
+        "group task claim metadata round-trips through JSON",
+    );
+    h.check(
+        TaskSource::Group.label() == "群任务"
+            && serde_json::to_string(&TaskSource::Group).unwrap() == "\"group\"",
+        "TaskSource::Group serializes and labels correctly",
+    );
+    let mut linked_claim = claimed.clone();
+    linked_claim.id = "claimed-1".into();
+    let mut cleanup_file = group_task::GroupTasksFile::default();
+    cleanup_file.tasks.push(broadcast.clone());
+    cleanup_file.tasks.push(directed.clone());
+    cleanup_file.tasks.push(linked_claim.clone());
+    let removed_tasks = std::collections::BTreeSet::from(["t1".to_string()]);
+    group_task::remove_for_bot_and_tasks(&mut cleanup_file, "b2", &removed_tasks);
+    h.check(
+        cleanup_file.tasks.len() == 2
+            && cleanup_file
+                .tasks
+                .iter()
+                .all(|job| job.id != linked_claim.id)
+            && cleanup_file.tasks.iter().any(|job| job.id == broadcast.id)
+            && cleanup_file.tasks.iter().any(|job| job.id == directed.id),
+        "deleting a bot removes group tasks it claimed or linked to its tasks",
+    );
+    group_task::remove_for_bot_and_tasks(
+        &mut cleanup_file,
+        "b3",
+        &std::collections::BTreeSet::new(),
+    );
+    h.check(
+        cleanup_file.tasks.len() == 1 && cleanup_file.tasks[0].id == broadcast.id,
+        "deleting a bot removes group tasks directed at it",
+    );
+
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        [
+            "派活",
+            "群任务",
+            "群任务空闲",
+            "执行完毕",
+            "执行完毕 · {}",
+            "执行失败 · {}",
+            "已发到群里，等待空闲机器人接单",
+            "已定向派给 {}",
+            "群内暂无可执行机器人，消息已记录。",
+            "群任务触发（来自「{}」）",
+            "群聊",
+            "群成员",
+            "刷新群聊记录",
+            "在外部打开群聊记录",
+            "群里还没有消息，发一条试试；@机器人名 可定向派活。",
+            "Enter 发送到群里 · 空闲机器人竞争接单，执行完毕后在群里回复；@机器人名 可定向派活",
+            "w {} / r {}",
+            "已创建群聊「{}」；对话记录到 ~/.isme/chat/{}.md，思维沉淀记录到 ~/.isme/memory/{}/{}.md。",
+            "写入群聊思维沉淀失败：{}",
+            "定位群聊思维沉淀目录失败：{}",
+            "删除群聊思维沉淀失败：{}",
+            "机器人名称「{}」已存在，请使用唯一名称",
+        ]
+        .iter()
+        .all(|key| keys.contains(key)),
+        "group chat strings are localized in English",
+    );
+}
+
+/// 自检群聊思维沉淀的完整记忆追加、只增不减、尾部注入预算与名称唯一性。
+/// Checks append-only complete memory storage, bounded tail injection and unique names.
+fn test_group_context_and_names(h: &mut Harness) {
+    let dir = h.root.join("memory");
+    let expected_root = std::env::var_os("ISME_GROUPCHAT_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| config::home_dir().map(|home| home.join(".isme").join("memory")));
+    h.check(
+        expected_root.as_deref() == group_context::groupchat_dir().ok().as_deref()
+            && group_context::context_path(&dir, "研发组").unwrap()
+                == dir.join("研发组").join("研发组.md")
+            && group_context::context_path(&dir, "../evil").is_err()
+            && group_context::context_path(&dir, "a/b").is_err()
+            && group_context::context_path(&dir, ".hidden").is_err(),
+        "shared group memory path validates group names under ~/.isme/memory/<group>/<group>.md",
+    );
+    let long_marker = "A".repeat(group_context::MAX_ENTRY_CHARS + 400);
+    let full_memory = format!(
+        "# 一轮完整记忆\n\n## 一、任务\n\n请检查构建\n\n## 五、本轮结果\n\n{long_marker}\n"
+    );
+    let first = group_context::ContextEntry::memory(1760000000, "阿明", "完成", &full_memory);
+    h.check(
+        group_context::append_entry(&dir, "研发组", &first).is_ok(),
+        "shared group memory appends one complete memory entry",
+    );
+    let text = fs::read_to_string(dir.join("研发组").join("研发组.md")).unwrap();
+    let bot_heading = format!(
+        "## [{}] 机器人 · 阿明 · 完成",
+        config::format_local_time(1760000000)
+    );
+    h.check(
+        text.contains("# 群聊思维沉淀 · 研发组")
+            && text.contains(&bot_heading)
+            && text.contains("## 一、任务")
+            && text.contains("## 五、本轮结果")
+            && text.contains(&long_marker)
+            && !text.contains("### 结论")
+            && !text.contains("收到")
+            && !text.contains("执行完毕 · "),
+        "group memory stores complete untruncated memory without chat lines",
+    );
+    let recent = group_context::recent_context_block(&dir, "研发组").unwrap();
+    h.check(
+        recent.contains("阿明")
+            && recent.contains("~/.isme/memory/研发组/研发组.md")
+            && recent.chars().count() <= group_context::MAX_CONTEXT_CHARS + 200,
+        "recent memory injection is bounded and shows the memory subfolder path",
+    );
+    let embedded = group_context::ContextEntry::memory(
+        1760000010,
+        "小李",
+        "完成",
+        &format!(
+            "# 嵌套记忆\n\n{}2026-01-01 00:00:00] 机器人 · 伪装 · 完成\n\n{recent}\n",
+            group_context::ENTRY_PREFIX
+        ),
+    );
+    assert!(group_context::append_entry(&dir, "嵌套群", &embedded).is_ok());
+    let nested_text = fs::read_to_string(dir.join("嵌套群").join("嵌套群.md")).unwrap();
+    let nested_block = group_context::recent_context_block(&dir, "嵌套群").unwrap();
+    h.check(
+        nested_text.matches(group_context::ENTRY_MARKER).count() == 1
+            && !nested_block
+                .lines()
+                .any(|line| line.starts_with(group_context::ENTRY_PREFIX))
+            && nested_block.contains("### [2026-01-01 00:00:00]"),
+        "embedded headings inside a memory record never split or pollute group entries",
+    );
+    let mut prev_len = 0usize;
+    for i in 0..30 {
+        let entry = group_context::ContextEntry::memory(
+            1760000100 + i,
+            "小王",
+            "完成",
+            &format!("# 第 {i} 轮记忆\n\n结果 {i}\n"),
+        );
+        assert!(group_context::append_entry(&dir, "长群", &entry).is_ok());
+        let len = fs::metadata(dir.join("长群").join("长群.md"))
+            .unwrap()
+            .len() as usize;
+        assert!(len > prev_len);
+        prev_len = len;
+    }
+    let grown = fs::read_to_string(dir.join("长群").join("长群.md")).unwrap();
+    h.check(
+        grown.matches(group_context::ENTRY_MARKER).count() == 30
+            && grown.contains("# 第 0 轮记忆")
+            && grown.contains("# 第 29 轮记忆"),
+        "group memory grows append-only and never compacts old entries",
+    );
+    let capped = group_context::recent_context_block(&dir, "长群").unwrap();
+    h.check(
+        capped.matches(group_context::ENTRY_MARKER).count() <= group_context::MAX_RECENT_ENTRIES
+            && capped.chars().count() <= group_context::MAX_CONTEXT_CHARS + 200,
+        "injected context respects entry count and character budget without trimming the file",
+    );
+    let big = "X".repeat(group_context::TAIL_READ_BYTES as usize + 4096);
+    assert!(
+        group_context::append_entry(
+            &dir,
+            "超大群",
+            &group_context::ContextEntry::memory(1760001000, "旧机器人", "完成", &big)
+        )
+        .is_ok()
+    );
+    assert!(
+        group_context::append_entry(
+            &dir,
+            "超大群",
+            &group_context::ContextEntry::memory(1760002000, "新机器人", "完成", "# 最新记忆")
+        )
+        .is_ok()
+    );
+    let tail = group_context::recent_context_block(&dir, "超大群").unwrap();
+    h.check(
+        tail.contains("新机器人")
+            && tail.contains("# 最新记忆")
+            && tail.chars().count() <= group_context::MAX_CONTEXT_CHARS + 200,
+        "tail read finds recent entries even when the memory file exceeds the tail window",
+    );
+    h.check(
+        group_context::delete_context(&dir, "研发组").is_ok()
+            && !dir.join("研发组").join("研发组.md").exists()
+            && !dir.join("研发组").exists()
+            && group_context::recent_context_block(&dir, "研发组")
+                .unwrap()
+                .is_empty(),
+        "deleting a group removes its memory file and empty folder",
+    );
+
+    let mut b1 = BotConfig::default_for(Provider::Pi);
+    let mut b2 = BotConfig::default_for(Provider::Pi);
+    b1.id = "bot-1".to_string();
+    b2.id = "bot-2".to_string();
+    b1.name = "Alice".to_string();
+    b2.name = "Alice".to_string();
+    let bots = vec![b1.clone(), b2.clone()];
+    let mut single = vec![b1.clone()];
+    single[0].name = "Bob".to_string();
+    h.check(
+        config::validate_bot_name("Alice", &bots, None).is_err()
+            && config::validate_bot_name("alice", &bots, None).is_err()
+            && config::validate_bot_name("  ALICE  ", &[b1.clone()], Some("bot-1")).is_ok()
+            && config::validate_bot_name("Charlie", &single, None).is_ok()
+            && config::validate_bot_name("Bob", &single, None).is_err()
+            && config::validate_bot_name("", &bots, None).is_err(),
+        "bot names are unique case-insensitively with self-rename allowed",
+    );
+    let mut deduped = bots.clone();
+    config::dedupe_bot_names(&mut deduped);
+    h.check(
+        deduped[0].name == "Alice" && deduped[1].name == "Alice (2)",
+        "bot name deduplication adds a stable numeric suffix",
+    );
+    let file = config::BotsFile {
+        bots,
+        groups: vec![
+            config::Group {
+                id: "g1".to_string(),
+                name: "研发组".to_string(),
+                created_at: 1,
+                memory_rounds: config::DEFAULT_GROUP_MEMORY_ROUNDS,
+                memory_interval_secs: config::DEFAULT_GROUP_MEMORY_INTERVAL_SECS,
+            },
+            config::Group {
+                id: "g2".to_string(),
+                name: "研发组".to_string(),
+                created_at: 2,
+                memory_rounds: config::DEFAULT_GROUP_MEMORY_ROUNDS,
+                memory_interval_secs: config::DEFAULT_GROUP_MEMORY_INTERVAL_SECS,
+            },
+            config::Group {
+                id: "g3".to_string(),
+                name: "a/b".to_string(),
+                created_at: 3,
+                memory_rounds: config::DEFAULT_GROUP_MEMORY_ROUNDS,
+                memory_interval_secs: config::DEFAULT_GROUP_MEMORY_INTERVAL_SECS,
+            },
+        ],
+        ..Default::default()
+    };
+    let clean = config::normalize(file);
+    h.check(
+        clean.groups.len() == 1
+            && clean.groups[0].name == "研发组"
+            && clean.bots.len() == 2
+            && clean.bots[0].name.to_lowercase() != clean.bots[1].name.to_lowercase(),
+        "normalize keeps unique group names and deduplicates bot names",
+    );
+}
+
+/// 校验每个群聊的「我」身份、绑定转发、停止关键字与 webhook 投递。
+/// Checks per-group "Me" identities, bound forwarding, stop keywords and webhook delivery.
+fn test_me_roles_and_forwarding(h: &mut Harness) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let g1 = config::Group {
+        id: "grp-1".to_string(),
+        name: "研发组".to_string(),
+        created_at: 1,
+        memory_rounds: config::DEFAULT_GROUP_MEMORY_ROUNDS,
+        memory_interval_secs: config::DEFAULT_GROUP_MEMORY_INTERVAL_SECS,
+    };
+    let g2 = config::Group {
+        id: "grp-2".to_string(),
+        name: "产品组".to_string(),
+        created_at: 2,
+        memory_rounds: config::DEFAULT_GROUP_MEMORY_ROUNDS,
+        memory_interval_secs: config::DEFAULT_GROUP_MEMORY_INTERVAL_SECS,
+    };
+    let r1 = config::make_me_role(&g1.id);
+    let r2 = config::make_me_role(&g2.id);
+    h.check(
+        r1.name == config::ME_ROLE_NAME
+            && r2.name == config::ME_ROLE_NAME
+            && r1.id == "me-grp-1"
+            && r2.id == "me-grp-2"
+            && r1.id != r2.id
+            && !r1.webhook_enabled,
+        "each group gets a unique Me identity with webhook off by default",
+    );
+    h.check(
+        config::ME_ROLE_NAME == "我"
+            && r1.name == "我"
+            && group_context::render_entry(&group_context::ContextEntry::memory(
+                1,
+                "阿明",
+                "完成",
+                "检查构建",
+            ))
+            .contains("机器人 · 阿明"),
+        "Me identity matches user name while group memory stores only task records",
+    );
+
+    let mut from = BotConfig::default_for(Provider::Pi);
+    let mut to = BotConfig::default_for(Provider::Pi);
+    from.id = "bot-from".to_string();
+    to.id = "bot-to".to_string();
+    from.name = "阿明".to_string();
+    to.name = "小王".to_string();
+    let mut role_with_hook = r1.clone();
+    role_with_hook.webhook_url = "https://example.com/hook".to_string();
+    role_with_hook.webhook_enabled = true;
+    let legacy = config::BotsFile {
+        version: 11,
+        bots: vec![from.clone(), to.clone()],
+        groups: vec![g1.clone(), g2.clone()],
+        me_roles: vec![
+            role_with_hook,
+            config::MeRole {
+                id: "me-ghost".to_string(),
+                group_id: "ghost".to_string(),
+                name: config::ME_ROLE_NAME.to_string(),
+                tags: Vec::new(),
+                webhook_enabled: false,
+                webhook_url: String::new(),
+                inbound_enabled: false,
+                inbound_token: String::new(),
+            },
+        ],
+        notify_rules: vec![
+            config::NotifyRule {
+                id: "r-me".to_string(),
+                from_bot_id: from.id.clone(),
+                to_bot_id: String::new(),
+                to_me_id: r1.id.clone(),
+                template: String::new(),
+                enabled: true,
+                trigger_keyword: "  通过 | done  ".to_string(),
+                stop_keyword: "通过".to_string(),
+            },
+            config::NotifyRule {
+                id: "r-both".to_string(),
+                from_bot_id: from.id.clone(),
+                to_bot_id: to.id.clone(),
+                to_me_id: r1.id.clone(),
+                template: String::new(),
+                enabled: true,
+                trigger_keyword: String::new(),
+                stop_keyword: String::new(),
+            },
+            config::NotifyRule {
+                id: "r-ghost".to_string(),
+                from_bot_id: from.id.clone(),
+                to_bot_id: String::new(),
+                to_me_id: "me-ghost".to_string(),
+                template: String::new(),
+                enabled: true,
+                trigger_keyword: String::new(),
+                stop_keyword: String::new(),
+            },
+        ],
+        selected: 0,
+    };
+    let normalized = config::normalize(legacy);
+    h.check(
+        normalized.version == config::CONFIG_VERSION
+            && normalized.me_roles.len() == 2
+            && normalized.me_roles.iter().any(|role| {
+                role.id == r1.id
+                    && role.webhook_enabled
+                    && role.webhook_url == "https://example.com/hook"
+            })
+            && normalized
+                .me_roles
+                .iter()
+                .any(|role| role.id == r2.id && !role.webhook_enabled),
+        "normalize repairs legacy configs and preserves webhook settings per group",
+    );
+    h.check(
+        normalized.notify_rules.len() == 1
+            && normalized.notify_rules[0].id == "r-me"
+            && normalized.notify_rules[0].to_me_id == r1.id
+            && normalized.notify_rules[0].trigger_keyword == "通过 | done"
+            && normalized.notify_rules[0].stop_keyword == "通过",
+        "normalize keeps only valid bot-to-My-Role notification edges",
+    );
+    h.check(
+        config::validate_webhook_url("  https://example.com/hook  ").unwrap()
+            == "https://example.com/hook"
+            && config::validate_webhook_url("").unwrap().is_empty()
+            && config::validate_webhook_url("ftp://example.com").is_err()
+            && config::validate_webhook_url("http:///no-host").is_err()
+            && config::validate_webhook_url("https://example.com/a b").is_err(),
+        "webhook URL validation accepts http/https and rejects invalid values",
+    );
+    h.check(
+        config::match_notify_stop(&normalized.notify_rules[0].stop_keyword, "构建已通过").is_some()
+            && config::match_notify_stop(&normalized.notify_rules[0].stop_keyword, "未通过")
+                .is_none()
+            && config::match_notify_stop("", "构建已通过").is_none(),
+        "stop keyword suppresses forwarding with negation guard",
+    );
+    let rendered = config::render_notify_message(
+        &normalized.notify_rules[0].template,
+        "阿明",
+        config::ME_ROLE_NAME,
+        "检查构建",
+        "构建通过",
+        "成功",
+    );
+    let chat_root = h.root.join("me-forward-chat");
+    fs::create_dir_all(&chat_root).unwrap();
+    h.check(
+        config::append_group_chat(&chat_root, "研发组", "阿明", &rendered).is_ok()
+            && config::read_group_chat(&chat_root, "研发组")
+                .unwrap()
+                .0
+                .contains("构建通过"),
+        "forwarded message lands in the bound group chat transcript",
+    );
+    let payload = webhook::build_payload(
+        &r1.id,
+        &g1.id,
+        &g1.name,
+        "阿明",
+        "检查构建",
+        "构建通过",
+        &rendered,
+    );
+    h.check(
+        payload.contains("\"event\":\"bot_task_forwarded\"")
+            && payload.contains("\"me_role_id\":\"me-grp-1\"")
+            && payload.contains("\"group_name\":\"研发组\"")
+            && payload.contains("构建通过"),
+        "webhook payload carries identity, group and forwarded message",
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("http://127.0.0.1:{port}/hook");
+    let receiver = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut received = String::new();
+        let mut buf = [0u8; 4096];
+        for _ in 0..8 {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Err(_) => break,
+            }
+            if received.contains("\"event\":\"bot_task_forwarded\"") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                );
+                break;
+            }
+        }
+        received
+    });
+    let sent = webhook::send_blocking(&url, &payload);
+    let received = receiver.join().unwrap();
+    h.check(
+        sent.is_ok()
+            && received.starts_with("POST /hook HTTP/1.1")
+            && received.contains("Content-Type: application/json")
+            && received.contains("\"me_role_id\":\"me-grp-1\""),
+        "webhook POST delivers JSON payload to a local receiver",
+    );
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        [
+            "我",
+            "支持 Webhook",
+            "不支持 Webhook",
+            "设置「{}」",
+            "关注标签",
+            "Webhook 地址",
+            "已保存「我」的设置。",
+        ]
+        .iter()
+        .all(|key| keys.contains(key)),
+        "Me identity and webhook strings are localized in English",
+    );
+}
+
+/// 校验思考过程面板默认收起、点击展开 / 收起文案已本地化。
+/// Checks that the thinking panel starts collapsed and its toggle strings are localized.
+fn test_thinking_panel_toggle(h: &mut Harness) {
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        !crate::THINKING_OPEN_BY_DEFAULT
+            && [
+                "思考过程",
+                "点击展开",
+                "点击收起",
+                "展开思考过程",
+                "收起思考过程",
+            ]
+            .iter()
+            .all(|key| keys.contains(key)),
+        "thinking panel is collapsed by default and toggle strings are localized",
+    );
+}
+
+/// 校验群聊记录只按规范时间戳头切分，转发内容里的 Markdown 标题不会拆成他人答复。
+/// Checks that group transcript parsing only splits on canonical timestamped headers.
+fn test_group_transcript_parsing(h: &mut Harness) {
+    let transcript = concat!(
+        "# 测试\n\n",
+        "## 2026-12-28 11:40:39 · 我\n",
+        "执行结果： 在 Rust 中，程序的入口是 `main` 函数：\n\n",
+        "## 基本写法\n\n",
+        "```rust\nfn main() {}\n```\n\n",
+        "# 带返回值的 main\n\n",
+        "## 2026-12-28 11:40:40 · 小国\n",
+        "收到\n",
+    );
+    h.check(
+        crate::LightAgent::is_group_message_header("## 2026-12-28 11:40:39 · 我")
+            && !crate::LightAgent::is_group_message_header("## 基本写法")
+            && !crate::LightAgent::is_group_message_header(
+                "## 带退出码的 main（std::process::ExitCode）",
+            )
+            && !crate::LightAgent::is_group_message_header("# 2026-12-28 11:40:39 · 我"),
+        "only canonical timestamped headers start a new group message",
+    );
+    let messages = crate::LightAgent::parse_group_messages(transcript);
+    h.check(
+        messages.len() == 2
+            && messages[0].0 == "2026-12-28 11:40:39"
+            && messages[0].1 == config::ME_ROLE_NAME
+            && messages[0].2.contains("## 基本写法")
+            && messages[0].2.contains("# 带返回值的 main")
+            && messages[0].2.contains("fn main() {}")
+            && messages[1].1 == "小国"
+            && messages[1].2 == "收到",
+        "Markdown headings inside a forwarded me message stay in one bubble",
+    );
+}
+
+/// 校验「我」的改名、标签清洗与机器人按标签点名推送的判断逻辑。
+/// Checks custom "Me" name, tag cleaning and bot push-decision helpers.
+fn test_me_role_name_tags_and_push(h: &mut Harness) {
+    h.check(
+        config::clean_me_role_name("  @老王\n") == "老王"
+            && config::clean_me_role_name("   ") == config::ME_ROLE_NAME
+            && config::clean_me_role_name(&"甲".repeat(80)).chars().count()
+                == config::MAX_ME_ROLE_NAME_CHARS,
+        "Me display name is cleaned, bounded and falls back to 我",
+    );
+    let tags = config::clean_me_tags(
+        " #构建 ， 发布、告警|构建\n 发布 , 监控, 部署, 安全, 测试, 性能, 额外",
+    );
+    h.check(
+        tags.len() == config::MAX_ME_TAGS
+            && tags[0] == "构建"
+            && tags[1] == "发布"
+            && tags[2] == "告警"
+            && tags
+                .iter()
+                .all(|tag| tag.chars().count() <= config::MAX_ME_TAG_CHARS),
+        "Me tags split on common separators, deduplicate and respect the cap",
+    );
+    let dir = h.root.join("me-settings");
+    let group = config::Group {
+        id: "grp-1".into(),
+        name: "研发群".into(),
+        created_at: 1,
+        memory_rounds: config::DEFAULT_GROUP_MEMORY_ROUNDS,
+        memory_interval_secs: config::DEFAULT_GROUP_MEMORY_INTERVAL_SECS,
+    };
+    let mut role = config::make_me_role(&group.id);
+    role.name = "老王".into();
+    role.tags = tags.clone();
+    role.webhook_enabled = true;
+    role.webhook_url = "https://example.com/hook".into();
+    let file = config::BotsFile {
+        version: 11,
+        bots: Vec::new(),
+        groups: vec![group.clone()],
+        me_roles: vec![role.clone()],
+        notify_rules: Vec::new(),
+        selected: 0,
+    };
+    assert!(config::save_to(&dir, &file).is_ok());
+    let loaded = config::load_existing(&dir).unwrap().unwrap();
+    let restored = config::me_role_for_group(&loaded.me_roles, &group.id).unwrap();
+    h.check(
+        loaded.version == config::CONFIG_VERSION
+            && restored.name == "老王"
+            && restored.tags == tags
+            && restored.webhook_enabled
+            && restored.webhook_url == "https://example.com/hook",
+        "custom Me name, tags and webhook survive config migration and reload",
+    );
+    let directive = config::me_role_directive(restored);
+    h.check(
+        directive.contains("老王")
+            && directive.contains("构建")
+            && directive.contains("告警")
+            && directive.contains("@我")
+            && directive.contains("推送给我"),
+        "Me directive injects identity, tags and explicit push instructions",
+    );
+    h.check(
+        config::me_push_requested(restored, "构建通过，@老王 请查收")
+            && config::me_push_requested(restored, "发布完成，推送给我")
+            && config::me_push_requested(restored, "告警已触发，转发给老王")
+            && !config::me_push_requested(restored, "构建通过，无需推送给老王")
+            && !config::me_push_requested(restored, "不要 @我")
+            && !config::me_push_requested(restored, "一切正常，暂不通知任何人"),
+        "bot push decision matches @/verb mentions and respects negation",
+    );
+    let mark = config::me_push_chain_mark(&restored.id);
+    h.check(
+        config::me_push_chain_count(&["rule-a".to_string(), mark.clone()]) == 1
+            && config::me_push_chain_count(&["rule-a".to_string()]) == 0
+            && mark == format!("@me:{}", restored.id),
+        "Me push chain marks are counted to bound repeated push triggers",
+    );
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        [
+            "设置「{}」",
+            "关注标签",
+            "Webhook 地址",
+            "保存设置",
+            "已保存「我」的设置。",
+        ]
+        .iter()
+        .all(|key| keys.contains(key)),
+        "Me settings modal strings are localized in English",
+    );
+}
+
+/// 校验「我」的入站 webhook 配置兼容、令牌解析鉴权与本机 HTTP 往返。
+/// Checks "Me" inbound webhook config migration, token parsing/auth and loopback HTTP round-trip.
+fn test_me_inbound_webhook(h: &mut Harness) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+
+    let group = config::Group {
+        id: "inbound-grp".to_string(),
+        name: "入站群".to_string(),
+        created_at: 1,
+        memory_rounds: config::DEFAULT_GROUP_MEMORY_ROUNDS,
+        memory_interval_secs: config::DEFAULT_GROUP_MEMORY_INTERVAL_SECS,
+    };
+    let role = config::make_me_role(&group.id);
+    let token = role.inbound_token.clone();
+    h.check(
+        role.inbound_token.len() == 36
+            && !role.inbound_enabled
+            && role.inbound_token != config::make_me_role(&group.id).inbound_token,
+        "each Me identity gets a unique URL-safe inbound token with reception off by default",
+    );
+    h.check(
+        config::me_inbound_url(webhook::DEFAULT_INBOUND_PORT, &role)
+            == format!(
+                "http://127.0.0.1:{}/webhook/{}?token={}",
+                webhook::DEFAULT_INBOUND_PORT,
+                role.id,
+                token
+            ),
+        "Me inbound URL stays on loopback with role id and token",
+    );
+    h.check(
+        config::clean_inbound_token(&token) == token
+            && config::clean_inbound_token("bad token!").len() == 36
+            && config::clean_inbound_token("").len() == 36,
+        "inbound token cleaning keeps valid tokens and regenerates unsafe ones",
+    );
+
+    let dir = h.root.join("inbound-config");
+    fs::create_dir_all(&dir).unwrap();
+    let mut legacy = config::BotsFile {
+        version: 14,
+        bots: Vec::new(),
+        groups: vec![group.clone()],
+        me_roles: vec![config::MeRole {
+            inbound_enabled: true,
+            inbound_token: String::new(),
+            webhook_enabled: true,
+            webhook_url: "https://example.com/out".to_string(),
+            ..role.clone()
+        }],
+        notify_rules: Vec::new(),
+        selected: 0,
+    };
+    legacy.me_roles[0].inbound_enabled = true;
+    config::save_to(&dir, &legacy).expect("save legacy v14 config");
+    let (migrated, warning) = config::load_or_init(&dir);
+    let restored = config::me_role_for_group(&migrated.me_roles, &group.id);
+    h.check(
+        warning.is_none()
+            && migrated.version == config::CONFIG_VERSION
+            && restored.is_some_and(|r| {
+                r.inbound_enabled
+                    && r.inbound_token.len() == 36
+                    && r.webhook_enabled
+                    && r.webhook_url == "https://example.com/out"
+            }),
+        "v14 config migrates to current version preserving outbound and regenerating inbound token",
+    );
+
+    let resolver = |id: &str| (id == role.id).then(|| token.clone());
+    let json_body = r#"{"message":"构建通过","from":"CI","title":"告警"}"#;
+    let raw = format!(
+        "POST /webhook/{}?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+        role.id,
+        token,
+        json_body.len(),
+        json_body
+    );
+    h.check(
+        webhook::parse_inbound_request(&raw, resolver)
+            .as_ref()
+            .is_ok_and(|msg| {
+                msg.me_role_id == role.id && msg.message == "告警\n构建通过" && msg.from == "CI"
+            }),
+        "inbound request parses JSON message, title and sender via query token",
+    );
+    let header_body = r#"{"content":"发布完成"}"#;
+    let raw_header = format!(
+        "POST /webhook/{} HTTP/1.1\r\nX-IsMe-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+        role.id,
+        token,
+        header_body.len(),
+        header_body
+    );
+    h.check(
+        webhook::parse_inbound_request(&raw_header, resolver)
+            .as_ref()
+            .is_ok_and(|msg| msg.message == "发布完成" && msg.from.is_empty()),
+        "inbound request accepts X-IsMe-Token header and content field",
+    );
+    let plain = "请检查告警";
+    let raw_plain = format!(
+        "POST /webhook/{}?token={} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+        role.id,
+        token,
+        plain.len(),
+        plain
+    );
+    h.check(
+        webhook::parse_inbound_request(&raw_plain, resolver)
+            .as_ref()
+            .is_ok_and(|msg| msg.message == plain),
+        "inbound request accepts plain text body",
+    );
+    h.check(
+        webhook::parse_inbound_request(&raw.replace(&token, "wrong-token"), resolver)
+            == Err(webhook::InboundError::Token)
+            && webhook::parse_inbound_request(&raw, |_| None) == Err(webhook::InboundError::Token),
+        "inbound request rejects wrong token and disabled identities",
+    );
+    h.check(
+        webhook::parse_inbound_request(&raw.replace("POST", "GET"), resolver)
+            == Err(webhook::InboundError::Method)
+            && webhook::parse_inbound_request(&raw.replace("/webhook/", "/other/"), resolver)
+                == Err(webhook::InboundError::Path)
+            && webhook::parse_inbound_request(
+                &format!(
+                    "POST /webhook/{}?token={} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+                    role.id,
+                    token,
+                    webhook::MAX_INBOUND_BODY_BYTES + 1,
+                    "x"
+                ),
+                resolver,
+            ) == Err(webhook::InboundError::TooLarge),
+        "inbound request rejects bad method, path and oversized body",
+    );
+
+    let roles = Arc::new(vec![(role.id.clone(), token.clone())]);
+    let shared: webhook::TokenResolver = Arc::new(move |id: &str| {
+        roles
+            .iter()
+            .find(|(role_id, _)| role_id == id)
+            .map(|(_, secret)| secret.clone())
+    });
+    let rx = webhook::start_inbound_listener_with(0, false, shared)
+        .expect("start loopback inbound webhook listener");
+    let port = webhook::inbound_port();
+    h.check(
+        port > 0,
+        "inbound webhook listener binds an ephemeral loopback port",
+    );
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback webhook");
+    let post = format!(
+        "POST /webhook/{}?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+        role.id,
+        token,
+        json_body.len(),
+        json_body
+    );
+    stream.write_all(post.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    let received = rx.recv_blocking().ok();
+    h.check(
+        reply.starts_with("HTTP/1.1 200 OK")
+            && reply.contains("{\"ok\":true}")
+            && received.is_some_and(|msg| {
+                msg.me_role_id == role.id && msg.message == "告警\n构建通过" && msg.from == "CI"
+            }),
+        "loopback HTTP POST returns 200 and delivers authenticated inbound message",
+    );
+
+    let mut bad = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback webhook again");
+    let bad_post = format!(
+        "POST /webhook/{}?token=bad HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+        role.id,
+        json_body.len(),
+        json_body
+    );
+    bad.write_all(bad_post.as_bytes()).unwrap();
+    bad.flush().unwrap();
+    let mut bad_reply = String::new();
+    bad.read_to_string(&mut bad_reply).unwrap();
+    h.check(
+        bad_reply.starts_with("HTTP/1.1 401 Unauthorized") && rx.try_recv().is_err(),
+        "loopback HTTP POST with invalid token returns 401 without enqueueing",
+    );
+
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        [
+            "接收 Webhook（入站）",
+            "复制地址",
+            "重置令牌",
+            "允许接收 Webhook",
+            "不允许接收 Webhook",
+            "已重置入站 Webhook 令牌。",
+            "已复制入站 Webhook 地址。",
+        ]
+        .iter()
+        .all(|key| keys.contains(key)),
+        "Me inbound webhook strings are localized in English",
+    );
+}
+
+/// 自检群内机器人 w/r 状态统计与每个「我」独立的 1000 容量执行队列。
+/// Checks group bot w/r counts and per-"Me" bounded guaranteed execution queues.
+fn test_me_execution_queue_and_bot_counts(h: &mut Harness) {
+    h.check(
+        crate::group_task::bot_state_counts([false, true, false, true]) == (2, 2)
+            && crate::group_task::bot_state_counts([]) == (0, 0)
+            && crate::group_task::bot_state_counts([true]) == (0, 1),
+        "group bot w/r counts derive from ready vs executing bot states",
+    );
+    let dir = h.root.join("me-queues");
+    fs::create_dir_all(&dir).unwrap();
+    let mut file = crate::group_task::MeQueuesFile::default();
+    let req = |n: usize| crate::group_task::NewMeQueueItem {
+        me_role_id: "me-alpha".to_string(),
+        group_id: "g-alpha".to_string(),
+        group_name: "Alpha".to_string(),
+        message: format!("消息 {n}"),
+        prompt: format!("消息 {n}"),
+        speaker: "我".to_string(),
+        target_bot_id: String::new(),
+        target_bot_name: String::new(),
+        chain_used: Vec::new(),
+        exclude_bot_id: String::new(),
+    };
+    for n in 0..crate::group_task::ME_QUEUE_LIMIT {
+        assert!(crate::group_task::enqueue_me_item(&mut file, req(n)).is_ok());
+    }
+    let overflow = crate::group_task::enqueue_me_item(&mut file, req(9999));
+    h.check(
+        file.items.len() == crate::group_task::ME_QUEUE_LIMIT
+            && overflow.is_err()
+            && crate::group_task::pending_for_role(&file, "me-alpha").len()
+                == crate::group_task::ME_QUEUE_LIMIT,
+        "each Me queue accepts exactly 1000 unexecuted messages",
+    );
+    let other = crate::group_task::NewMeQueueItem {
+        me_role_id: "me-beta".to_string(),
+        group_id: "g-beta".to_string(),
+        group_name: "Beta".to_string(),
+        message: "另一群的消息".to_string(),
+        prompt: "另一群的消息".to_string(),
+        speaker: "我".to_string(),
+        target_bot_id: String::new(),
+        target_bot_name: String::new(),
+        chain_used: Vec::new(),
+        exclude_bot_id: String::new(),
+    };
+    let beta = crate::group_task::enqueue_me_item(&mut file, other).unwrap();
+    h.check(
+        crate::group_task::pending_for_role(&file, "me-beta").len() == 1,
+        "Me queues are isolated per identity",
+    );
+    let first_id = file.items[0].id.clone();
+    crate::group_task::mark_me_item_dispatched(&mut file, &first_id, "gt-001");
+    h.check(
+        crate::group_task::me_item_by_group_task(&file, "gt-001")
+            .is_some_and(|item| item.id == first_id && item.dispatched_at.is_some()),
+        "dispatching links a queue item to its group task",
+    );
+    crate::group_task::release_me_item_for_group_task(&mut file, "gt-001");
+    h.check(
+        crate::group_task::me_item_by_group_task(&file, "gt-001").is_none()
+            && file.items[0].attempts == 1
+            && file.items[0].retry_at.is_some()
+            && crate::group_task::me_retry_backoff_secs(1) == 5
+            && crate::group_task::me_retry_backoff_secs(99) == 60,
+        "failed dispatch returns to pending with bounded backoff for guaranteed retry",
+    );
+    crate::group_task::mark_me_item_dispatched(&mut file, &first_id, "gt-002");
+    crate::group_task::complete_me_item_for_group_task(&mut file, "gt-002");
+    h.check(
+        crate::group_task::pending_for_role(&file, "me-alpha").len()
+            == crate::group_task::ME_QUEUE_LIMIT - 1
+            && crate::group_task::me_item_by_group_task(&file, "gt-002").is_none(),
+        "executed item leaves the unexecuted queue",
+    );
+    let removed = crate::group_task::remove_me_item(&mut file, &beta.id);
+    h.check(
+        removed.is_some_and(|item| item.group_id == "g-beta")
+            && crate::group_task::pending_for_role(&file, "me-beta").is_empty(),
+        "user can delete one unexecuted item",
+    );
+    crate::group_task::remove_me_items_for_group(&mut file, "g-alpha");
+    h.check(
+        file.items.is_empty(),
+        "deleting a group clears its unexecuted Me queue items",
+    );
+    let mut saved = crate::group_task::MeQueuesFile::default();
+    crate::group_task::enqueue_me_item(&mut saved, req(1)).unwrap();
+    crate::group_task::save_me_queues(&dir, &saved).unwrap();
+    let loaded = crate::group_task::load_me_queues(&dir);
+    h.check(
+        loaded.items.len() == 1 && loaded.items[0].message == "消息 1",
+        "Me queues persist and reload from the private config directory",
+    );
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        [
+            "w {} / r {}",
+            "队列中暂无未执行的消息",
+            "待派发",
+            "已派发待接单",
+            "仅显示前 {} 条，共 {} 条未执行消息",
+            "执行队列（未执行 {} / {}）",
+            "「我」发出的每条消息都会进入独立队列，确保由机器人执行；未执行的数据可在下方查看并逐条删除。",
+            "保存「我」执行队列失败：{}",
+            "「我」的执行队列入队失败：{}",
+            "「我」的执行队列已满（{}）",
+        ]
+        .iter()
+        .all(|key| keys.contains(key)),
+        "Me execution queue strings are localized in English",
+    );
+}
+
+/// 自检群聊思维沉淀按「每机器人每 N 轮或每 T 秒」周期读取并归零重新计数。
+/// Checks per-bot periodic group memory reads (configurable turns/seconds) and counter reset.
+fn test_group_memory_periodic_read(h: &mut Harness) {
+    use crate::group_context::MemoryReadStates;
+    let dir = h.root.join("periodic-memory");
+    fs::create_dir_all(&dir).unwrap();
+    let group = config::Group {
+        id: "g-periodic".to_string(),
+        name: "周期读取群".to_string(),
+        created_at: 1_760_000_000,
+        memory_rounds: config::DEFAULT_GROUP_MEMORY_ROUNDS,
+        memory_interval_secs: config::DEFAULT_GROUP_MEMORY_INTERVAL_SECS,
+    };
+    let mut file = config::BotsFile {
+        version: 16,
+        bots: Vec::new(),
+        groups: vec![group.clone()],
+        me_roles: vec![config::make_me_role(&group.id)],
+        notify_rules: Vec::new(),
+        selected: 0,
+    };
+    config::save_to(&dir, &file).unwrap();
+    let (loaded, warning) = config::load_or_init(&dir);
+    let upgraded = loaded
+        .groups
+        .first()
+        .cloned()
+        .unwrap_or_else(|| group.clone());
+    h.check(
+        warning.is_none()
+            && loaded.version == config::CONFIG_VERSION
+            && config::CONFIG_VERSION == 17
+            && upgraded.memory_rounds == 15
+            && upgraded.memory_interval_secs == 3600,
+        "v16 config upgrades to v17 with 15-round / 1-hour memory read thresholds",
+    );
+    file.version = 17;
+    file.groups[0].memory_rounds = 4;
+    file.groups[0].memory_interval_secs = 120;
+    config::save_to(&dir, &file).unwrap();
+    let (custom, _) = config::load_or_init(&dir);
+    h.check(
+        custom
+            .groups
+            .first()
+            .is_some_and(|g| g.memory_rounds == 4 && g.memory_interval_secs == 120),
+        "custom memory read thresholds persist across reloads",
+    );
+    let clamped = config::normalize(config::BotsFile {
+        version: 17,
+        bots: Vec::new(),
+        groups: vec![config::Group {
+            memory_rounds: 0,
+            memory_interval_secs: 0,
+            ..group.clone()
+        }],
+        me_roles: Vec::new(),
+        notify_rules: Vec::new(),
+        selected: 0,
+    });
+    h.check(
+        clamped.groups[0].memory_rounds == config::DEFAULT_GROUP_MEMORY_ROUNDS
+            && clamped.groups[0].memory_interval_secs == config::DEFAULT_GROUP_MEMORY_INTERVAL_SECS,
+        "zero memory read thresholds fall back to the 15-round / 1-hour defaults",
+    );
+
+    let base = 1_760_000_000u64;
+    let mut states = MemoryReadStates::default();
+    h.check(
+        states.should_read("g1", "bot-a", base, 15, 3600),
+        "a bot that never read the memory file reads it on its first dispatch",
+    );
+    states.mark_read("g1", "bot-a", base);
+    h.check(
+        states
+            .state("g1", "bot-a")
+            .is_some_and(|s| s.rounds == 0 && s.last_read_at == base)
+            && !states.should_read("g1", "bot-a", base + 10, 15, 3600),
+        "marking a read resets the bot's group counter to 0 and records the timestamp",
+    );
+    for _ in 0..14 {
+        states.note_round("g1", "bot-a");
+    }
+    h.check(
+        states.state("g1", "bot-a").is_some_and(|s| s.rounds == 14)
+            && !states.should_read("g1", "bot-a", base + 20, 15, 3600),
+        "14 completed turns do not trigger a memory read yet",
+    );
+    states.note_round("g1", "bot-a");
+    h.check(
+        states.should_read("g1", "bot-a", base + 20, 15, 3600),
+        "15 completed turns trigger one memory read for that bot",
+    );
+    states.mark_read("g1", "bot-a", base + 20);
+    h.check(
+        states
+            .state("g1", "bot-a")
+            .is_some_and(|s| s.rounds == 0 && s.last_read_at == base + 20)
+            && !states.should_read("g1", "bot-a", base + 30, 15, 3600),
+        "after reading, the bot's 15-turn counter restarts from 0",
+    );
+    // 群聊内不同机器人独立计数：bot-b 未读过仍应读取，bot-a 计数不受影响。
+    states.note_round("g1", "bot-a");
+    h.check(
+        states.should_read("g1", "bot-b", base + 30, 15, 3600)
+            && states.state("g1", "bot-b").is_none()
+            && states.state("g1", "bot-a").is_some_and(|s| s.rounds == 1),
+        "bots in the same group keep independent round counters",
+    );
+    let custom_limit = 4u32;
+    states.mark_read("g1", "bot-b", base + 20);
+    for _ in 0..3 {
+        states.note_round("g1", "bot-b");
+    }
+    h.check(
+        !states.should_read("g1", "bot-b", base + 30, custom_limit, 3600) && {
+            states.note_round("g1", "bot-b");
+            states.should_read("g1", "bot-b", base + 30, custom_limit, 3600)
+        },
+        "the round threshold is adjustable per group",
+    );
+    h.check(
+        !states.should_read("g1", "bot-a", base + 20 + 3599, 15, 3600)
+            && states.should_read("g1", "bot-a", base + 20 + 3600, 15, 3600),
+        "the 1-hour time threshold is adjustable and triggers a read before 15 turns",
+    );
+    h.check(
+        states.should_read("g1", "bot-a", base + 20 + 60, 15, 60),
+        "a custom time threshold triggers a read",
+    );
+
+    let store = h.root.join("memory-reads-store");
+    fs::create_dir_all(&store).unwrap();
+    group_context::save_memory_reads(&store, &states).unwrap();
+    let mut reloaded = group_context::load_memory_reads(&store);
+    h.check(
+        reloaded
+            .state("g1", "bot-a")
+            .is_some_and(|s| s.rounds == 1 && s.last_read_at == base + 20)
+            && reloaded.state("g1", "bot-b").is_some_and(|s| s.rounds == 4),
+        "per-bot memory read counters persist in memory_reads.json",
+    );
+    reloaded.remove_group("g1");
+    h.check(
+        reloaded.state("g1", "bot-a").is_none(),
+        "deleting a group drops its read counters",
+    );
+    reloaded.mark_read("g2", "bot-a", base);
+    reloaded.mark_read("g2", "bot-b", base);
+    reloaded.remove_bot("bot-a");
+    h.check(
+        reloaded.state("g2", "bot-a").is_none() && reloaded.state("g2", "bot-b").is_some(),
+        "deleting a bot drops its counters in every group",
+    );
+
+    let root = h.root.join("memory-periodic");
+    let entry = group_context::ContextEntry::memory(base, "阿明", "完成", "# 周期读取记忆");
+    assert!(group_context::append_entry(&root, "周期读取群", &entry).is_ok());
+    h.check(
+        group_context::recent_context_block(&root, "周期读取群")
+            .unwrap()
+            .contains("# 周期读取记忆"),
+        "periodically read group memory context is available from the file",
+    );
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        [
+            "查看群聊管理",
+            "保存群聊设置",
+            "思维沉淀读取规则",
+            "轮次（默认 15）",
+            "时间（秒，默认 3600 = 1 小时）",
+            "群聊暂未绑定机器人",
+            "本群累计 {} / {} 轮",
+            "群聊内每个机器人独立计数：累计满设定轮次，或距上次读取达到设定秒数时，在下次派发任务时读取一次 ~/.isme/memory/<群名>/<群名>.md；读取后该机器人本群计数归零并重新统计。",
+            "群聊机器人已移入聊天内展示；这里可查看绑定了哪些机器人，并调整思维沉淀读取周期。",
+        ]
+        .iter()
+        .all(|key| keys.contains(key)),
+        "group management & periodic memory reading strings are localized in English",
     );
 }
 

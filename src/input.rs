@@ -1,6 +1,6 @@
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
@@ -14,75 +14,53 @@ use gpui::{
 /// Type of the callback invoked when Enter is pressed in a text input.
 pub type EnterCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
-const LIGHT_TEXT: u32 = 0x141A17;
-const LIGHT_PLACEHOLDER: u32 = 0x8A938C;
-const LIGHT_SURFACE: u32 = 0xFFFFFF;
-const LIGHT_LINE: u32 = 0xDCE1DC;
-const LIGHT_ACCENT: u32 = 0x14805E;
-const DARK_TEXT: u32 = 0xF0F4F1;
-const DARK_PLACEHOLDER: u32 = 0x74817A;
-const DARK_SURFACE: u32 = 0x181D1B;
-const DARK_LINE: u32 = 0x2A332E;
-const DARK_ACCENT: u32 = 0x5FD8AB;
 const FONT_SIZE: f32 = 14.0;
 const LINE_HEIGHT: f32 = 22.0;
 
-/// 当前是否使用光亮主题（由主界面切换主题时同步）。
-/// Whether the bright theme is active (synced when the main UI switches themes).
-static LIGHT_THEME: AtomicBool = AtomicBool::new(true);
+static TEXT: AtomicU32 = AtomicU32::new(0x102236);
+static PLACEHOLDER: AtomicU32 = AtomicU32::new(0x7C93A8);
+static SURFACE: AtomicU32 = AtomicU32::new(0xFFFFFF);
+static LINE: AtomicU32 = AtomicU32::new(0xCFDFEE);
+static ACCENT: AtomicU32 = AtomicU32::new(0x6A3FD6);
 
-/// 同步输入框配色与当前主题。
-/// Syncs the input widget colors with the active theme.
-pub fn set_light_theme(light: bool) {
-    LIGHT_THEME.store(light, Ordering::Relaxed);
-}
-
-/// 读取当前主题标志。
-/// Reads the active-theme flag.
-fn light_theme() -> bool {
-    LIGHT_THEME.load(Ordering::Relaxed)
+/// 同步输入框配色与当前主题调色板（默认与黎明曙光主题一致）。
+/// Syncs the input widget colors with the active theme palette.
+pub fn set_theme_colors(text: u32, placeholder: u32, surface: u32, line: u32, accent: u32) {
+    TEXT.store(text, Ordering::Relaxed);
+    PLACEHOLDER.store(placeholder, Ordering::Relaxed);
+    SURFACE.store(surface, Ordering::Relaxed);
+    LINE.store(line, Ordering::Relaxed);
+    ACCENT.store(accent, Ordering::Relaxed);
 }
 
 /// 当前主题下的输入文字颜色。
 /// Input text color for the active theme.
 pub fn text_color() -> u32 {
-    if light_theme() { LIGHT_TEXT } else { DARK_TEXT }
+    TEXT.load(Ordering::Relaxed)
 }
 
 /// 当前主题下的占位符颜色。
 /// Placeholder color for the active theme.
 fn placeholder_color() -> u32 {
-    if light_theme() {
-        LIGHT_PLACEHOLDER
-    } else {
-        DARK_PLACEHOLDER
-    }
+    PLACEHOLDER.load(Ordering::Relaxed)
 }
 
 /// 当前主题下的输入框底色。
 /// Input background color for the active theme.
 pub fn surface_color() -> u32 {
-    if light_theme() {
-        LIGHT_SURFACE
-    } else {
-        DARK_SURFACE
-    }
+    SURFACE.load(Ordering::Relaxed)
 }
 
 /// 当前主题下的输入框边框颜色。
 /// Input border color for the active theme.
 pub fn line_color() -> u32 {
-    if light_theme() { LIGHT_LINE } else { DARK_LINE }
+    LINE.load(Ordering::Relaxed)
 }
 
 /// 当前主题下的强调色（聚焦边框、光标与选区）。
 /// Accent color for the active theme (focus border, caret and selection).
 pub fn accent_color() -> u32 {
-    if light_theme() {
-        LIGHT_ACCENT
-    } else {
-        DARK_ACCENT
-    }
+    ACCENT.load(Ordering::Relaxed)
 }
 
 actions!(

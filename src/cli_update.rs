@@ -110,12 +110,9 @@ pub fn version_source(provider: Provider) -> VersionSource {
         Provider::Crush => VersionSource::Npm("@charmland/crush"),
         Provider::Amp => VersionSource::Npm("@sourcegraph/amp"),
         Provider::Continue => VersionSource::Npm("@continuedev/cli"),
-        Provider::Kimi
-        | Provider::Cursor
-        | Provider::Goose
-        | Provider::Dsh
-        | Provider::Custom
-        | Provider::Leader => VersionSource::None,
+        Provider::Kimi | Provider::Cursor | Provider::Goose | Provider::Dsh | Provider::Custom => {
+            VersionSource::None
+        }
     }
 }
 

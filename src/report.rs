@@ -1,4 +1,4 @@
-//! 展示自我报告：按天选择时间范围，收集该范围内的记忆与分组对话记录，
+//! 展示自我报告：按天选择时间范围，收集该范围内的记忆与群聊对话记录，
 //! 生成提示词并把报告保存到 `~/.isme/report/sb/boss/<时间范围>.md`。
 
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -472,7 +472,7 @@ fn read_material_file(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-/// 按月 / 日期筛选分组对话记录中的 `## YYYY-MM-DD HH:MM:SS · 发言者` 块，只保留范围内日期。
+/// 按月 / 日期筛选群聊对话记录中的 `## YYYY-MM-DD HH:MM:SS · 发言者` 块，只保留范围内日期。
 /// Filters `## YYYY-MM-DD HH:MM:SS · speaker` blocks of a group transcript to dates inside the range.
 pub fn filter_chat_entries_in_range(text: &str, start: Date, end: Date) -> String {
     let mut prefix = String::new();
@@ -630,7 +630,7 @@ fn collect_memory_files_recursive(
 }
 
 /// 收集报告材料：被勾选（`selected` 为 `None` 时为全部）的思维沉淀文件原文直接作为材料，
-/// 不做任何合并或写回操作，再追加时间范围内的分组对话记录。
+/// 不做任何合并或写回操作，再追加时间范围内的群聊对话记录。
 /// Collects report materials: selected memory files are used as-is without merging or writing,
 /// followed by chat transcripts filtered to the selected range.
 pub fn collect_boss_materials(
@@ -673,7 +673,7 @@ pub fn collect_boss_materials(
                 continue;
             }
             let label = name.strip_suffix(".md").unwrap_or(&name);
-            materials.push((format!("分组对话 · {label}"), filtered));
+            materials.push((format!("群聊对话 · {label}"), filtered));
         }
     }
     materials.sort_by(|a, b| a.0.cmp(&b.0));
@@ -690,7 +690,7 @@ pub fn build_boss_prompt(
 ) -> Result<String, String> {
     if materials.is_empty() {
         return Err(format!(
-            "所选时间范围（{}）内没有找到记忆或分组对话记录，无法生成报告。",
+            "所选时间范围（{}）内没有找到记忆或群聊对话记录，无法生成报告。",
             start.range_label(end)
         ));
     }
@@ -732,7 +732,7 @@ pub fn build_boss_prompt(
         "2. 不要用代码围栏包裹整篇结果；只使用材料中已有的信息，不要编造数据、进度或结论。\n",
     );
     out.push_str("3. 面向老板汇报：结论先行，突出已完成成果、关键数据、风险与阻塞、下一步计划，语言简洁专业。\n");
-    out.push_str("4. 涉及不同日期的工作按时间顺序整理，并尽量标明来源机器人或分组。\n\n");
+    out.push_str("4. 涉及不同日期的工作按时间顺序整理，并尽量标明来源机器人或群聊。\n\n");
     for (order, (label, text)) in chosen.into_iter().enumerate() {
         out.push_str(&format!("## 材料 {}：{}\n\n", order + 1, label));
         let marker = crate::memory::fence_for(text);
@@ -892,7 +892,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// 校验分组对话按日期过滤与提示词预算跳过说明。
+    /// 校验群聊对话按日期过滤与提示词预算跳过说明。
     /// Verifies chat-entry date filtering and the prompt budget notice.
     #[test]
     fn chat_filter_prompt_and_budget() {

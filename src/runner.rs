@@ -55,13 +55,6 @@ pub fn detect(provider: Provider, command: &str) -> CliDetection {
 /// 检测一个已配置机器人的 CLI：远程机器人直接视为就绪并给出目标主机，本地机器人探测可执行文件。
 /// Detection for a configured bot: remote (SSH) bots report ready with the target host, local bots probe the local executable.
 pub fn detect_bot(bot: &BotConfig) -> CliDetection {
-    if bot.provider.is_leader() {
-        return CliDetection {
-            found: true,
-            resolved: None,
-            detail: "分组记录 · 不连接 CLI".to_string(),
-        };
-    }
     if bot.is_remote() {
         return CliDetection {
             found: true,
@@ -436,9 +429,6 @@ fn validate_remote(bot: &BotConfig) -> Result<(), String> {
 /// 启动进程前校验机器人的全部可验证项。
 /// Checks everything that can be validated before a process is spawned.
 pub fn validate_bot(bot: &BotConfig) -> Result<(), String> {
-    if bot.provider.is_leader() {
-        return Err("Leader 机器人不连接 CLI，只记录分组对话".to_string());
-    }
     let remote = bot.is_remote();
     if remote {
         validate_remote(bot)?;
@@ -1132,9 +1122,6 @@ fn build_invocation_inner(bot: &BotConfig, structured: bool) -> Result<Invocatio
             args = custom_args;
             prompt_arg = custom_prompt_arg;
             stdin_prompt = custom_stdin;
-        }
-        Provider::Leader => {
-            return Err("Leader 机器人不连接 CLI，只记录分组对话".to_string());
         }
     }
 

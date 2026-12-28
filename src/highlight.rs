@@ -21,35 +21,46 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
-    /// 返回该词法类型在深色 / 浅色主题下对应的颜色值。
-    /// Returns the colour value for this token kind in either the dark or the light palette.
-    pub fn color(self, light: bool) -> u32 {
-        if light {
-            match self {
-                TokenKind::Plain => 0x2B302C,
-                TokenKind::Comment => 0x7C857E,
-                TokenKind::String => 0x2E7D4F,
-                TokenKind::Keyword => 0xA34B1F,
-                TokenKind::Number => 0xB4632A,
-                TokenKind::Type => 0x2F5F8A,
-                TokenKind::Function => 0x6B4B9A,
-                TokenKind::Macro => 0xB9432C,
-                TokenKind::Punctuation => 0x5F6760,
-                TokenKind::Heading => 0x1F7355,
-            }
-        } else {
-            match self {
-                TokenKind::Plain => 0xD9D6CC,
-                TokenKind::Comment => 0x6F7C71,
-                TokenKind::String => 0xA8C9A0,
-                TokenKind::Keyword => 0xD8A464,
-                TokenKind::Number => 0xE0A878,
-                TokenKind::Type => 0x8FB8D8,
-                TokenKind::Function => 0xC7B0DC,
-                TokenKind::Macro => 0xE08A74,
-                TokenKind::Punctuation => 0x9AA398,
-                TokenKind::Heading => 0x79B59A,
-            }
+    /// 返回该词法类型在黎明曙光 / 星空跃迁 / 彩虹国度主题下对应的颜色值。
+    /// Returns the colour value for this token kind in the active palette.
+    pub fn color(self, theme: crate::config::Theme) -> u32 {
+        match theme {
+            crate::config::Theme::Dawn => match self {
+                TokenKind::Plain => 0x1B2A3A,
+                TokenKind::Comment => 0x6C7E8C,
+                TokenKind::String => 0x0066A8,
+                TokenKind::Keyword => 0xC45600,
+                TokenKind::Number => 0xA86A00,
+                TokenKind::Type => 0x005189,
+                TokenKind::Function => 0x8A3F9C,
+                TokenKind::Macro => 0x9A6200,
+                TokenKind::Punctuation => 0x556777,
+                TokenKind::Heading => 0x6A3D9A,
+            },
+            crate::config::Theme::Warp => match self {
+                TokenKind::Plain => 0xE6F7F5,
+                TokenKind::Comment => 0x6D929F,
+                TokenKind::String => 0x8FE8C4,
+                TokenKind::Keyword => 0xC3A8FF,
+                TokenKind::Number => 0xF2BE73,
+                TokenKind::Type => 0x6CE3D8,
+                TokenKind::Function => 0xA9B8FF,
+                TokenKind::Macro => 0xFF9CB4,
+                TokenKind::Punctuation => 0x9AB8C4,
+                TokenKind::Heading => 0x9CF2E9,
+            },
+            crate::config::Theme::Rainbow => match self {
+                TokenKind::Plain => 0x1F1833,
+                TokenKind::Comment => 0x84789D,
+                TokenKind::String => 0x11866A,
+                TokenKind::Keyword => 0xC93D70,
+                TokenKind::Number => 0xC46A12,
+                TokenKind::Type => 0x2E63D6,
+                TokenKind::Function => 0x6A3FD6,
+                TokenKind::Macro => 0xB3389A,
+                TokenKind::Punctuation => 0x5F5478,
+                TokenKind::Heading => 0x8B3FD9,
+            },
         }
     }
 }

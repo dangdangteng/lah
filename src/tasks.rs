@@ -67,6 +67,8 @@ pub enum TaskSource {
     Schedule,
     /// Submitted through the CLI subcommand / IPC bridge.
     Cli,
+    /// Claimed from a group chat broadcast or @-mention.
+    Group,
 }
 
 impl TaskSource {
@@ -78,6 +80,7 @@ impl TaskSource {
             TaskSource::Notify => "通知",
             TaskSource::Schedule => "定时",
             TaskSource::Cli => "命令行",
+            TaskSource::Group => "群任务",
         }
     }
 }
@@ -247,6 +250,21 @@ pub fn save_tasks(dir: &Path, file: &TasksFile) -> Result<(), String> {
     sanitize(&mut clean);
     let text = serde_json::to_string_pretty(&clean).map_err(|err| err.to_string())?;
     config::write_private_json(dir, TASKS_FILE_NAME, &text)
+}
+
+/// 移除某个机器人的全部任务记录（不限状态），返回被移除的任务 ID。
+/// Removes every task record belonging to `bot_id` regardless of status and returns their ids.
+pub fn remove_for_bot(file: &mut TasksFile, bot_id: &str) -> Vec<String> {
+    let mut removed = Vec::new();
+    file.tasks.retain(|task| {
+        if task.bot_id == bot_id {
+            removed.push(task.id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    removed
 }
 
 /// 清洗任务文件：补齐 ID、恢复中断任务、去重、封顶长度与数量。
