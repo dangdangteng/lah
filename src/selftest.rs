@@ -146,6 +146,8 @@ pub fn run() -> i32 {
     test_me_execution_queue_and_bot_counts(&mut h);
     println!("== per-bot periodic group memory read ==");
     test_group_memory_periodic_read(&mut h);
+    println!("== bot lifecycle & AGENTS.md refinement ==");
+    test_bot_lifecycle_and_agents_md(&mut h);
 
     let _ = fs::remove_dir_all(&root);
     println!();
@@ -217,30 +219,51 @@ fn test_config(h: &mut Harness) {
         "default_for builds the requested provider",
     );
 
-    // Every model-capable CLI exposes a clean, duplicate-free dropdown catalog;
-    // DSH headless does not support models.
-    let mut catalogs_ok = true;
-    for provider in Provider::ALL {
-        let models = provider.models();
-        if provider.supports_model() != !models.is_empty() {
-            catalogs_ok = false;
-        }
-        if models
-            .iter()
-            .any(|m| m.trim().is_empty() || m.chars().any(char::is_whitespace))
-        {
-            catalogs_ok = false;
-        }
-        let unique: HashSet<&str> = models.iter().copied().collect();
-        if unique.len() != models.len() {
-            catalogs_ok = false;
-        }
-    }
-    h.check(
-        catalogs_ok,
-        "provider model catalogs are per-CLI, non-empty and unique",
+    // The settings dropdown never hardcodes a model catalog: models are
+    // discovered dynamically from the CLI's own commands. Fake CLI scripts
+    // verify both the dedicated list command and the `--help` fallback.
+    let probe_dir = h.root.join("model-probe");
+    fs::create_dir_all(&probe_dir).unwrap();
+    let list_cli = write_executable(
+        &probe_dir,
+        "fake-list-cli",
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--list-models\" ]; then\n\
+           printf 'MODEL  DESCRIPTION\\nanthropic/claude-sonnet-4-5  Sonnet\\nopenai/gpt-5.4  GPT\\n';\n\
+         else\n\
+           exit 1;\n\
+         fi\n",
     );
-    h.check(Provider::Dsh.models().is_empty(), "DSH exposes no models");
+    let help_cli = write_executable(
+        &probe_dir,
+        "fake-help-cli",
+        "#!/bin/sh\n\
+         printf '  --model <model>  Currently supported: (hy4std, hy4.1-flash, deepseek-v4-pro)\\n';\n",
+    );
+    let list_models = crate::cli_models::probe(Provider::Pi, list_cli.to_str().unwrap(), None);
+    h.check_eq(
+        list_models,
+        vec![
+            "anthropic/claude-sonnet-4-5".to_string(),
+            "openai/gpt-5.4".to_string(),
+        ],
+        "dynamic model probe reads the CLI's --list-models output",
+    );
+    let help_models =
+        crate::cli_models::probe(Provider::WorkBuddy, help_cli.to_str().unwrap(), None);
+    h.check_eq(
+        help_models,
+        vec![
+            "hy4std".to_string(),
+            "hy4.1-flash".to_string(),
+            "deepseek-v4-pro".to_string(),
+        ],
+        "dynamic model probe parses the CLI's --help supported list",
+    );
+    h.check(
+        crate::cli_models::probe(Provider::Dsh, list_cli.to_str().unwrap(), None).is_empty(),
+        "DSH exposes no models",
+    );
 
     // Models configured in each CLI's own local files (custom providers,
     // locally hosted models, configured defaults) are discovered read-only.
@@ -1107,8 +1130,8 @@ fn test_persistence_and_skills(h: &mut Harness) {
         "parse_skill_draft clips fields to compact limits",
     );
 
-    // ---- build_distill_prompt ----
-    let prompt = skills::build_distill_prompt("Pi 助手", Provider::Pi, &transcript);
+    // ---- build_distill_prompt_budgeted ----
+    let prompt = skills::build_distill_prompt_budgeted("Pi 助手", Provider::Pi, &transcript);
     h.check(
         prompt.contains("Pi 助手") && prompt.contains("Pi CLI"),
         "distill prompt names bot and CLI",
@@ -1138,19 +1161,20 @@ fn test_persistence_and_skills(h: &mut Harness) {
         is_user: false,
         content: "长".repeat(7000),
     }];
-    let long_prompt = skills::build_distill_prompt("B", Provider::Qoder, &long_message);
+    let long_prompt = skills::build_distill_prompt_budgeted("B", Provider::Qoder, &long_message);
     h.check(
         long_prompt.contains('…'),
         "distill prompt clips overly long messages",
     );
 
-    let many_messages: Vec<TranscriptMessage> = (0..9)
+    // 8 × 3000 字不在预算裁剪阶段被截断（总长 24000），用于验证提示词格式化阶段的总长上限。
+    let many_messages: Vec<TranscriptMessage> = (0..8)
         .map(|index| TranscriptMessage {
             is_user: index % 2 == 0,
-            content: "字".repeat(6000),
+            content: "字".repeat(3000),
         })
         .collect();
-    let capped_prompt = skills::build_distill_prompt("B", Provider::Pi, &many_messages);
+    let capped_prompt = skills::build_distill_prompt_budgeted("B", Provider::Pi, &many_messages);
     h.check(
         capped_prompt.contains("后续内容已省略"),
         "distill prompt caps total transcript length",
@@ -1160,9 +1184,9 @@ fn test_persistence_and_skills(h: &mut Harness) {
         "capped distill prompt stays bounded",
     );
 
-    // ---- instruction_block ----
+    // ---- instruction_block_for ----
     h.check(
-        skills::instruction_block(&[]).is_none(),
+        skills::instruction_block_for(&[], &[]).is_none(),
         "no skills yields no instruction block",
     );
     let mut enabled_skill = skill.clone();
@@ -1173,11 +1197,17 @@ fn test_persistence_and_skills(h: &mut Harness) {
     disabled_skill.enabled = false;
     disabled_skill.content = "禁用的内容-唯一标记".to_string();
     h.check(
-        skills::instruction_block(&[disabled_skill.clone()]).is_none(),
+        skills::instruction_block_for(
+            std::slice::from_ref(&disabled_skill),
+            std::slice::from_ref(&disabled_skill.id),
+        )
+        .is_none(),
         "disabled skills are not injected",
     );
-    let block = skills::instruction_block(&[enabled_skill.clone(), disabled_skill])
-        .expect("instruction block");
+    let selected_ids = vec![enabled_skill.id.clone(), disabled_skill.id.clone()];
+    let block =
+        skills::instruction_block_for(&[enabled_skill.clone(), disabled_skill], &selected_ids)
+            .expect("instruction block");
     h.check(
         block.starts_with("# 已启用的 Skills"),
         "instruction block keeps a compact header",
@@ -3036,42 +3066,36 @@ fn test_project(h: &mut Harness) {
         "file_view counts added lines",
     );
 
-    let del_change = refreshed
-        .changes
-        .iter()
-        .find(|c| c.path == "docs/readme.md")
-        .expect("deleted change");
-    let del_diff = project::change_diff(&root, &cap.baseline, del_change);
+    let del_view = project::file_view(&root, &cap.baseline, "docs/readme.md");
     h.check_eq(
-        (del_diff.adds, del_diff.dels),
+        del_view.kind,
+        Some(ChangeKind::Deleted),
+        "file_view detects deleted file",
+    );
+    h.check_eq(
+        (del_view.diff.adds, del_view.diff.dels),
         (0, 1),
         "deleted file diff counts",
     );
     h.check(
-        del_diff
+        del_view
+            .diff
             .lines
             .iter()
             .any(|l| l.kind == DiffLineKind::Delete && l.text == "hello"),
         "deleted file diff shows the removed line",
     );
 
-    let env_change = refreshed
-        .changes
-        .iter()
-        .find(|c| c.path == ".env")
-        .expect("env change");
-    let env_diff = project::change_diff(&root, &cap.baseline, env_change);
+    let env_view = project::file_view(&root, &cap.baseline, ".env");
     h.check(
-        env_diff.note.is_some() && env_diff.lines.is_empty(),
+        env_view.diff.note.is_some() && env_view.diff.lines.is_empty(),
         "secret file diff gives a note without content",
     );
-    let bin_change = refreshed
-        .changes
-        .iter()
-        .find(|c| c.path == "data.bin")
-        .expect("bin change");
-    let bin_diff = project::change_diff(&root, &cap.baseline, bin_change);
-    h.check(bin_diff.note.is_some(), "binary file diff gives a note");
+    let bin_view = project::file_view(&root, &cap.baseline, "data.bin");
+    h.check(
+        bin_view.diff.note.is_some(),
+        "binary file diff gives a note",
+    );
 
     let bad = project::scan(&root.join("no-such-dir"));
     h.check(
@@ -4382,6 +4406,27 @@ fn test_memory(h: &mut Harness) {
             && memory::remove_file(&root, "研发助手/notes.txt").is_err(),
         "memory deletion removes only selected markdown files",
     );
+    let report_root = h.root.join("report-multibyte-memory");
+    fs::create_dir_all(report_root.join("测试 1 号/20261228")).unwrap();
+    fs::write(
+        report_root.join("测试 1 号/20261228/测试 1 号_2026-12-28_17-47-27.md"),
+        "x",
+    )
+    .unwrap();
+    fs::write(report_root.join("Pi 助手_2026-12-29.md"), "x").unwrap();
+    let candidates = crate::report::collect_memory_candidates(&report_root);
+    h.check(
+        candidates.len() == 2
+            && candidates.iter().any(|item| {
+                item.key.contains("测试 1 号")
+                    && item.date == crate::report::Date::new(2026, 12, 28).unwrap()
+            })
+            && candidates.iter().any(|item| {
+                item.key.contains("Pi 助手")
+                    && item.date == crate::report::Date::new(2026, 12, 29).unwrap()
+            }),
+        "multibyte memory file names do not panic when scanning 展示自我 candidates",
+    );
 }
 
 /// 合并工作台五标签与直接返回对话的自检。
@@ -5506,9 +5551,11 @@ fn test_token_saving(h: &mut Harness) {
         "transcript trim keeps opening topic and recent tail",
     );
     let prompt = skills::build_distill_prompt_budgeted("B1", Provider::Pi, &messages);
-    let full_prompt = skills::build_distill_prompt("B1", Provider::Pi, &messages);
+    let raw_chars: usize = messages.iter().map(|m| m.content.chars().count()).sum();
     h.check(
-        prompt.len() < full_prompt.len() && prompt.contains("共 40 条消息"),
+        prompt.chars().count() < raw_chars
+            && prompt.contains("共 40 条消息")
+            && !prompt.contains("已发送 40 条"),
         "budgeted distill prompt is smaller than the full transcript prompt",
     );
 
@@ -5785,6 +5832,109 @@ fn test_reliability_and_experience(h: &mut Harness) {
             && search::preview("abcdefghij", 4) == "abcd…",
         "global search matches case-insensitively and produces short previews",
     );
+    let prepared = search::Query::new("PI").expect("prepared query");
+    let literal = search::Query::new("发布").expect("literal query");
+    h.check(
+        prepared.matches("Pi assistant")
+            && !prepared.matches("Codex assistant")
+            && literal.matches("今晚发布新版本")
+            && !literal.matches("今晚休息")
+            && search::Query::new("   ").is_none()
+            && search::preview("  第一行\n\n 第二行\t第三行 ", 100) == "第一行 第二行 第三行",
+        "prepared search query reuses lowercase needle and preview collapses whitespace in one pass",
+    );
+    h.check(
+        crate::tail_summary("前缀-abcdef-后缀", 3) == "…-后缀"
+            && crate::tail_summary("短文本", 100) == "短文本"
+            && crate::tail_summary("abc", 3) == "abc",
+        "tail summary keeps the trailing character budget without padding short text",
+    );
+    let image_attachment = crate::ChatAttachment {
+        path: std::path::PathBuf::from("/tmp/pic.PNG"),
+        is_image: crate::is_chat_image_path(std::path::Path::new("/tmp/pic.PNG")),
+        size: 12,
+    };
+    let file_attachment = crate::ChatAttachment {
+        path: std::path::PathBuf::from("/tmp/说明.pdf"),
+        is_image: crate::is_chat_image_path(std::path::Path::new("/tmp/说明.pdf")),
+        size: 8,
+    };
+    let with_attachments = crate::build_chat_prompt_with_attachments(
+        " 看下 ",
+        std::slice::from_ref(&image_attachment),
+    );
+    let attachment_only = crate::build_chat_prompt_with_attachments(
+        "   ",
+        &[image_attachment.clone(), file_attachment.clone()],
+    );
+    h.check(
+        image_attachment.is_image
+            && !file_attachment.is_image
+            && with_attachments == "看下\n\n[附件]\n- 图片：pic.PNG（/tmp/pic.PNG）"
+            && attachment_only.starts_with("请查看并处理以下附件：\n\n[附件]\n")
+            && attachment_only.contains("- 图片：pic.PNG（/tmp/pic.PNG）")
+            && attachment_only.contains("- 文件：说明.pdf（/tmp/说明.pdf）")
+            && crate::build_chat_prompt_with_attachments("纯文本", &[]) == "纯文本",
+        "chat attachments are classified and appended to the prompt as local paths",
+    );
+    let pasted_image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3, 4]);
+    let image_media = crate::input::PastedMedia::from_entries(
+        gpui::ClipboardItem::new_image(&pasted_image).entries(),
+    );
+    let path_media =
+        crate::input::PastedMedia::from_entries(&[gpui::ClipboardEntry::ExternalPaths(
+            gpui::ExternalPaths(vec![PathBuf::from("/tmp/copied.png")].into_iter().collect()),
+        )]);
+    let text_media = crate::input::PastedMedia::from_entries(
+        gpui::ClipboardItem::new_string("纯文本".to_string()).entries(),
+    );
+    h.check(
+        !image_media.is_empty()
+            && image_media.images.len() == 1
+            && image_media.images[0].format == gpui::ImageFormat::Png
+            && image_media.images[0].bytes == vec![1, 2, 3, 4]
+            && path_media.paths == vec![PathBuf::from("/tmp/copied.png")]
+            && path_media.images.is_empty()
+            && text_media.is_empty(),
+        "clipboard media extraction separates images, copied files and plain text",
+    );
+    let attach_dir = h.root.join("pasted-attachments");
+    let saved_first = config::save_pasted_image(&attach_dir, b"png-bytes", "PNG");
+    let saved_second = config::save_pasted_image(&attach_dir, b"<svg/>", "svg");
+    h.check(
+        saved_first.is_ok()
+            && saved_second.is_ok()
+            && saved_first.as_ref().unwrap() != saved_second.as_ref().unwrap()
+            && saved_first
+                .as_ref()
+                .unwrap()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                == Some("png")
+            && saved_second
+                .as_ref()
+                .unwrap()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                == Some("svg")
+            && fs::read(saved_first.as_ref().unwrap()).unwrap() == b"png-bytes"
+            && fs::read(saved_second.as_ref().unwrap()).unwrap() == b"<svg/>"
+            && fs::metadata(saved_first.as_ref().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+                == 0o600
+            && fs::metadata(&attach_dir).unwrap().permissions().mode() & 0o777 == 0o700
+            && saved_first
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("pasted-"),
+        "pasted images save into the private attachment directory with unique names",
+    );
     let keys: Vec<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
     let unique: HashSet<&str> = keys.iter().copied().collect();
     h.check(
@@ -5830,6 +5980,19 @@ fn test_reliability_and_experience(h: &mut Harness) {
         crate::group_task::CLAIM_REPLY,
         "写入群聊思维沉淀失败：{}",
         "删除群聊思维沉淀失败：{}",
+        "附件",
+        "图片",
+        "请查看并处理以下附件：",
+        "选择要上传的文件或图片（可多选）",
+        "当前机器人通过 SSH 在远程主机运行，暂不支持上传本机文件或图片。",
+        "无法读取附件：{}",
+        "不是普通文件：{}",
+        "附件超过 64 MB 上限：{}",
+        "最多上传 10 个附件。",
+        "已添加 {} 个附件。",
+        "当前群聊的机器人都通过 SSH 在远程主机运行，暂不支持上传本机文件或图片。",
+        "保存粘贴图片失败：{}",
+        "Enter 发送到群里 · 空闲机器人竞争接单，执行完毕后在群里回复；@机器人名 可定向派活 · 支持粘贴图片",
     ];
     h.check(
         required.iter().all(|key| unique.contains(key)),
@@ -7009,6 +7172,52 @@ fn test_group_transcript_parsing(h: &mut Harness) {
             && crate::group_chat_gap_to_bottom(-60.0, 300.0) > crate::GROUP_CHAT_BOTTOM_TOLERANCE,
         "group chat gap helper detects scrolling away from the latest message",
     );
+    h.check(
+        crate::boss_preview_takes_wheel(-100.0, 500.0, -30.0)
+            && !crate::boss_preview_takes_wheel(-500.0, 500.0, -30.0)
+            && crate::boss_preview_takes_wheel(-500.0, 500.0, 30.0)
+            && !crate::boss_preview_takes_wheel(0.0, 500.0, 30.0)
+            && !crate::boss_preview_takes_wheel(0.0, 0.0, -30.0),
+        "report preview wheel chains to the outer page only at its own edges",
+    );
+    // clamp 场景：预览已钉在底部（真实位置 -500）后继续下滚必须放行；
+    // 若错误地从 clamp 后的 offset 反推（-500-(-30)=-470）会误判为未到底并吞掉滚轮。
+    // Clamped-at-bottom case: with the tracked pre-event offset the wheel must be released.
+    h.check(
+        !crate::boss_preview_takes_wheel(-500.0, 500.0, -30.0)
+            && crate::boss_preview_takes_wheel(-470.0, 500.0, -30.0)
+            && !crate::boss_preview_takes_wheel(-0.2, 500.0, 30.0),
+        "report preview edge chaining uses the tracked pre-event offset, not a clamped reconstruction",
+    );
+    h.check(
+        crate::boss_preview_pane_height(400.0, false) == crate::BOSS_REPORTS_MIN_PANE_H
+            && crate::boss_preview_pane_height(813.0, false) == 533.0
+            && crate::boss_preview_pane_height(813.0, true) == 481.0
+            && crate::boss_preview_pane_height(950.0, false) == crate::BOSS_REPORTS_MAX_PANE_H
+            && crate::boss_preview_pane_height(1200.0, true) == crate::BOSS_REPORTS_MAX_PANE_H
+            && crate::BOSS_REPORTS_BOTTOM_GAP == 20.0,
+        "report panes reserve all surrounding chrome so the module stays within the page boundary",
+    );
+    h.check(
+        crate::attachment_notice_count(false, 3).is_none()
+            && crate::attachment_notice_count(true, 0).is_none()
+            && crate::attachment_notice_count(true, 2) == Some(2),
+        "attachment notice counts mounted attachments live and hides at zero",
+    );
+    let grouped = crate::config::BotConfig {
+        group_id: "g1".to_string(),
+        ..crate::config::BotConfig::default_for(crate::config::Provider::Pi)
+    };
+    let lone = crate::config::BotConfig::default_for(crate::config::Provider::Pi);
+    let rail_of =
+        |bots: &[crate::config::BotConfig]| -> Vec<usize> { crate::rail_ungrouped_bots(bots) };
+    h.check(
+        rail_of(&[]).is_empty()
+            && rail_of(std::slice::from_ref(&grouped)).is_empty()
+            && rail_of(&[grouped, lone.clone()]) == vec![1usize]
+            && rail_of(&[lone]) == vec![0usize],
+        "collapsed rail lists group chats first and only ungrouped bots",
+    );
 }
 
 /// 校验「我」的改名与 Webhook 配置迁移、旧标签字段忽略与弹窗文案英文覆盖。
@@ -7587,6 +7796,150 @@ fn test_group_memory_periodic_read(h: &mut Harness) {
         .iter()
         .all(|key| keys.contains(key)),
         "group management & periodic memory reading strings are localized in English",
+    );
+}
+
+/// 自检机器人 100 轮生命周期计数与销毁前 AGENTS.md 精炼流程。
+/// Self-checks the 100-round bot lifecycle and pre-retirement AGENTS.md refinement.
+fn test_bot_lifecycle_and_agents_md(h: &mut Harness) {
+    h.check(
+        config::BOT_LIFECYCLE_ROUNDS == 100,
+        "bot lifecycle round limit is 100",
+    );
+    let bot = config::BotConfig::default_for(config::Provider::Pi);
+    h.check(
+        bot.run_rounds == 0,
+        "new bots start with zero completed rounds",
+    );
+    let mut file = config::BotsFile::default();
+    let mut with_rounds = bot.clone();
+    with_rounds.run_rounds = 99;
+    file.bots.push(with_rounds);
+    assert!(config::save_to(&h.root, &file).is_ok());
+    let loaded = config::load_existing(&h.root).unwrap().unwrap();
+    h.check(
+        loaded.bots[0].run_rounds == 99,
+        "completed round count survives bots.json round-trip",
+    );
+    let legacy = r#"{"version":1,"bots":[{"provider":"pi","name":"旧机器人","avatar":"🤖","avatar_color":0,"command":"pi","cwd":"","env":"","extra_args":"","model":"","thinking":"","permission_mode":"","approve_project":false,"approval_policy":"","tools_preset":"default","tools_allow":"","tools_deny":"","system_prompt":"","max_turns":""}],"selected":0}"#;
+    let parsed: config::BotsFile = serde_json::from_str(legacy).unwrap();
+    h.check(
+        parsed.bots[0].run_rounds == 0 && parsed.bots[0].lifecycle_rounds.is_none(),
+        "legacy bots without lifecycle fields default to zero rounds and global limit",
+    );
+    let mut custom = bot.clone();
+    custom.lifecycle_rounds = Some(25);
+    file.bots.push(custom);
+    assert!(config::save_to(&h.root, &file).is_ok());
+    let loaded = config::load_existing(&h.root).unwrap().unwrap();
+    h.check(
+        loaded.bots[1].lifecycle_rounds == Some(25),
+        "per-bot lifecycle round override survives bots.json round-trip",
+    );
+    h.check(
+        config::effective_lifecycle_rounds(None, 100) == 100
+            && config::effective_lifecycle_rounds(Some(0), 100) == 0
+            && config::effective_lifecycle_rounds(Some(25), 100) == 25
+            && config::effective_lifecycle_rounds(Some(u32::MAX), 100)
+                == config::MAX_BOT_LIFECYCLE_ROUNDS,
+        "effective lifecycle rounds resolve override, global default and cap",
+    );
+    let legacy_global = r#"{"version":5,"default_cwd":"~"}"#;
+    let parsed_global: config::GlobalFile = serde_json::from_str(legacy_global).unwrap();
+    assert!(config::save_global(&h.root, &mut config::sanitize_global(parsed_global)).is_ok());
+    h.check(
+        config::load_global(&h.root).bot_lifecycle_rounds == config::BOT_LIFECYCLE_ROUNDS,
+        "legacy global.json defaults to 100 lifecycle rounds",
+    );
+    let mut global_file = config::GlobalFile {
+        bot_lifecycle_rounds: 0,
+        ..config::GlobalFile::default()
+    };
+    assert!(config::save_global(&h.root, &mut global_file).is_ok());
+    h.check(
+        config::load_global(&h.root).bot_lifecycle_rounds == 0,
+        "global lifecycle rounds can be disabled with zero",
+    );
+
+    let cwd = h.root.join("agents-project");
+    fs::create_dir_all(cwd.join(".git")).unwrap();
+    fs::create_dir_all(cwd.join("src")).unwrap();
+    fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+    fs::write(cwd.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(cwd.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let snapshot = crate::agents_md::project_snapshot(&cwd);
+    h.check(
+        snapshot.contains("src/main.rs") && !snapshot.contains(".git/HEAD"),
+        "AGENTS.md project snapshot lists source files and skips .git",
+    );
+    let created_prompt = crate::agents_md::build_prompt(&cwd, &snapshot, None);
+    h.check(
+        created_prompt.contains("没有 AGENTS.md") && created_prompt.contains("请创建一份"),
+        "AGENTS.md creation prompt asks for a project-specific document",
+    );
+    let compressed_prompt =
+        crate::agents_md::build_prompt(&cwd, &snapshot, Some("# 旧文档\n重复内容\n"));
+    h.check(
+        compressed_prompt.contains("已有 AGENTS.md")
+            && compressed_prompt.contains("压缩精炼")
+            && compressed_prompt.contains("# 旧文档"),
+        "AGENTS.md compression prompt preserves existing content while asking to refine it",
+    );
+    h.check(
+        crate::agents_md::clean_output("```markdown\n# 项目\n\n- 命令\n```\n")
+            == "# 项目\n\n- 命令\n"
+            && crate::agents_md::clean_output("   ").is_empty(),
+        "AGENTS.md output strips fences and rejects empty answers",
+    );
+    fs::write(cwd.join(crate::agents_md::AGENTS_FILE), "# 旧版 AGENTS\n").unwrap();
+    let backup_dir = h.root.join("agents-md-backup");
+    let backup = crate::agents_md::backup_existing(&cwd, &backup_dir, "20261229_120000")
+        .unwrap()
+        .is_some();
+    let written = crate::agents_md::write_agents_md(&cwd, "# 精炼 AGENTS\n\n- cargo test\n");
+    h.check(
+        backup
+            && written.is_ok()
+            && fs::read_to_string(cwd.join(crate::agents_md::AGENTS_FILE))
+                .unwrap()
+                .contains("cargo test")
+            && fs::read_dir(&backup_dir).unwrap().count() == 1,
+        "AGENTS.md refinement backs up the previous version and writes validated content",
+    );
+    h.check(
+        crate::agents_md::read_existing(&cwd).unwrap().as_deref()
+            == Some("# 精炼 AGENTS\n\n- cargo test\n"),
+        "refined AGENTS.md can be read back",
+    );
+
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        [
+            "重要提示：每个机器人执行满 {} 轮任务后自动销毁",
+            "销毁前会用 AI 优化项目 AGENTS.md（不存在则按项目新建，存在则压缩精炼以提升 AI 处理性能），随后自动删除该机器人及其配置、对话与绑定关系；项目文件、思维沉淀与报告会保留。",
+            "生命周期：已执行 {} / {} 轮，满额后自动销毁",
+            "已满 {} 轮：正在优化项目 AGENTS.md 并即将自动销毁",
+            "已创建机器人并保存到 bots.json；每执行满 {} 轮任务将自动优化项目 AGENTS.md 并销毁该机器人。",
+            "机器人「{}」已执行满 {} 轮任务，正在优化项目 AGENTS.md，完成后将自动销毁。",
+            "机器人「{}」已执行满 {} 轮，{}，现已自动销毁；项目文件与思维沉淀已保留。",
+            "已创建机器人并保存到 bots.json；当前已关闭自动销毁。",
+            "提示：当前已关闭机器人自动销毁",
+            "轮数可在“设置 → 全局设置 → 机器人生命周期”中修改（默认 100，填 0 表示不自动销毁），也可以在单个机器人的设置页单独覆盖；开启后销毁前会用 AI 新建或压缩精炼项目 AGENTS.md。",
+            "销毁前会用 AI 优化项目 AGENTS.md（不存在则按项目新建，存在则压缩精炼以提升 AI 处理性能），随后自动删除该机器人及其配置、对话与绑定关系；项目文件、思维沉淀与报告会保留。轮数可在全局设置或单个机器人设置中调整，填 0 可关闭自动销毁。",
+            "生命周期：已执行 {} 轮（自动销毁已关闭）",
+            "自动销毁轮数（本机器人）",
+            "留空跟随全局设置（当前 {} 轮，0 表示不自动销毁）；填正整数可单独覆盖，保存后生效。",
+            "自动销毁轮数必须是不小于 0 的整数（0 表示不自动销毁）。",
+            "机器人生命周期",
+            "配置机器人自动销毁前的任务轮数；销毁前 AI 会新建或压缩精炼项目 AGENTS.md，单个机器人可在自己的设置页覆盖该轮数。",
+            "自动销毁轮数（默认）",
+            "默认 {} 轮；填 0 表示关闭自动销毁。机器人每完成一次任务计 1 轮（含完成、失败与取消），达到上限后先优化项目 AGENTS.md 再自动销毁。",
+            "当前：已关闭自动销毁（新建机器人也不会自动销毁）。",
+            "当前生效：{} 轮；已执行轮数保存在 bots.json，修改后对新达到上限的机器人立即生效。",
+        ]
+        .iter()
+        .all(|key| keys.contains(key)),
+        "bot lifecycle and AGENTS.md strings are localized in English",
     );
 }
 

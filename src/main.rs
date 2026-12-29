@@ -1,6 +1,8 @@
+mod agents_md;
 mod backup;
 mod budget;
 mod checkpoint;
+mod cli_models;
 mod cli_update;
 mod config;
 mod custom_cli;
@@ -46,13 +48,13 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use gpui::prelude::*;
 use gpui::{
-    ActivationPolicy, App, Background, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, Div,
-    Entity, FocusHandle, FontWeight, Image, ImageFormat, IntoElement, KeyBinding, KeyDownEvent,
-    Menu, MenuItem, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathPromptOptions, QuitMode, Render, ScrollHandle, ScrollStrategy, SharedString, Stateful,
-    Subscription, TitlebarOptions, UniformListScrollHandle, Window, WindowAppearance, WindowBounds,
-    WindowOptions, actions, div, img, linear_color_stop, linear_gradient, point, px, relative, rgb,
-    rgba, size, uniform_list,
+    ActivationPolicy, AnyWindowHandle, App, Background, Bounds, BoxShadow, ClickEvent,
+    ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, Image, ImageFormat, IntoElement,
+    KeyBinding, KeyDownEvent, Menu, MenuItem, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathPromptOptions, QuitMode, Render, ScrollEvent, ScrollHandle,
+    ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions, UniformListScrollHandle,
+    Window, WindowAppearance, WindowBounds, WindowOptions, actions, div, img, linear_color_stop,
+    linear_gradient, point, px, relative, rgb, rgba, size, uniform_list,
 };
 use gpui_platform::application;
 
@@ -62,7 +64,7 @@ use config::{
     HistoriesFile, MeRole, NotifyRule, Provider, StoredMessage, THINKING_VERSION, ThinkingFile,
     normalize_avatar_style,
 };
-use input::{InputEvent, TextInput};
+use input::{InputEvent, PastedMedia, TextInput};
 use report::Date;
 use runner::{CliDetection, RunControl, RunEvent};
 use skills::Skill;
@@ -622,6 +624,9 @@ const WORKSPACE_POLL_MS: u64 = 700;
 /// 群聊机器人就绪/执行状态（w/r）与「我」执行队列的轮询间隔。
 /// Poll interval for group bot w/r status counts and "Me" execution queues.
 const GROUP_STATUS_POLL_MS: u64 = 200;
+/// 销毁前优化项目 AGENTS.md 的单次超时秒数，避免自动销毁被卡住。
+/// Timeout in seconds for the pre-retirement AGENTS.md refinement run.
+const AGENTS_MD_TIMEOUT_SECS: u64 = 300;
 
 actions!(
     isme,
@@ -919,6 +924,21 @@ impl Drop for MemoryMergeJob {
     }
 }
 
+/// One in-flight "refine project AGENTS.md before bot retirement" job.
+struct AgentsMdJob {
+    seq: u64,
+    bot_id: String,
+    control: Arc<RunControl>,
+}
+
+impl Drop for AgentsMdJob {
+    /// 精炼任务结束时杀死其子进程，避免残留 CLI 进程。
+    /// Kills the refinement process when the job is dropped.
+    fn drop(&mut self) {
+        self.control.kill_now();
+    }
+}
+
 /// 一次进行中的展示自我报告生成任务。
 /// One in-flight 展示自我 report generation job.
 struct BossReportJob {
@@ -1042,6 +1062,23 @@ struct PreparingRun {
     /// Context snapshot handed to the resulting [`ActiveRun`].
     memory: MemoryRun,
 }
+
+/// 单聊输入区的一个待发送附件（文件或图片）。
+/// One pending attachment (file or image) in the single-chat composer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChatAttachment {
+    path: PathBuf,
+    is_image: bool,
+    size: u64,
+}
+
+/// 单条消息最多可携带的附件数量。
+/// Maximum attachments carried by one chat message.
+const MAX_CHAT_ATTACHMENTS: usize = 10;
+
+/// 单个附件大小上限（64 MB）。
+/// Per-attachment size limit (64 MB).
+const MAX_CHAT_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 一次 CLI 运行提交的具名字段集合，避免长参数列表错位。
 /// Named fields describing one CLI run submission, avoiding positional mistakes.
@@ -1455,6 +1492,75 @@ fn group_chat_gap_to_bottom(offset_y: f32, max_y: f32) -> f32 {
     (offset_y + max_y).max(0.0)
 }
 
+/// 判断展示自我报告预览区是否应吞下本次滚轮增量（`true` = 只滚预览，`false` = 放行给外层页面）。
+/// `before_y` 为本次滚动前的真实偏移（向下为负），`max_y` 为最大可滚动距离，`delta_y` 为本次增量（向下为负）。
+/// 预览还能朝该方向继续滚动时由预览独占；已到顶 / 到底（或内容不足一屏）时放行，
+/// 避免指针停在预览上时外层页面无法滚到底、预览底部一直贴着窗口下沿。
+/// 注意：GPUI 会把增量累加并 clamp 到滚动 offset 上，clamp 钉在边界后无法用 `offset-delta`
+/// 反推滚动前位置（会永远误判为「未到底」并吞掉全部滚轮），因此 `before_y` 必须取
+/// 上一事件记录的真实偏移，而不是从当前 offset 反推。
+/// Whether the 展示自我 report preview should consume this wheel delta instead of letting it bubble.
+/// `before_y` must be the true pre-event offset tracked from the previous event, NOT
+/// reconstructed from the (already clamped) offset — reconstruction would always look
+/// "not at the edge" once clamped, swallowing every wheel event forever.
+fn boss_preview_takes_wheel(before_y: f32, max_y: f32, delta_y: f32) -> bool {
+    const EDGE: f32 = 0.5;
+    let at_top = before_y >= -EDGE;
+    let at_bottom = before_y <= -max_y + EDGE;
+    (delta_y < 0.0 && !at_bottom) || (delta_y > 0.0 && !at_top)
+}
+
+/// 展示自我「报告历史与预览」模块底边与应用底边之间的固定留白（像素）。
+/// Fixed gap (in px) between the bottom of the 报告历史与预览 module and the window bottom.
+const BOSS_REPORTS_BOTTOM_GAP: f32 = 20.0;
+
+/// 工作台页头 + 页面顶部留白 + 报告卡片头部/说明/预览头部 + 卡片内边距 + 底部留白与安全余量。
+/// Fixed chrome above and below the two report panes inside the 展示自我 viewport.
+const BOSS_REPORTS_CHROME_H: f32 = 280.0;
+
+/// 状态横幅出现时额外占用的高度（横幅本身 + 卡片间距）。
+/// Extra height taken by the optional status banner and its gap.
+const BOSS_REPORTS_STATUS_EXTRA_H: f32 = 52.0;
+
+/// 双栏高度的最小 / 最大值：保证小窗口仍可滚动阅读，大窗口不超出页面边界。
+/// Minimum / maximum pane height so small windows stay usable and large ones stay bounded.
+const BOSS_REPORTS_MIN_PANE_H: f32 = 220.0;
+const BOSS_REPORTS_MAX_PANE_H: f32 = 620.0;
+
+/// 根据窗口高度计算「报告历史与预览」双栏（报告列表 / 文件预览）的公共高度。
+/// 预留工作台页头、页面留白、卡片头部、预览头部、状态横幅与底部间隙，
+/// 确保模块整体始终落在展示自我页面边界内，不会顶出窗口下沿。
+/// Shared height of the two report panes (list / preview) derived from the window height,
+/// reserving all surrounding chrome so the whole module stays within the page boundary.
+fn boss_preview_pane_height(viewport_h: f32, has_status: bool) -> f32 {
+    let chrome = BOSS_REPORTS_CHROME_H
+        + if has_status {
+            BOSS_REPORTS_STATUS_EXTRA_H
+        } else {
+            0.0
+        };
+    (viewport_h - chrome).clamp(BOSS_REPORTS_MIN_PANE_H, BOSS_REPORTS_MAX_PANE_H)
+}
+
+/// 计算侧栏窄条与「未加入群聊」分组要显示的机器人下标：只保留未加入群聊的机器人，
+/// 群内机器人由各自的群聊入口代表，避免同一机器人同时出现在群聊和未分组两个区域。
+/// Returns bot indices shown in the collapsed rail and the "ungrouped" section:
+/// only bots without a group; grouped bots are represented by their group entry instead.
+fn rail_ungrouped_bots(bots: &[BotConfig]) -> Vec<usize> {
+    bots.iter()
+        .enumerate()
+        .filter(|(_, bot)| bot.group_id.is_empty())
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// 「已添加附件」提示的显示数量：仅在提示生效且当前挂载了附件时返回附件数，否则不提示。
+/// Display count for the attachment-added notice: returns the mounted attachment count only
+/// when the notice is active and attachments exist; otherwise the notice is hidden.
+fn attachment_notice_count(active: bool, mounted: usize) -> Option<usize> {
+    (active && mounted > 0).then_some(mounted)
+}
+
 /// 读取群聊记录文件的轻量指纹（修改时间纳秒 + 字节长度），用于轮询去重。
 /// Lightweight metadata stamp (mtime nanos + byte length) used to skip unchanged transcript reads.
 fn transcript_file_stamp(path: &Path) -> Option<(u128, u64)> {
@@ -1520,12 +1626,13 @@ struct GlobalFields {
     input_price_per_million: Entity<TextInput>,
     output_price_per_million: Entity<TextInput>,
     daily_cost_budget: Entity<TextInput>,
+    bot_lifecycle_rounds: Entity<TextInput>,
 }
 
 impl GlobalFields {
     /// 返回设置表单的全部文本输入框。
     /// All text inputs in the global settings form.
-    fn all(&self) -> [&Entity<TextInput>; 9] {
+    fn all(&self) -> [&Entity<TextInput>; 10] {
         [
             &self.default_cwd,
             &self.global_env,
@@ -1536,6 +1643,7 @@ impl GlobalFields {
             &self.input_price_per_million,
             &self.output_price_per_million,
             &self.daily_cost_budget,
+            &self.bot_lifecycle_rounds,
         ]
     }
 }
@@ -1553,6 +1661,7 @@ fn new_global_fields(cx: &mut Context<LightAgent>) -> GlobalFields {
         input_price_per_million: make_input(cx, "例如：3.0", ""),
         output_price_per_million: make_input(cx, "例如：15.0", ""),
         daily_cost_budget: make_input(cx, "0 表示不限制", ""),
+        bot_lifecycle_rounds: make_input(cx, "100", ""),
     }
 }
 
@@ -1917,6 +2026,7 @@ struct SettingsFields {
     role: Entity<TextInput>,
     max_turns: Entity<TextInput>,
     timeout_secs: Entity<TextInput>,
+    lifecycle_rounds: Entity<TextInput>,
     ssh_host: Entity<TextInput>,
     ssh_port: Entity<TextInput>,
     ssh_key: Entity<TextInput>,
@@ -1924,9 +2034,9 @@ struct SettingsFields {
 }
 
 impl SettingsFields {
-    /// 返回机器人设置表单的全部 16 个输入框。
+    /// 返回机器人设置表单的全部 17 个输入框。
     /// All text inputs in the bot settings form.
-    fn all(&self) -> [&Entity<TextInput>; 16] {
+    fn all(&self) -> [&Entity<TextInput>; 17] {
         [
             &self.name,
             &self.avatar,
@@ -1940,6 +2050,7 @@ impl SettingsFields {
             &self.role,
             &self.max_turns,
             &self.timeout_secs,
+            &self.lifecycle_rounds,
             &self.ssh_host,
             &self.ssh_port,
             &self.ssh_key,
@@ -2057,6 +2168,9 @@ struct LightAgent {
     /// Per-bot composer drafts keyed by bot id; the shared input widget only
     /// ever shows the selected bot's own text.
     composer_drafts: HashMap<String, String>,
+    /// 单聊输入区待发送的附件（文件 / 图片），按机器人 id 独立保存，发送成功后清空。
+    /// Pending single-chat attachments (files / images) per bot id, cleared after sending.
+    composer_attachments: HashMap<String, Vec<ChatAttachment>>,
     settings_scroll: ScrollHandle,
     draft: BotConfig,
     fields: SettingsFields,
@@ -2068,6 +2182,14 @@ struct LightAgent {
     /// Extra model identifiers read from the CLI's local config files (custom
     /// providers / locally configured models), refreshed when entering settings.
     model_options: Vec<String>,
+    /// Model identifiers dynamically reported by the configured CLI itself.
+    cli_models: Vec<String>,
+    /// Cache of dynamic CLI model probes keyed by provider + command + cwd.
+    cli_model_cache: HashMap<String, Vec<String>>,
+    /// Monotonic probe sequence; stale async results are discarded.
+    model_probe_seq: u64,
+    /// Probe key that the latest async request belongs to.
+    model_probe_key: String,
     settings_status: String,
     settings_error: bool,
     /// Bot index pending a two-step delete confirmation, if any.
@@ -2268,11 +2390,29 @@ struct LightAgent {
     usage_selected_day: Option<String>,
     composer_error: Option<String>,
     composer_notice: Option<String>,
+    /// 「已添加附件」提示开关：显示数量按当前挂载附件数实时统计，挂载数为 0 时不提示。
+    /// Whether the attachment-added notice is active; its count follows the mounted
+    /// attachments live and hides when none are left.
+    composer_attachment_notice: bool,
     /// 最近一次成功导出的对话文件路径，用于直接打开导出路径。
     /// Path of the most recently exported chat file, used to open the export location.
     last_export_path: Option<PathBuf>,
     /// Bot index whose "generate a Skill before clearing?" choice card is open.
     clear_choice: Option<usize>,
+    /// 已满 100 轮、等待销毁前优化 AGENTS.md 的机器人 id 队列（按触发顺序）。
+    /// Ids of bots that reached the lifecycle round limit and await AGENTS.md refinement.
+    retiring_bot_ids: VecDeque<String>,
+    /// 正在执行的销毁前 AGENTS.md 精炼任务（仅内存）。
+    /// In-flight pre-retirement AGENTS.md refinement job (memory only).
+    agents_md_job: Option<AgentsMdJob>,
+    agents_md_seq: u64,
+    /// 最近一次自动销毁 / AGENTS.md 精炼结果提示。
+    /// Notice describing the latest automatic retirement / AGENTS.md refinement.
+    lifecycle_notice: Option<String>,
+    lifecycle_error: bool,
+    /// 主窗口句柄，供后台生命周期任务在完成后回到窗口上下文清理机器人。
+    /// Main window handle used by background lifecycle jobs to retire bots in window context.
+    window_handle: AnyWindowHandle,
     /// 思维沉淀 browser state: open folder (`""` = memory root) and its entries.
     memory_dir: String,
     memory_entries: Vec<memory::Entry>,
@@ -2310,6 +2450,15 @@ struct LightAgent {
     boss_run_seq: u64,
     boss_reports: Vec<String>,
     boss_preview: Option<(String, String)>,
+    /// 展示自我报告预览区的独立滚动位置。
+    /// Independent scroll position of the 展示自我 report preview box.
+    boss_preview_scroll: ScrollHandle,
+    /// 预览滚动句柄上一事件后的真实纵向偏移：GPUI 会把增量累加并 clamp 到 offset，
+    /// 无法用 offset-delta 反推滚动前位置，边界放行判断改用这里记录的真实值。
+    /// Last true vertical offset of the preview scroll handle after the previous event:
+    /// GPUI clamps the offset, so edge chaining must use the tracked value instead of
+    /// reconstructing it from `offset - delta`.
+    boss_preview_last_offset_y: f32,
     /// 待确认删除的报告文件名（两步确认：首次点击待确认，再次点击执行删除）。
     /// Report file name awaiting delete confirmation (two-step confirmation).
     boss_report_delete_armed: Option<String>,
@@ -2324,6 +2473,13 @@ struct LightAgent {
     boss_checked: BTreeSet<String>,
     boss_scroll: ScrollHandle,
     boss_candidates_scroll: ScrollHandle,
+    /// 报告历史列表栏的独立滚动句柄（双栏布局的左栏）。
+    /// Independent scroll handle of the report list pane (left column of the two-pane layout).
+    boss_report_list_scroll: ScrollHandle,
+    /// 报告列表滚动句柄上一事件后的真实纵向偏移（边界放行判断依据，同预览区）。
+    /// Last true vertical offset of the report list scroll handle (same edge-chaining
+    /// tracking as the preview box).
+    boss_report_list_last_offset_y: f32,
     /// 思维沉淀文件列表是否展开（下拉框展开态）。
     /// Whether the candidate memory list dropdown is expanded.
     boss_files_open: bool,
@@ -2413,6 +2569,7 @@ fn new_settings_fields(cx: &mut Context<LightAgent>) -> SettingsFields {
         role: make_input(cx, "例如：资深前端工程师 / 严谨的代码审查员", ""),
         max_turns: make_input(cx, "1–1000", ""),
         timeout_secs: make_input(cx, "0 表示不限制；例如 600", ""),
+        lifecycle_rounds: make_input(cx, "留空跟随全局设置；0 表示不自动销毁", ""),
         ssh_host: make_input(cx, "user@host 或 ~/.ssh/config 别名", ""),
         ssh_port: make_input(cx, "22", ""),
         ssh_key: make_input(cx, "例如：~/.ssh/id_ed25519", ""),
@@ -2443,6 +2600,18 @@ fn read_u64_field(input: &Entity<TextInput>, cx: &App, label: &str) -> Result<u6
     }
     text.parse::<u64>()
         .map_err(|_| trf!("{} 必须是不小于 0 的整数（0 表示不限制）。", label))
+}
+
+/// 读取自动销毁轮数设置；空字符串按 0（不自动销毁）处理，并限制上限。
+/// Reads the lifecycle round limit; blank means 0 (disabled) and the value is capped.
+fn read_lifecycle_rounds_field(input: &Entity<TextInput>, cx: &App) -> Result<u32, String> {
+    let text = read_field(input, cx);
+    if text.is_empty() {
+        return Ok(0);
+    }
+    text.parse::<u32>()
+        .map(|rounds| rounds.min(config::MAX_BOT_LIFECYCLE_ROUNDS))
+        .map_err(|_| i18n::t("自动销毁轮数必须是不小于 0 的整数（0 表示不自动销毁）。").to_string())
 }
 
 /// 读取一个非负小数设置字段；空字符串按 0（不启用）处理。
@@ -2649,9 +2818,14 @@ impl LightAgent {
 
         let prompt_input = make_input(cx, "输入任务，交给当前机器人执行；Enter 发送", "");
         let weak = cx.weak_entity();
+        let weak_paste = weak.clone();
         prompt_input.update(cx, |input, _| {
             input.set_on_enter(Rc::new(move |window, cx| {
                 let _ = weak.update(cx, |this, cx| this.submit_prompt(window, cx));
+            }));
+            input.set_on_paste(Rc::new(move |media, window, cx| {
+                let _ =
+                    weak_paste.update(cx, |this, cx| this.handle_composer_paste(media, window, cx));
             }));
         });
 
@@ -2914,12 +3088,17 @@ impl LightAgent {
             transcript_scrolls,
             thinking_scrolls,
             composer_drafts: HashMap::new(),
+            composer_attachments: HashMap::new(),
             settings_scroll: ScrollHandle::new(),
             draft,
             fields,
             model_menu_open: false,
             model_scroll: ScrollHandle::new(),
             model_options: Vec::new(),
+            cli_models: Vec::new(),
+            cli_model_cache: HashMap::new(),
+            model_probe_seq: 0,
+            model_probe_key: String::new(),
             settings_status: String::new(),
             settings_error: false,
             delete_armed: None,
@@ -3032,8 +3211,15 @@ impl LightAgent {
             usage_selected_day: None,
             composer_error: None,
             composer_notice: None,
+            composer_attachment_notice: false,
             last_export_path: None,
             clear_choice: None,
+            retiring_bot_ids: VecDeque::new(),
+            agents_md_job: None,
+            agents_md_seq: 0,
+            lifecycle_notice: None,
+            lifecycle_error: false,
+            window_handle: window.window_handle(),
             memory_dir: String::new(),
             memory_entries: Vec::new(),
             memory_selected: None,
@@ -3058,12 +3244,16 @@ impl LightAgent {
             boss_run_seq: 0,
             boss_reports: Vec::new(),
             boss_preview: None,
+            boss_preview_scroll: ScrollHandle::new(),
+            boss_preview_last_offset_y: 0.0,
             boss_report_delete_armed: None,
             boss_candidate_delete_armed: None,
             boss_scroll: ScrollHandle::new(),
             boss_candidates: Vec::new(),
             boss_checked: BTreeSet::new(),
             boss_candidates_scroll: ScrollHandle::new(),
+            boss_report_list_scroll: ScrollHandle::new(),
+            boss_report_list_last_offset_y: 0.0,
             boss_files_open: true,
             boss_report_name_input,
             boss_filter_year: None,
@@ -3770,6 +3960,20 @@ impl LightAgent {
         }
     }
 
+    /// 把机器人配置（含生命周期轮次计数）写入 bots.json。
+    /// Persists bot configurations including lifecycle round counters to bots.json.
+    fn persist_bots(&mut self) {
+        let Ok(dir) = config::config_dir() else {
+            return;
+        };
+        if let Err(err) = config::save_to(&dir, &self.snapshot()) {
+            append_warning(
+                &mut self.config_warning,
+                trf!("保存机器人配置失败：{}", err),
+            );
+        }
+    }
+
     /// 把所有机器人的消息历史写入 histories.json。
     /// Persists every bot's message history to histories.json.
     fn persist_histories(&mut self) {
@@ -3874,6 +4078,7 @@ impl LightAgent {
                             cx.notify();
                         }
                         this.poll_group_chat_freshness(cx);
+                        this.poll_composer_attachment_notice(cx);
                         this.pump_me_queues(cx);
                         true
                     })
@@ -4846,6 +5051,29 @@ impl LightAgent {
             .is_some_and(|slot| slot.is_some())
     }
 
+    /// 返回机器人实际生效的自动销毁轮数；0 表示不自动销毁。
+    /// Returns the effective retirement round limit for a bot; zero disables it.
+    fn lifecycle_rounds_for(&self, bot: &BotConfig) -> u32 {
+        config::effective_lifecycle_rounds(bot.lifecycle_rounds, self.global.bot_lifecycle_rounds)
+    }
+
+    /// 返回指定下标机器人实际生效的自动销毁轮数；0 表示不自动销毁。
+    /// Returns the effective retirement round limit for the bot at bot_index.
+    fn lifecycle_rounds_for_index(&self, bot_index: usize) -> u32 {
+        self.bots
+            .get(bot_index)
+            .map(|bot| self.lifecycle_rounds_for(bot))
+            .unwrap_or(self.global.bot_lifecycle_rounds)
+    }
+
+    /// 判断指定机器人是否已满生效轮数并处于销毁前 AGENTS.md 优化阶段。
+    /// Whether the bot has reached its lifecycle limit and is awaiting retirement.
+    fn bot_retiring(&self, bot_index: usize) -> bool {
+        self.bots
+            .get(bot_index)
+            .is_some_and(|bot| self.retiring_bot_ids.contains(&bot.id))
+    }
+
     /// 判断指定机器人是否处于运行、启动准备或 Skill 精炼中。
     /// Whether the bot at bot_index is running, preparing or distilling a Skill.
     fn bot_busy(&self, bot_index: usize) -> bool {
@@ -4858,6 +5086,7 @@ impl LightAgent {
                 .distill
                 .get(bot_index)
                 .is_some_and(|slot| slot.is_some())
+            || self.bot_retiring(bot_index)
     }
 
     /// 判断是否有任意机器人正在精炼 Skill。
@@ -4911,13 +5140,21 @@ impl LightAgent {
             else {
                 return;
             };
-            let prompt = self.prompt_input.read(cx).text().trim().to_string();
-            if prompt.is_empty() {
+            let typed = self.prompt_input.read(cx).text().trim().to_string();
+            let key = format!("group:{group_id}");
+            let attachments = self.composer_attachments_for(&key);
+            if typed.is_empty() && attachments.is_empty() {
                 return;
             }
+            let prompt = build_chat_prompt_with_attachments(&typed, &attachments);
             self.user_action(format!(
-                "群聊发送消息（{} 字）：{}",
-                prompt.chars().count(),
+                "群聊发送消息（{} 字{}）：{}",
+                typed.chars().count(),
+                if attachments.is_empty() {
+                    String::new()
+                } else {
+                    trf!("，{} 个附件", attachments.len())
+                },
                 action_summary(&prompt)
             ));
             self.submit_group_message(&group_id, prompt, window, cx);
@@ -4926,15 +5163,31 @@ impl LightAgent {
         if self.view != View::Chat || self.bots.is_empty() || self.bot_busy(self.selected) {
             return;
         }
-        let prompt = self.prompt_input.read(cx).text().trim().to_string();
-        if prompt.is_empty() {
+        let typed = self.prompt_input.read(cx).text().trim().to_string();
+        let bot_id = self.bots[self.selected].id.clone();
+        let attachments = self.composer_attachments_for(&bot_id);
+        if typed.is_empty() && attachments.is_empty() {
             return;
         }
-        self.user_action(format!(
-            "发送消息（{} 字）：{}",
-            prompt.chars().count(),
-            action_summary(&prompt)
-        ));
+        let prompt = build_chat_prompt_with_attachments(&typed, &attachments);
+        if typed.is_empty() {
+            self.user_action(trf!(
+                "发送消息（{} 个附件）：{}",
+                attachments.len(),
+                action_summary(&prompt)
+            ));
+        } else {
+            self.user_action(format!(
+                "发送消息（{} 字{}）：{}",
+                typed.chars().count(),
+                if attachments.is_empty() {
+                    String::new()
+                } else {
+                    trf!("，{} 个附件", attachments.len())
+                },
+                action_summary(&typed)
+            ));
+        }
         let bot_index = self.selected;
         let cwd = self
             .effective_bot(&self.bots[bot_index])
@@ -4987,6 +5240,7 @@ impl LightAgent {
                     .update(cx, |input, cx| input.set_text("", window, cx));
                 let sent_id = self.bots[bot_index].id.clone();
                 self.composer_drafts.remove(&sent_id);
+                self.composer_attachments.remove(&sent_id);
                 self.composer_error = None;
                 self.composer_notice = None;
                 if self.clear_choice == Some(bot_index) {
@@ -5087,6 +5341,12 @@ impl LightAgent {
         } = req;
         if bot_index >= self.bots.len() {
             return Err(i18n::t("目标机器人不可执行任务").to_string());
+        }
+        if self.bot_retiring(bot_index) {
+            return Err(trf!(
+                "该机器人已执行满 {} 轮任务，正在优化项目 AGENTS.md 并即将自动销毁。",
+                self.lifecycle_rounds_for_index(bot_index)
+            ));
         }
         if self.bot_busy(bot_index) {
             return Err(i18n::t("该机器人有任务正在运行，请先等待结束。").to_string());
@@ -5532,15 +5792,22 @@ impl LightAgent {
     /// 裁剪消息历史到大小预算内，保留最近的若干条。
     /// Trims a history vector down to the size budget, keeping the newest messages.
     fn trim_history(history: &mut Vec<Message>, reserve: usize) {
-        while history.len() + reserve > HISTORY_MAX_MESSAGES {
-            history.remove(0);
+        // 一次性裁掉超出的最旧消息（避免循环 remove(0) 反复搬移整个 Vec）。
+        let excess = (history.len() + reserve).saturating_sub(HISTORY_MAX_MESSAGES);
+        if excess > 0 {
+            history.drain(..excess.min(history.len()));
         }
         let budget = HISTORY_MAX_BYTES.saturating_sub(256 * 1024);
         let mut total: usize = history.iter().map(Message::bytes).sum();
-        while total > budget && history.len() > 1 {
-            let removed = history.remove(0);
-            total = total.saturating_sub(removed.bytes());
+        if total <= budget || history.len() <= 1 {
+            return;
         }
+        let mut cut = 0usize;
+        while total > budget && cut + 1 < history.len() {
+            total = total.saturating_sub(history[cut].bytes());
+            cut += 1;
+        }
+        history.drain(..cut);
     }
 
     /// 处理一条运行事件（文本、思考、工具、完成等）。
@@ -5766,6 +6033,8 @@ impl LightAgent {
             {
                 *slot = None;
             }
+            // 生命周期：每轮任务结束累计一次，满 100 轮进入销毁前 AGENTS.md 精炼流程。
+            self.on_bot_round_finished(bot_index, cx);
             if let Some(speaker) = self.bots.get(bot_index).map(|bot| bot.name.clone()) {
                 let answer = self
                     .histories
@@ -5902,6 +6171,7 @@ impl LightAgent {
         if let Some(slot) = self.active.get_mut(bot_index) {
             *slot = None;
         }
+        self.on_bot_round_finished(bot_index, cx);
         if let Some(message) = self
             .histories
             .get_mut(bot_index)
@@ -5976,6 +6246,298 @@ impl LightAgent {
         self.pump_persisted_tasks(cx);
         self.pump_notify_queue(cx);
         self.pump_group_tasks(cx);
+        cx.notify();
+    }
+
+    /// 生命周期：每轮任务结束累计一次，达到生效轮数上限后进入销毁前 AGENTS.md 精炼流程。
+    /// Increments the bot's round counter and enqueues pre-retirement AGENTS.md refinement at the limit.
+    fn on_bot_round_finished(&mut self, bot_index: usize, cx: &mut Context<Self>) {
+        let limit = self.lifecycle_rounds_for_index(bot_index);
+        let Some(bot) = self.bots.get_mut(bot_index) else {
+            return;
+        };
+        if self.retiring_bot_ids.contains(&bot.id) || (limit > 0 && bot.run_rounds >= limit) {
+            return;
+        }
+        bot.run_rounds = bot.run_rounds.saturating_add(1);
+        let reached_limit = limit > 0 && bot.run_rounds >= limit;
+        let bot_name = bot.name.clone();
+        let bot_id = bot.id.clone();
+        self.persist_bots();
+        if reached_limit {
+            self.retiring_bot_ids.push_back(bot_id);
+            self.lifecycle_notice = Some(trf!(
+                "机器人「{}」已执行满 {} 轮任务，正在优化项目 AGENTS.md，完成后将自动销毁。",
+                bot_name,
+                limit
+            ));
+            self.lifecycle_error = false;
+            self.pump_retire_queue(cx);
+        }
+        cx.notify();
+    }
+
+    /// 串行处理满 100 轮的机器人：先精炼 AGENTS.md，再自动销毁。
+    /// Drains the retirement queue one bot at a time, refining AGENTS.md before deletion.
+    fn pump_retire_queue(&mut self, cx: &mut Context<Self>) {
+        if self.agents_md_job.is_some() {
+            return;
+        }
+        while let Some(bot_id) = self.retiring_bot_ids.pop_front() {
+            let Some(bot_index) = self.bots.iter().position(|bot| bot.id == bot_id) else {
+                continue;
+            };
+            let bot_name = self.bots[bot_index].name.clone();
+            let window_handle = self.window_handle;
+            let started = self.start_agents_md_refinement(bot_index);
+            match started {
+                Ok((rx, control)) => {
+                    self.retiring_bot_ids.push_front(bot_id.clone());
+                    self.agents_md_seq += 1;
+                    let seq = self.agents_md_seq;
+                    self.agents_md_job = Some(AgentsMdJob {
+                        seq,
+                        bot_id: bot_id.clone(),
+                        control,
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let mut stdout = String::new();
+                        let mut stdout_truncated = false;
+                        let mut outcome = None;
+                        while let Ok(event) = rx.recv().await {
+                            match event {
+                                RunEvent::Stdout(text) => append_capped(
+                                    &mut stdout,
+                                    &text,
+                                    runner::STDOUT_CAP,
+                                    &mut stdout_truncated,
+                                ),
+                                RunEvent::Finished {
+                                    code, cancelled, ..
+                                } => {
+                                    outcome = Some((code, cancelled));
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        let _ = cx.update_window(window_handle, |_, window, app| {
+                            let _ = this.update(app, |this, cx| {
+                                this.finish_agents_md_refinement(
+                                    seq,
+                                    &bot_id,
+                                    &bot_name,
+                                    CliOutcome { stdout, outcome },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+                Err(err) => {
+                    append_warning(
+                        &mut self.config_warning,
+                        trf!("机器人「{}」销毁前优化 AGENTS.md 失败：{}", bot_name, err),
+                    );
+                    let bot_id_for_task = bot_id.clone();
+                    let bot_name_for_task = bot_name.clone();
+                    cx.spawn(async move |this, cx| {
+                        let _ = cx.update_window(window_handle, |_, window, app| {
+                            let _ = this.update(app, |this, cx| {
+                                this.finish_agents_md_refinement(
+                                    0,
+                                    &bot_id_for_task,
+                                    &bot_name_for_task,
+                                    CliOutcome {
+                                        stdout: String::new(),
+                                        outcome: None,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 构建销毁前的项目 AGENTS.md 精炼调用：本地用只读快照 + 无工具 CLI，远端由 CLI 自行写回。
+    /// Builds the AGENTS.md refinement invocation for the retiring bot's project.
+    fn start_agents_md_refinement(
+        &mut self,
+        bot_index: usize,
+    ) -> Result<(async_channel::Receiver<RunEvent>, Arc<RunControl>), String> {
+        let bot = self.bots.get(bot_index).ok_or("机器人不存在")?.clone();
+        let mut effective = self.effective_bot(&bot)?;
+        if let Some((idx, path)) = &self.workspace_override
+            && *idx == bot_index
+            && !effective.is_remote()
+        {
+            effective.cwd = path.to_string_lossy().into_owned();
+        }
+        let remote = effective.is_remote();
+        let cwd = if remote {
+            PathBuf::from(effective.cwd.trim())
+        } else {
+            config::expand_tilde(&effective.cwd)?
+        };
+        let mut worker = self.effective_bot(&self.internal_bot_for(&bot))?;
+        worker.cwd = effective.cwd.clone();
+        worker.ssh_host = effective.ssh_host.clone();
+        worker.ssh_port = effective.ssh_port.clone();
+        worker.ssh_key = effective.ssh_key.clone();
+        worker.ssh_extra_args = effective.ssh_extra_args.clone();
+        worker.system_prompt.clear();
+        worker.role.clear();
+        worker.skill_ids = None;
+        worker.approve_project = false;
+        worker.timeout_secs = AGENTS_MD_TIMEOUT_SECS;
+        worker.tools_allow.clear();
+        worker.tools_deny.clear();
+        let prompt = if remote {
+            worker.tools_preset = "default".to_string();
+            if worker.provider.permission_modes().contains(&"accept_edits") {
+                worker.permission_mode = "accept_edits".to_string();
+            }
+            agents_md::build_remote_prompt(&cwd, false)
+        } else {
+            worker.tools_preset = "no_tools".to_string();
+            let existing = agents_md::read_existing(&cwd)?;
+            let snapshot = agents_md::project_snapshot(&cwd);
+            agents_md::build_prompt(&cwd, &snapshot, existing.as_deref())
+        };
+        let invocation = runner::build_invocation_plain(&worker)?;
+        runner::spawn_run(&invocation, &prompt)
+    }
+
+    /// AGENTS.md 精炼结束：本地校验并写回（含备份），随后自动销毁该机器人。
+    /// Finishes AGENTS.md refinement, writes the validated document locally, then retires the bot.
+    fn finish_agents_md_refinement(
+        &mut self,
+        seq: u64,
+        bot_id: &str,
+        bot_name: &str,
+        cli: CliOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if seq > 0
+            && self
+                .agents_md_job
+                .as_ref()
+                .is_some_and(|job| job.seq != seq || job.bot_id != bot_id)
+        {
+            return;
+        }
+        self.agents_md_job.take();
+        let CliOutcome { stdout, outcome } = cli;
+        let ok = matches!(outcome, Some((Some(0), false)));
+        let remote = self
+            .bots
+            .iter()
+            .find(|bot| bot.id == bot_id)
+            .is_some_and(|bot| bot.is_remote());
+        let detail: String;
+        if !ok {
+            self.lifecycle_error = true;
+            detail = i18n::t("AGENTS.md 优化失败").to_string();
+        } else if remote {
+            detail = i18n::t("已由远程 CLI 优化 AGENTS.md").to_string();
+        } else {
+            let cwd = self
+                .bots
+                .iter()
+                .position(|bot| bot.id == bot_id)
+                .and_then(|index| {
+                    let bot = &self.bots[index];
+                    let mut cwd = self.effective_bot(bot).ok()?.cwd.trim().to_string();
+                    if let Some((override_index, path)) = &self.workspace_override
+                        && *override_index == index
+                    {
+                        cwd = path.to_string_lossy().into_owned();
+                    }
+                    config::expand_tilde(&cwd).ok()
+                });
+            match cwd {
+                Some(cwd) if cwd.is_dir() => {
+                    let backup = config::config_dir().ok().and_then(|dir| {
+                        let (stamp, _) = memory::now_stamp();
+                        match agents_md::backup_existing(
+                            &cwd,
+                            &dir.join("agents_md_backup"),
+                            &stamp,
+                        ) {
+                            Ok(path) => path,
+                            Err(err) => {
+                                append_warning(
+                                    &mut self.config_warning,
+                                    trf!("备份 AGENTS.md 失败：{}", err),
+                                );
+                                None
+                            }
+                        }
+                    });
+                    match agents_md::write_agents_md(&cwd, &stdout) {
+                        Ok(path) => {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| agents_md::AGENTS_FILE.to_string());
+                            detail = if backup.is_some() {
+                                trf!("已压缩精炼 {}（旧版已备份）", name)
+                            } else {
+                                trf!("已根据项目创建 {}", name)
+                            };
+                        }
+                        Err(err) => {
+                            self.lifecycle_error = true;
+                            detail = trf!("AGENTS.md 写入失败：{}", err);
+                            append_warning(
+                                &mut self.config_warning,
+                                trf!("机器人「{}」销毁前写入 AGENTS.md 失败：{}", bot_name, err),
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    self.lifecycle_error = true;
+                    detail = i18n::t("AGENTS.md 写入失败：工作目录不可用").to_string();
+                }
+            }
+        }
+        self.retiring_bot_ids.retain(|id| id != bot_id);
+        let rounds = self
+            .bots
+            .iter()
+            .find(|bot| bot.id == bot_id)
+            .map(|bot| self.lifecycle_rounds_for(bot))
+            .unwrap_or(self.global.bot_lifecycle_rounds);
+        if let Some(index) = self.bots.iter().position(|bot| bot.id == bot_id) {
+            self.delete_selected_bot(index, window, cx);
+        }
+        self.lifecycle_notice = Some(if self.lifecycle_error {
+            trf!(
+                "机器人「{}」已执行满 {} 轮，{}，现已自动销毁。",
+                bot_name,
+                rounds,
+                detail
+            )
+        } else {
+            trf!(
+                "机器人「{}」已执行满 {} 轮，{}，现已自动销毁；项目文件与思维沉淀已保留。",
+                bot_name,
+                rounds,
+                detail
+            )
+        });
+        self.pump_retire_queue(cx);
         cx.notify();
     }
 
@@ -7028,16 +7590,16 @@ impl LightAgent {
         query: &str,
     ) -> Vec<search::SearchHit> {
         let mut hits = Vec::new();
-        if !search::matches(query, query) {
+        let Some(query) = search::Query::new(query) else {
             return hits;
-        }
+        };
         for (index, history) in histories.iter().enumerate() {
             let Some(bot) = bots.get(index) else { continue };
             for message in history {
                 if hits.len() >= search::MAX_HITS {
                     return hits;
                 }
-                if search::matches(query, &message.content) {
+                if query.matches(&message.content) {
                     let role = match message.role {
                         Role::User => i18n::t("用户").to_string(),
                         Role::Assistant => i18n::t("助手").to_string(),
@@ -7074,7 +7636,7 @@ impl LightAgent {
                 .rev()
                 .map(|(_, _, body)| body.as_str())
                 .find(|body| !body.trim().is_empty());
-            if search::matches(query, &group.name) {
+            if query.matches(&group.name) {
                 hits.push(search::SearchHit {
                     section: i18n::t("群聊").to_string(),
                     title: group.name.clone(),
@@ -7088,7 +7650,7 @@ impl LightAgent {
                 if hits.len() >= search::MAX_HITS {
                     return hits;
                 }
-                if search::matches(query, body) || search::matches(query, speaker) {
+                if query.matches(body) || query.matches(speaker) {
                     hits.push(search::SearchHit {
                         section: i18n::t("群聊").to_string(),
                         title: format!("{} · {}", group.name, speaker),
@@ -7102,8 +7664,10 @@ impl LightAgent {
             if hits.len() >= search::MAX_HITS {
                 return hits;
             }
-            let haystack = format!("{}\n{}\n{}", skill.name, skill.description, skill.content);
-            if search::matches(query, &haystack) {
+            if query.matches(&skill.name)
+                || query.matches(&skill.description)
+                || query.matches(&skill.content)
+            {
                 hits.push(search::SearchHit {
                     section: i18n::t("凝练精华").to_string(),
                     title: skill.name.clone(),
@@ -7116,8 +7680,10 @@ impl LightAgent {
             if hits.len() >= search::MAX_HITS {
                 return hits;
             }
-            let haystack = format!("{}\n{}\n{}", task.prompt, task.bot_name, task.error);
-            if search::matches(query, &haystack) {
+            if query.matches(&task.prompt)
+                || query.matches(&task.bot_name)
+                || query.matches(&task.error)
+            {
                 hits.push(search::SearchHit {
                     section: i18n::t("任务").to_string(),
                     title: format!("{} · {}", task.bot_name, task.source.label()),
@@ -7126,8 +7692,7 @@ impl LightAgent {
                 });
             }
         }
-        if search::matches(query, "设置 settings 备份 费用 预算")
-            || search::matches(query, i18n::t("设置"))
+        if query.matches("设置 settings 备份 费用 预算") || query.matches(i18n::t("设置"))
         {
             hits.push(search::SearchHit {
                 section: i18n::t("设置").to_string(),
@@ -7613,6 +8178,7 @@ impl LightAgent {
             .update(cx, |input, cx| input.set_text("", window, cx));
         if let Some(key) = self.composer_draft_key() {
             self.composer_drafts.remove(&key);
+            self.composer_attachments.remove(&key);
         }
         self.composer_error = None;
         self.composer_notice = None;
@@ -8356,7 +8922,7 @@ impl LightAgent {
             let Some(target) = self.bots.iter().find(|bot| bot.id == rule.to_bot_id) else {
                 continue;
             };
-            if target.id == source_id {
+            if target.id == source_id || self.retiring_bot_ids.contains(&target.id) {
                 continue;
             }
             if let Some(keyword) = config::match_notify_stop(&rule.stop_keyword, &result) {
@@ -9078,6 +9644,9 @@ impl LightAgent {
             ),
         }
         self.save_composer_draft(cx);
+        let group_key = format!("group:{}", group.id);
+        self.composer_drafts.remove(&group_key);
+        self.composer_attachments.remove(&group_key);
         let mut released = 0usize;
         for bot in &mut self.bots {
             if bot.group_id == group.id {
@@ -9478,12 +10047,19 @@ impl LightAgent {
         self.composer_error = None;
         self.reset_workspace_for_selected(cx);
         self.enter_settings(window, cx);
+        let created_rounds = self.lifecycle_rounds_for_index(index);
         let saved = config::config_dir().and_then(|dir| config::save_to(&dir, &self.snapshot()));
         match saved {
             Ok(()) => {
                 self.config_warning = None;
-                self.settings_status =
-                    i18n::t("已创建机器人并保存到 bots.json；可按需修改后再次保存。").to_string();
+                self.settings_status = if created_rounds == 0 {
+                    i18n::t("已创建机器人并保存到 bots.json；当前已关闭自动销毁。").to_string()
+                } else {
+                    trf!(
+                        "已创建机器人并保存到 bots.json；每执行满 {} 轮任务将自动优化项目 AGENTS.md 并销毁该机器人。",
+                        created_rounds
+                    )
+                };
                 self.settings_error = false;
             }
             Err(err) => {
@@ -9724,6 +10300,7 @@ impl LightAgent {
         self.transcript_scrolls.remove(&removed_id);
         self.thinking_scrolls.remove(&removed_id);
         self.composer_drafts.remove(&removed_id);
+        self.composer_attachments.remove(&removed_id);
         self.thinking_copied = None;
         self.user_copied = None;
         self.assistant_copied = None;
@@ -9789,7 +10366,11 @@ impl LightAgent {
     fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self.draft.clone();
         let timeout_text = draft.timeout_secs.to_string();
-        let pairs: [(&Entity<TextInput>, &str); 16] = [
+        let lifecycle_text = draft
+            .lifecycle_rounds
+            .map(|rounds| rounds.to_string())
+            .unwrap_or_default();
+        let pairs: [(&Entity<TextInput>, &str); 17] = [
             (&self.fields.name, &draft.name),
             (&self.fields.avatar, &draft.avatar),
             (&self.fields.command, &draft.command),
@@ -9802,6 +10383,7 @@ impl LightAgent {
             (&self.fields.role, &draft.role),
             (&self.fields.max_turns, &draft.max_turns),
             (&self.fields.timeout_secs, &timeout_text),
+            (&self.fields.lifecycle_rounds, &lifecycle_text),
             (&self.fields.ssh_host, &draft.ssh_host),
             (&self.fields.ssh_port, &draft.ssh_port),
             (&self.fields.ssh_key, &draft.ssh_key),
@@ -9840,7 +10422,7 @@ impl LightAgent {
         self.draft = self.bots[self.selected].clone();
         self.model_menu_open = false;
         self.model_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.refresh_model_options();
+        self.refresh_model_options(cx);
         self.sync_fields(window, cx);
         self.sync_notify_draft(window, cx);
         self.view = View::Settings;
@@ -9906,7 +10488,7 @@ impl LightAgent {
             draft.skill_ids = Some(Vec::new());
             self.draft = draft;
             self.model_menu_open = false;
-            self.refresh_model_options();
+            self.refresh_model_options(cx);
             self.sync_fields(window, cx);
             self.settings_status =
                 i18n::t("已填入默认值，点击“保存模块机器人”后生效。").to_string();
@@ -9948,6 +10530,7 @@ impl LightAgent {
         let role = read_field(&self.fields.role, cx);
         let max_turns = read_field(&self.fields.max_turns, cx);
         let timeout_secs = read_field(&self.fields.timeout_secs, cx);
+        let lifecycle_rounds = read_field(&self.fields.lifecycle_rounds, cx);
         let ssh_host = read_field(&self.fields.ssh_host, cx);
         let ssh_port = read_field(&self.fields.ssh_port, cx);
         let ssh_key = read_field(&self.fields.ssh_key, cx);
@@ -9968,6 +10551,10 @@ impl LightAgent {
             .parse::<u64>()
             .unwrap_or(0)
             .min(config::MAX_BOT_TIMEOUT_SECS);
+        self.draft.lifecycle_rounds = lifecycle_rounds
+            .parse::<u32>()
+            .ok()
+            .map(|rounds| rounds.min(config::MAX_BOT_LIFECYCLE_ROUNDS));
         self.draft.ssh_host = ssh_host;
         self.draft.ssh_port = ssh_port;
         self.draft.ssh_key = ssh_key;
@@ -10133,15 +10720,56 @@ impl LightAgent {
         cx.notify();
     }
 
-    /// 重新读取正在编辑机器人对应 CLI 的本地模型配置。
-    /// Re-reads models configured in the CLI's local config files for the bot being edited.
-    fn refresh_model_options(&mut self) {
-        if self.draft.is_remote() {
+    /// 重新读取正在编辑机器人对应 CLI 的模型：动态调用 CLI 命令 + 扫描本地配置。
+    /// Re-reads models by probing the CLI's own commands and scanning local config files.
+    fn refresh_model_options(&mut self, cx: &mut Context<Self>) {
+        if self.draft.is_remote() || !self.draft.provider.supports_model() {
             self.model_options.clear();
+            self.cli_models.clear();
+            self.model_probe_key.clear();
             return;
         }
         let root = bot_root(&self.draft, &self.global.default_cwd);
         self.model_options = config::configured_models(self.draft.provider, Some(root.as_path()));
+        let command = self.draft.command.trim().to_string();
+        let key = format!("{:?}|{}|{}", self.draft.provider, command, root.display());
+        if let Some(cached) = self.cli_model_cache.get(&key) {
+            self.cli_models = cached.clone();
+            self.model_probe_key.clear();
+            return;
+        }
+        self.cli_models.clear();
+        self.model_probe_seq += 1;
+        let seq = self.model_probe_seq;
+        self.model_probe_key = key.clone();
+        let provider = self.draft.provider;
+        let cwd = root.clone();
+        let task =
+            cx.background_spawn(async move { cli_models::probe(provider, &command, Some(&cwd)) });
+        cx.spawn(async move |this, cx| {
+            let models = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_model_probe(seq, key, models, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 回填后台 CLI 模型探测结果；过期或与当前机器人不匹配的结果直接丢弃。
+    /// Merges a finished background CLI model probe, discarding stale results.
+    fn finish_model_probe(
+        &mut self,
+        seq: u64,
+        key: String,
+        models: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cli_model_cache.insert(key.clone(), models.clone());
+        if seq != self.model_probe_seq || key != self.model_probe_key {
+            return;
+        }
+        self.cli_models = models;
+        cx.notify();
     }
 
     /// 展开或收起模型下拉菜单。
@@ -10155,7 +10783,7 @@ impl LightAgent {
         self.model_menu_open = !self.model_menu_open;
         if self.model_menu_open {
             self.model_scroll.set_offset(point(px(0.0), px(0.0)));
-            self.refresh_model_options();
+            self.refresh_model_options(cx);
         }
         cx.notify();
     }
@@ -10362,6 +10990,7 @@ impl LightAgent {
         let input_price = format_price_field(self.global.input_price_per_million);
         let output_price = format_price_field(self.global.output_price_per_million);
         let cost_budget = format_price_field(self.global.daily_cost_budget);
+        let lifecycle_rounds = self.global.bot_lifecycle_rounds.to_string();
         self.global_fields
             .default_cwd
             .update(cx, |input, cx| input.set_text(&default_cwd, window, cx));
@@ -10389,6 +11018,11 @@ impl LightAgent {
         self.global_fields
             .daily_cost_budget
             .update(cx, |input, cx| input.set_text(&cost_budget, window, cx));
+        self.global_fields
+            .bot_lifecycle_rounds
+            .update(cx, |input, cx| {
+                input.set_text(&lifecycle_rounds, window, cx)
+            });
         self.global_merge_lossless_skills =
             self.global.merge_lossless_skills.iter().cloned().collect();
         self.global_merge_compact_skills =
@@ -10681,6 +11315,11 @@ impl LightAgent {
         self.global_fields
             .daily_cost_budget
             .update(cx, |input, cx| input.set_text("", window, cx));
+        self.global_fields
+            .bot_lifecycle_rounds
+            .update(cx, |input, cx| {
+                input.set_text(&defaults.bot_lifecycle_rounds.to_string(), window, cx)
+            });
         self.global_merge_lossless_skills.clear();
         self.global_merge_compact_skills.clear();
         self.global_status = i18n::t("已填入默认值，点击“保存设置”后生效。").to_string();
@@ -10736,6 +11375,16 @@ impl LightAgent {
                 return;
             }
         };
+        let lifecycle_rounds =
+            match read_lifecycle_rounds_field(&self.global_fields.bot_lifecycle_rounds, cx) {
+                Ok(value) => value,
+                Err(err) => {
+                    self.global_status = err;
+                    self.global_error = true;
+                    cx.notify();
+                    return;
+                }
+            };
         let mut next = config::GlobalFile {
             version: config::GLOBAL_VERSION,
             default_cwd: read_field(&self.global_fields.default_cwd, cx),
@@ -10778,6 +11427,7 @@ impl LightAgent {
             output_price_per_million: output_price,
             daily_cost_budget: cost_budget,
             hide_dock_icon: self.global.hide_dock_icon,
+            bot_lifecycle_rounds: lifecycle_rounds,
         };
         if next.default_cwd.is_empty() {
             next.default_cwd = config::default_cwd();
@@ -12256,6 +12906,8 @@ impl LightAgent {
             let text = report::read_report(dir, &name).ok()?;
             Some((name, text))
         });
+        self.boss_preview_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.boss_preview_last_offset_y = 0.0;
         self.boss_scroll.set_offset(point(px(0.0), px(0.0)));
     }
 
@@ -12271,7 +12923,7 @@ impl LightAgent {
         self.settings_boss = true;
         self.model_menu_open = false;
         self.model_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.refresh_model_options();
+        self.refresh_model_options(cx);
         self.sync_fields(window, cx);
         self.view = View::Settings;
         self.settings_status.clear();
@@ -12301,7 +12953,7 @@ impl LightAgent {
         self.fields
             .command
             .update(cx, |input, cx| input.set_text(&command, window, cx));
-        self.refresh_model_options();
+        self.refresh_model_options(cx);
         self.settings_status = trf!("已选择 CLI：{}（保存后生效）", provider.label());
         self.settings_error = false;
         cx.notify();
@@ -12734,6 +13386,8 @@ impl LightAgent {
                 let shown = config::shorten_home(&path);
                 self.boss_reports = report::list_reports(&dir);
                 self.boss_preview = Some((file_name, document));
+                self.boss_preview_scroll.set_offset(point(px(0.0), px(0.0)));
+                self.boss_preview_last_offset_y = 0.0;
                 self.boss_status = trf!(
                     "已生成报告：{}（时间范围 {}，使用材料 {} 份）。",
                     shown,
@@ -12751,6 +13405,53 @@ impl LightAgent {
         cx.notify();
     }
 
+    /// 展示自我报告预览区的滚轮处理：预览还能朝该方向滚动时只滚预览并阻止冒泡，
+    /// 已到顶 / 到底（或内容不足一屏）时放行给外层页面，让页面仍能顺滑滚到底，
+    /// 不会因为指针停在预览上而卡住、让预览底部一直贴着窗口下沿。
+    /// 边界判断使用上一事件记录的真实偏移：GPUI 已把本次增量累加并 clamp 到 offset，
+    /// 用 `offset-delta` 反推会在 clamp 钉住边界后永远误判为「未到边」，吞掉全部滚轮。
+    /// Wheel handling for the 展示自我 report preview: keep the event inside while
+    /// the preview can still scroll that way; once it reaches its top / bottom (or
+    /// does not overflow), let it bubble so the outer page can still scroll to its end.
+    /// Edge detection uses the offset tracked from the previous event, because GPUI
+    /// clamps the offset and `offset - delta` reconstruction would then never see the edge.
+    fn handle_boss_preview_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta_y = f32::from(event.delta.pixel_delta(window.line_height()).y);
+        let max_y = f32::from(self.boss_preview_scroll.max_offset().y);
+        let before_y = self.boss_preview_last_offset_y;
+        let takes = boss_preview_takes_wheel(before_y, max_y, delta_y);
+        // 记录本次事件后（已被 GPUI clamp 过）的真实位置，供下一次边界判断使用。
+        self.boss_preview_last_offset_y = f32::from(self.boss_preview_scroll.offset().y);
+        if takes {
+            cx.stop_propagation();
+        }
+    }
+
+    /// 报告历史列表栏的滚轮处理：与预览区同样的边界放行策略。
+    /// 列表无溢出或已到边时放行给外层页面，避免列表栏吞掉页面滚动。
+    /// Wheel handling for the report list pane: same edge chaining as the preview box,
+    /// so a short (non-overflowing) list never swallows the outer page scroll.
+    fn handle_boss_report_list_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta_y = f32::from(event.delta.pixel_delta(window.line_height()).y);
+        let max_y = f32::from(self.boss_report_list_scroll.max_offset().y);
+        let before_y = self.boss_report_list_last_offset_y;
+        let takes = boss_preview_takes_wheel(before_y, max_y, delta_y);
+        self.boss_report_list_last_offset_y = f32::from(self.boss_report_list_scroll.offset().y);
+        if takes {
+            cx.stop_propagation();
+        }
+    }
+
     /// 在展示自我页面打开一份已有报告进行预览。
     /// Loads an existing report into the page preview.
     fn open_boss_report(&mut self, name: String, cx: &mut Context<Self>) {
@@ -12762,10 +13463,52 @@ impl LightAgent {
         match report::read_report(&dir, &name) {
             Ok(text) => {
                 self.boss_preview = Some((name, text));
+                self.boss_preview_scroll.set_offset(point(px(0.0), px(0.0)));
+                self.boss_preview_last_offset_y = 0.0;
                 self.boss_error = false;
             }
             Err(err) => {
                 self.boss_status = err;
+                self.boss_error = true;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 在访达中定位并选中当前预览的报告文件（文件不存在时报错）。
+    /// Reveals the previewed report file in Finder, reporting an error when missing.
+    fn open_boss_report_location(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Ok(dir) = report::boss_report_dir() else {
+            self.boss_status = i18n::t("无法定位报告目录").to_string();
+            self.boss_error = true;
+            cx.notify();
+            return;
+        };
+        if !report::is_valid_report_name(name) {
+            self.boss_status = i18n::t("报告文件名不合法").to_string();
+            self.boss_error = true;
+            cx.notify();
+            return;
+        }
+        let path = dir.join(name);
+        if !path.is_file() {
+            self.boss_status = trf!("报告文件不存在：{}", config::shorten_home(&path));
+            self.boss_error = true;
+            cx.notify();
+            return;
+        }
+        self.user_action(format!("打开文件所在位置：{}", config::shorten_home(&path)));
+        match std::process::Command::new("open")
+            .arg("-R")
+            .arg(&path)
+            .spawn()
+        {
+            Ok(_) => {
+                self.boss_status = trf!("已在访达中定位报告：{}", config::shorten_home(&path));
+                self.boss_error = false;
+            }
+            Err(err) => {
+                self.boss_status = trf!("打开文件所在位置失败：{}", err);
                 self.boss_error = true;
             }
         }
@@ -12822,6 +13565,8 @@ impl LightAgent {
                             .ok()
                             .map(|t| (next.clone(), t))
                     });
+                    self.boss_preview_scroll.set_offset(point(px(0.0), px(0.0)));
+                    self.boss_preview_last_offset_y = 0.0;
                 }
                 self.boss_status = trf!("已删除报告「{}」。", name);
                 self.boss_error = false;
@@ -13275,6 +14020,359 @@ impl LightAgent {
             .get(&bot.id)
             .map(|set| set.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// 当前输入目标待发送的附件列表（单聊按 bot id、群聊按 `group:<id>` 保存）。
+    /// Pending attachments for the given composer key (bot id for chats, `group:<id>` for group chats).
+    fn composer_attachments_for(&self, key: &str) -> Vec<ChatAttachment> {
+        self.composer_attachments
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 当前输入目标是否全部通过 SSH 远程运行（不支持本机文件 / 图片附件）；返回对应提示。
+    /// Returns a translated warning when the current composer target runs only over SSH and
+    /// therefore cannot read local attachments.
+    fn composer_remote_block_message(&self) -> Option<&'static str> {
+        match self.view {
+            View::Chat => self
+                .bots
+                .get(self.selected)
+                .is_some_and(|bot| bot.is_remote())
+                .then(|| {
+                    i18n::t("当前机器人通过 SSH 在远程主机运行，暂不支持上传本机文件或图片。")
+                }),
+            View::GroupChat => {
+                let group_id = self
+                    .group_chat_view
+                    .as_ref()
+                    .map(|view| view.group_id.as_str())?;
+                let mut any = false;
+                for bot in &self.bots {
+                    if bot.group_id == group_id {
+                        any = true;
+                        if !bot.is_remote() {
+                            return None;
+                        }
+                    }
+                }
+                any.then(|| {
+                    i18n::t(
+                        "当前群聊的机器人都通过 SSH 在远程主机运行，暂不支持上传本机文件或图片。",
+                    )
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// 打开文件选择器为当前输入区添加文件 / 图片附件（可多选，单聊与群聊共用）。
+    /// Opens a file picker to attach files / images to the active composer (multi-select, chats and groups).
+    fn pick_composer_attachments(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_action("上传文件/图片");
+        let Some(key) = self.composer_draft_key() else {
+            return;
+        };
+        if let Some(message) = self.composer_remote_block_message() {
+            self.composer_error = Some(message.to_string());
+            self.composer_notice = None;
+            cx.notify();
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(i18n::t("选择要上传的文件或图片（可多选）").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let paths: Vec<PathBuf> = paths.into_iter().collect();
+                if !paths.is_empty() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.add_composer_attachments(key.clone(), paths, cx)
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 校验并追加所选附件到指定输入目标：仅接受普通文件，单个不超过 64 MB，去重且最多 10 个。
+    /// Validates and appends picked attachments for one composer target: regular files only,
+    /// ≤64 MB each, deduplicated and capped at 10.
+    fn validate_and_add_composer_attachments(
+        &mut self,
+        key: &str,
+        paths: Vec<PathBuf>,
+    ) -> (usize, Vec<String>) {
+        let mut added = 0usize;
+        let mut rejected: Vec<String> = Vec::new();
+        let list = self
+            .composer_attachments
+            .entry(key.to_string())
+            .or_default();
+        for path in paths {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(_) => {
+                    rejected.push(trf!("无法读取附件：{}", name));
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                rejected.push(trf!("不是普通文件：{}", name));
+                continue;
+            }
+            if meta.len() > MAX_CHAT_ATTACHMENT_BYTES {
+                rejected.push(trf!("附件超过 64 MB 上限：{}", name));
+                continue;
+            }
+            if list.iter().any(|attachment| attachment.path == path) {
+                continue;
+            }
+            if list.len() >= MAX_CHAT_ATTACHMENTS {
+                rejected.push(i18n::t("最多上传 10 个附件。").to_string());
+                break;
+            }
+            list.push(ChatAttachment {
+                is_image: is_chat_image_path(&path),
+                size: meta.len(),
+                path,
+            });
+            added += 1;
+        }
+        (added, rejected)
+    }
+
+    /// 写入一次附件校验结果：成功显示数量提示，失败显示错误原因并清除旧提示。
+    /// Records one attachment-validation outcome, updating error / notice state.
+    fn apply_composer_attachment_result(
+        &mut self,
+        added: usize,
+        rejected: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if rejected.is_empty() {
+            self.composer_error = None;
+            self.composer_notice = None;
+            self.composer_attachment_notice = added > 0;
+        } else {
+            self.composer_error = Some(rejected.join("；"));
+            self.composer_notice = None;
+            self.composer_attachment_notice = false;
+        }
+        cx.notify();
+    }
+
+    /// 每 200ms 检查一次「已添加附件」提示：以当前输入目标挂载的附件数量为准，为 0 时关闭提示。
+    /// Checks the attachment-added notice every 200ms: it follows the mounted attachment count
+    /// of the active composer target and turns off at zero.
+    fn poll_composer_attachment_notice(&mut self, cx: &mut Context<Self>) {
+        if !self.composer_attachment_notice {
+            return;
+        }
+        let empty = self
+            .composer_draft_key()
+            .map(|key| self.composer_attachments_for(&key).is_empty())
+            .unwrap_or(true);
+        if empty {
+            self.composer_attachment_notice = false;
+            cx.notify();
+        }
+    }
+
+    /// 校验并追加所选附件到指定输入目标。
+    /// Validates and appends picked attachments to the given composer target.
+    fn add_composer_attachments(
+        &mut self,
+        key: String,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let (added, rejected) = self.validate_and_add_composer_attachments(&key, paths);
+        self.apply_composer_attachment_result(added, rejected, cx);
+    }
+
+    /// 处理输入框粘贴的图片 / 文件：图片写入私有附件目录，再把保存路径加入当前输入目标。
+    /// Handles pasted images / files: images are saved into the private attachment directory and
+    /// every saved path is attached to the active composer target.
+    fn handle_composer_paste(
+        &mut self,
+        media: PastedMedia,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.view, View::Chat | View::GroupChat) {
+            return;
+        }
+        let Some(key) = self.composer_draft_key() else {
+            return;
+        };
+        if let Some(message) = self.composer_remote_block_message() {
+            self.composer_error = Some(message.to_string());
+            self.composer_notice = None;
+            cx.notify();
+            return;
+        }
+        self.user_action(format!(
+            "粘贴媒体（{} 张图片，{} 个文件）",
+            media.images.len(),
+            media.paths.len()
+        ));
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut rejected: Vec<String> = Vec::new();
+        for image in &media.images {
+            if image.bytes.len() as u64 > MAX_CHAT_ATTACHMENT_BYTES {
+                rejected.push(trf!("附件超过 64 MB 上限：{}", i18n::t("图片")));
+                continue;
+            }
+            let saved = match config::attachments_dir() {
+                Ok(dir) => config::save_pasted_image(&dir, &image.bytes, image.format.extension()),
+                Err(err) => Err(err),
+            };
+            match saved {
+                Ok(path) => paths.push(path),
+                Err(err) => rejected.push(trf!("保存粘贴图片失败：{}", err)),
+            }
+        }
+        paths.extend(media.paths);
+        if paths.is_empty() {
+            if !rejected.is_empty() {
+                self.composer_error = Some(rejected.join("；"));
+                self.composer_notice = None;
+                cx.notify();
+            }
+            return;
+        }
+        let (added, mut more) = self.validate_and_add_composer_attachments(&key, paths);
+        rejected.append(&mut more);
+        self.apply_composer_attachment_result(added, rejected, cx);
+    }
+
+    /// 移除指定下标的下一个待发送附件（不删除源文件）。
+    /// Removes the pending attachment at the given index (does not delete the source file).
+    fn remove_composer_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(key) = self.composer_draft_key() else {
+            return;
+        };
+        let mut now_empty = false;
+        let mut removed_name: Option<String> = None;
+        if let Some(list) = self.composer_attachments.get_mut(&key)
+            && index < list.len()
+        {
+            let removed = list.remove(index);
+            removed_name = Some(
+                removed
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| removed.path.to_string_lossy().into_owned()),
+            );
+            now_empty = list.is_empty();
+        }
+        if let Some(name) = removed_name {
+            self.user_action(format!("移除附件：{name}"));
+        }
+        if now_empty {
+            self.composer_attachment_notice = false;
+        }
+        self.composer_error = None;
+        cx.notify();
+    }
+
+    /// 渲染输入区上方的待发送附件标签行（单聊与群聊共用）。
+    /// Renders the pending attachment chip row above a composer (shared by chat and group chat).
+    fn render_composer_attachments(
+        &self,
+        attachments: &[ChatAttachment],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .w_full()
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(pal().faint))
+                    .child(i18n::t("附件")),
+            );
+        for (index, attachment) in attachments.iter().enumerate() {
+            let name = attachment
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| attachment.path.to_string_lossy().into_owned());
+            let icon = if attachment.is_image { "🖼" } else { "📄" };
+            row = row.child(
+                div()
+                    .id(format!("composer-attachment-{index}"))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .max_w(px(240.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(pal().line))
+                    .bg(rgb(pal().surface))
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .child(icon)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(pal().ink))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.0))
+                            .text_color(rgb(pal().faint))
+                            .child(format_memory_size(attachment.size)),
+                    )
+                    .child(
+                        div()
+                            .id(format!("composer-attachment-remove-{index}"))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .size(px(16.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(rgb(pal().muted))
+                            .hover(|style| {
+                                style
+                                    .bg(rgb(pal().danger_soft))
+                                    .text_color(rgb(pal().danger))
+                            })
+                            .child("×")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.remove_composer_attachment(index, cx);
+                            })),
+                    ),
+            );
+        }
+        row
     }
 
     /// 启用或停用一个 Skill。
@@ -13878,13 +14976,7 @@ impl LightAgent {
                 );
             sections = sections.child(header);
         }
-        let ungrouped: Vec<usize> = self
-            .bots
-            .iter()
-            .enumerate()
-            .filter(|(_, bot)| bot.group_id.is_empty())
-            .map(|(index, _)| index)
-            .collect();
+        let ungrouped = rail_ungrouped_bots(&self.bots);
         if !ungrouped.is_empty() {
             sections = sections.child(
                 div()
@@ -14010,7 +15102,7 @@ impl LightAgent {
     }
 
     /// 渲染折叠状态的侧栏窄条。
-    /// Renders the collapsed sidebar rail (brand, bot avatars, key actions).
+    /// Renders the collapsed sidebar rail (brand, group entries, ungrouped bots, key actions).
     fn render_sidebar_rail(&self, cx: &mut Context<Self>) -> Div {
         let rail_button = |id: &'static str, label: &'static str, active: bool| {
             div()
@@ -14076,7 +15168,7 @@ impl LightAgent {
                     .my(px(2.0)),
             );
 
-        let mut bots = div()
+        let mut entries = div()
             .id("bot-rail")
             .flex()
             .flex_col()
@@ -14086,7 +15178,85 @@ impl LightAgent {
             .min_h_0()
             .w_full()
             .overflow_y_scroll();
-        for (index, bot) in self.bots.iter().enumerate() {
+        // 收起时先显示群聊入口：取群名首字作为群标，正在查看的群聊高亮，执行中有小圆点提示。
+        // When collapsed, group entries come first: first char of the group name as the badge,
+        // highlighted while its chat is open, with a running dot when any member is running.
+        let mut has_groups = false;
+        for group in &self.groups {
+            let group_id = group.id.clone();
+            let active = self.view == View::GroupChat
+                && self
+                    .group_chat_view
+                    .as_ref()
+                    .is_some_and(|view| view.group_id == group.id);
+            let running = self
+                .group_status_counts
+                .get(&group.id)
+                .copied()
+                .unwrap_or((0, 0))
+                .1;
+            let initial = group.name.chars().next().unwrap_or('群').to_string();
+            has_groups = true;
+            entries = entries.child(
+                div()
+                    .id(format!("group-mini-{group_id}"))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(40.0))
+                    .flex_shrink_0()
+                    .rounded_xl()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgb(if active {
+                        pal().accent
+                    } else {
+                        pal().line_soft
+                    }))
+                    .bg(rgb(if active {
+                        pal().accent_soft
+                    } else {
+                        pal().sidebar
+                    }))
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(if active { pal().accent } else { pal().muted }))
+                    .hover(|style| style.bg(rgb(pal().soft)).border_color(rgb(pal().line)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        let id = group_id.clone();
+                        this.open_group_chat(&id, window, cx);
+                    }))
+                    .child(initial)
+                    .when(running > 0, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(px(1.0))
+                                .right(px(1.0))
+                                .size(px(9.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgb(pal().sidebar))
+                                .bg(rgb(pal().amber)),
+                        )
+                    }),
+            );
+        }
+        // 群聊下面显示未加入群聊的机器人；群内机器人不重复出现在窄条里。
+        // Ungrouped bots follow the group entries; grouped bots are not duplicated in the rail.
+        let ungrouped = rail_ungrouped_bots(&self.bots);
+        if has_groups && !ungrouped.is_empty() {
+            entries = entries.child(
+                div()
+                    .w(px(26.0))
+                    .h(px(1.0))
+                    .bg(rgb(pal().line_soft))
+                    .my(px(2.0)),
+            );
+        }
+        for index in ungrouped {
+            let bot = &self.bots[index];
             let selected = index == self.selected;
             let running = self.bot_running(index);
             let border = if running {
@@ -14101,7 +15271,7 @@ impl LightAgent {
             } else {
                 rgb(pal().sidebar)
             };
-            bots = bots.child(
+            entries = entries.child(
                 div()
                     .id(("bot-mini", index))
                     .relative()
@@ -14156,7 +15326,7 @@ impl LightAgent {
                     ),
             );
         }
-        bots = bots.child(
+        entries = entries.child(
             div()
                 .id("new-bot-mini")
                 .flex()
@@ -14175,7 +15345,11 @@ impl LightAgent {
                 .on_click(cx.listener(Self::open_create))
                 .child("＋"),
         );
-        rail = rail.child(bots);
+        entries = entries.child(
+            rail_button("new-group-mini", i18n::t("群"), false)
+                .on_click(cx.listener(Self::open_create_group)),
+        );
+        rail = rail.child(entries);
         rail = rail.child(
             rail_button("open-studio-mini", i18n::t("台"), self.view == View::Studio)
                 .on_click(cx.listener(Self::open_studio)),
@@ -14904,11 +16078,53 @@ impl LightAgent {
             cards = cards.child(card);
         }
 
+        let default_rounds = self.global.bot_lifecycle_rounds;
+        let lifecycle_card = div()
+            .id("create-lifecycle-notice")
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .w_full()
+            .p(px(16.0))
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(pal().danger_line))
+            .bg(rgb(pal().danger_soft))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(pal().danger))
+                    .child(if default_rounds == 0 {
+                        i18n::t("提示：当前已关闭机器人自动销毁").to_string()
+                    } else {
+                        trf!(
+                            "重要提示：每个机器人执行满 {} 轮任务后自动销毁",
+                            default_rounds
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(rgb(pal().warn_ink))
+                    .child(if default_rounds == 0 {
+                        i18n::t(
+                            "轮数可在“设置 → 全局设置 → 机器人生命周期”中修改（默认 100，填 0 表示不自动销毁），也可以在单个机器人的设置页单独覆盖；开启后销毁前会用 AI 新建或压缩精炼项目 AGENTS.md。",
+                        )
+                    } else {
+                        i18n::t(
+                            "销毁前会用 AI 优化项目 AGENTS.md（不存在则按项目新建，存在则压缩精炼以提升 AI 处理性能），随后自动删除该机器人及其配置、对话与绑定关系；项目文件、思维沉淀与报告会保留。轮数可在全局设置或单个机器人设置中调整，填 0 可关闭自动销毁。",
+                        )
+                    }),
+            );
         let mut body = div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .child(lifecycle_card)
             .child(group_card);
         if let Some(job) = &self.install_job {
             body = body.child(install_job_feedback(job));
@@ -15608,6 +16824,13 @@ impl LightAgent {
             return div().flex_1().h_full().bg(rgb(pal().paper));
         };
         let group_id = view.group_id.clone();
+        let group_key = format!("group:{group_id}");
+        let attachments = self
+            .composer_attachments
+            .get(&group_key)
+            .cloned()
+            .unwrap_or_default();
+        let has_attachments = !attachments.is_empty();
         let group_name = view.group_name.clone();
         let full_path = view
             .path
@@ -15965,7 +17188,31 @@ impl LightAgent {
             );
         }
         let draft_empty = self.prompt_input.read(cx).text().trim().is_empty();
-        let composer = div()
+        let can_send = !draft_empty || has_attachments;
+        let attach_button = div()
+            .id("group-composer-attach")
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .h(px(44.0))
+            .px(px(12.0))
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(pal().line))
+            .bg(rgb(pal().surface))
+            .text_size(px(14.0))
+            .text_color(rgb(pal().muted))
+            .cursor_pointer()
+            .hover(|style| {
+                style
+                    .border_color(rgb(pal().accent))
+                    .bg(rgb(pal().soft))
+                    .text_color(rgb(pal().accent))
+            })
+            .child("📎")
+            .on_click(cx.listener(Self::pick_composer_attachments));
+        let mut composer = div()
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -15979,41 +17226,80 @@ impl LightAgent {
                     .text_size(px(10.5))
                     .text_color(rgb(pal().faint))
                     .child(i18n::t(
-                        "Enter 发送到群里 · 空闲机器人竞争接单，执行完毕后在群里回复；@机器人名 可定向派活",
+                        "Enter 发送到群里 · 空闲机器人竞争接单，执行完毕后在群里回复；@机器人名 可定向派活 · 支持粘贴图片",
                     )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(self.prompt_input.clone())
-                    .child({
-                        let base = div()
-                            .id("send-prompt")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .h(px(44.0))
-                            .px(px(20.0))
-                            .rounded_xl()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(pal().accent_ink));
-                        if draft_empty {
-                            base.bg(rgb(pal().disabled_bg)).child(i18n::t("发送"))
-                        } else {
-                            base.bg(accent_gradient())
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(pal().accent_hover)))
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.submit_prompt(window, cx)
-                                }))
-                                .child(i18n::t("发送"))
-                        }
-                    }),
             );
+        if let Some(err) = &self.composer_error {
+            composer = composer.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded_lg()
+                    .bg(rgb(pal().danger_soft))
+                    .border_1()
+                    .border_color(rgb(pal().danger_line))
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(rgb(pal().danger))
+                    .child(err.clone()),
+            );
+        }
+        let notice = attachment_notice_count(self.composer_attachment_notice, attachments.len())
+            .map(|count| trf!("已添加 {} 个附件。", count))
+            .or_else(|| self.composer_notice.clone())
+            .or_else(|| self.lifecycle_notice.clone());
+        if let Some(notice) = &notice {
+            composer = composer.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded_lg()
+                    .bg(rgb(pal().ok_soft))
+                    .border_1()
+                    .border_color(rgb(pal().ok_line))
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(rgb(pal().accent))
+                    .child(notice.clone()),
+            );
+        }
+        if has_attachments {
+            composer = composer.child(self.render_composer_attachments(&attachments, cx));
+        }
+        composer = composer.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(attach_button)
+                .child(div().flex_1().min_w_0().child(self.prompt_input.clone()))
+                .child({
+                    let base = div()
+                        .id("send-prompt")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .h(px(44.0))
+                        .px(px(20.0))
+                        .rounded_xl()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(pal().accent_ink));
+                    if !can_send {
+                        base.bg(rgb(pal().disabled_bg)).child(i18n::t("发送"))
+                    } else {
+                        base.bg(accent_gradient())
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(pal().accent_hover)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.submit_prompt(window, cx)
+                            }))
+                            .child(i18n::t("发送"))
+                    }
+                }),
+        );
         div()
             .flex()
             .flex_col()
@@ -17779,6 +19065,8 @@ impl LightAgent {
     fn render_composer(&self, bot: &BotConfig, cx: &mut Context<Self>) -> Div {
         let draft = self.prompt_input.read(cx).text().to_string();
         let draft_empty = draft.trim().is_empty();
+        let attachments = self.composer_attachments_for(&bot.id);
+        let has_attachments = !attachments.is_empty();
         let bot_running = self.bot_running(self.selected);
         let preparing_this = self
             .preparing
@@ -17829,7 +19117,7 @@ impl LightAgent {
                 .on_click(cx.listener(Self::cancel_distill))
                 .child(i18n::t("取消精炼"))
         } else {
-            let can_send = !bot_busy && !draft_empty;
+            let can_send = !bot_busy && (!draft_empty || has_attachments);
             let base = div()
                 .id("send-prompt")
                 .flex()
@@ -18006,7 +19294,11 @@ impl LightAgent {
                     .child(err.clone()),
             );
         }
-        if let Some(notice) = &self.composer_notice {
+        let notice = attachment_notice_count(self.composer_attachment_notice, attachments.len())
+            .map(|count| trf!("已添加 {} 个附件。", count))
+            .or_else(|| self.composer_notice.clone())
+            .or_else(|| self.lifecycle_notice.clone());
+        if let Some(notice) = &notice {
             let mut notice_row = div()
                 .flex()
                 .items_center()
@@ -18325,13 +19617,40 @@ impl LightAgent {
         if let Some(panel) = memory_panel {
             center = center.child(panel);
         }
+        let attach_button = div()
+            .id("composer-attach")
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .h(px(44.0))
+            .px(px(12.0))
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(pal().line))
+            .bg(rgb(pal().surface))
+            .text_size(px(14.0))
+            .text_color(rgb(pal().muted))
+            .cursor_pointer()
+            .hover(|style| {
+                style
+                    .border_color(rgb(pal().accent))
+                    .bg(rgb(pal().soft))
+                    .text_color(rgb(pal().accent))
+            })
+            .child("📎")
+            .on_click(cx.listener(Self::pick_composer_attachments));
+        if has_attachments {
+            center = center.child(self.render_composer_attachments(&attachments, cx));
+        }
         center = center
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .w_full()
+                    .child(attach_button)
                     .child(div().flex_1().min_w_0().child(self.prompt_input.clone()))
                     .child(action),
             )
@@ -18398,7 +19717,7 @@ impl LightAgent {
 
     /// 渲染合并工作台：统一头部（返回对话 + 五标签）与当前标签内容。
     /// Renders the combined studio window: unified header (back to chat + five tabs) and active tab body.
-    fn render_studio(&self, cx: &mut Context<Self>) -> Div {
+    fn render_studio(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let summary = self.studio_summary();
         let tab_button = |tab: StudioTab| {
             let active = self.studio_tab == tab;
@@ -18499,7 +19818,7 @@ impl LightAgent {
             .child(header)
             .child(match self.studio_tab {
                 StudioTab::Skills => self.render_skills(cx).into_any_element(),
-                StudioTab::Boss => self.render_boss(cx).into_any_element(),
+                StudioTab::Boss => self.render_boss(window, cx).into_any_element(),
                 StudioTab::Tasks => self.render_tasks(cx).into_any_element(),
                 StudioTab::CliUpdates => self.render_cli_updates(cx).into_any_element(),
                 StudioTab::Memory => self.render_memory(cx).into_any_element(),
@@ -20231,6 +21550,68 @@ impl LightAgent {
             );
 
         let mut body = div().flex().flex_col().gap(px(14.0)).w_full();
+        if !self.settings_boss {
+            let rounds = self
+                .bots
+                .get(self.selected)
+                .map(|bot| bot.run_rounds)
+                .unwrap_or(0);
+            let retiring = self
+                .bots
+                .get(self.selected)
+                .is_some_and(|bot| self.retiring_bot_ids.contains(&bot.id));
+            let limit = config::effective_lifecycle_rounds(
+                self.draft.lifecycle_rounds,
+                self.global.bot_lifecycle_rounds,
+            );
+            let title = if retiring {
+                trf!("已满 {} 轮：正在优化项目 AGENTS.md 并即将自动销毁", limit)
+            } else if limit == 0 {
+                trf!("生命周期：已执行 {} 轮（自动销毁已关闭）", rounds)
+            } else {
+                trf!("生命周期：已执行 {} / {} 轮，满额后自动销毁", rounds, limit)
+            };
+            body = body.child(
+                div()
+                    .id("settings-lifecycle-card")
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .w_full()
+                    .p(px(14.0))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(pal().warn_line))
+                    .bg(rgb(pal().amber_soft))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal().amber_ink))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.0))
+                            .text_color(rgb(pal().warn_ink))
+                            .child(i18n::t(
+                                "销毁前 AI 会新建或压缩精炼项目 AGENTS.md（保留旧版备份），随后删除该机器人；项目文件、思维沉淀与报告不受影响。",
+                            )),
+                    )
+                    .child(
+                        field_block(
+                            i18n::t("自动销毁轮数（本机器人）"),
+                            self.fields.lifecycle_rounds.clone(),
+                            trf!(
+                                "留空跟随全局设置（当前 {} 轮，0 表示不自动销毁）；填正整数可单独覆盖，保存后生效。",
+                                self.global.bot_lifecycle_rounds
+                            ),
+                        )
+                        .mt(px(6.0)),
+                    ),
+            );
+        }
         if self.settings_boss {
             let mut chips = div()
                 .flex()
@@ -20677,9 +22058,9 @@ impl LightAgent {
                 self.draft.thinking.clone()
             };
             let configured_note = if self.draft.is_remote() {
-                i18n::t("（远程机器人仅显示内置目录）")
+                i18n::t("（远程机器人不探测本地 CLI 模型）")
             } else {
-                i18n::t("以及 CLI 本地配置的模型（自定义 provider / 本地模型）")
+                i18n::t("以及 CLI 本地配置的模型（列表由 CLI 动态读取）")
             };
             let model_hint = match provider {
                 Provider::Pi => trf!(
@@ -20758,21 +22139,21 @@ impl LightAgent {
                 )
                 .child(hint_para(model_hint));
             if self.model_menu_open {
-                // First entry clears the model; the CLI's built-in catalog
-                // follows, then models read from the CLI's own local config
-                // files (custom providers / locally hosted models); a
-                // previously saved value outside both lists stays selectable.
+                // First entry clears the model; the remaining entries are
+                // discovered dynamically from the CLI itself (probe commands)
+                // and from its local config files; a previously saved value
+                // outside both lists stays selectable.
                 let mut options: Vec<(String, String)> = vec![(
                     String::new(),
                     i18n::t("CLI 默认（不传 --model）").to_string(),
                 )];
-                for model in provider.models() {
-                    options.push(((*model).to_string(), (*model).to_string()));
+                for model in &self.cli_models {
+                    if !options.iter().any(|(value, _)| value == model) {
+                        options.push((model.clone(), model.clone()));
+                    }
                 }
                 for model in &self.model_options {
-                    if !provider.models().contains(&model.as_str())
-                        && !options.iter().any(|(value, _)| value == model)
-                    {
+                    if !options.iter().any(|(value, _)| value == model) {
                         options.push((model.clone(), trf!("{}（CLI 配置）", model)));
                     }
                 }
@@ -21429,12 +22810,14 @@ impl LightAgent {
             pal().accent
         };
         let status_text = if self.settings_status.is_empty() {
-            if self.settings_boss {
-                i18n::t("修改后点击“保存模块机器人”写入本机 boss.json（不写入 bots.json）。")
-                    .to_string()
-            } else {
-                i18n::t("修改后点击“保存配置”写入本机 bots.json。").to_string()
-            }
+            self.lifecycle_notice.clone().unwrap_or_else(|| {
+                if self.settings_boss {
+                    i18n::t("修改后点击“保存模块机器人”写入本机 boss.json（不写入 bots.json）。")
+                        .to_string()
+                } else {
+                    i18n::t("修改后点击“保存配置”写入本机 bots.json。").to_string()
+                }
+            })
         } else {
             self.settings_status.clone()
         };
@@ -22960,7 +24343,11 @@ impl LightAgent {
 
     /// 渲染展示自我模块页面：模块机器人配置、按天日历与报告生成、报告历史与预览。
     /// Renders the 展示自我 page: module bot config, day calendar with generation, report history and preview.
-    fn render_boss(&self, cx: &mut Context<Self>) -> Div {
+    fn render_boss(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let pane_h = boss_preview_pane_height(
+            f32::from(window.viewport_size().height),
+            !self.boss_status.is_empty(),
+        );
         let mut body = div().flex().flex_col().gap(px(14.0)).w_full();
         if !self.boss_status.is_empty() {
             body = body.child(
@@ -23456,6 +24843,11 @@ impl LightAgent {
                         .max_h(px(200.0))
                         .overflow_y_scroll()
                         .track_scroll(&self.boss_candidates_scroll)
+                        // 独立滚动视口：在候选文件列表上滚动只滚列表，不带动外层页面；
+                        // 在外层页面滚动也不会影响列表位置。
+                        // Independent scroll viewport: wheel events over the list
+                        // scroll only the list, never the outer page, and vice versa.
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .px(px(8.0))
                         .py(px(6.0))
                         .rounded_xl()
@@ -23656,7 +25048,7 @@ impl LightAgent {
             )));
         }
 
-        // ---- Report history and preview ----
+        // ---- Report history and preview: two-pane layout (list on the left, preview on the right) ----
         let report_dir = report::boss_report_dir().ok();
         let report_entries = report_dir
             .as_ref()
@@ -23665,18 +25057,28 @@ impl LightAgent {
         let mut reports_card = section_card(
             i18n::t("报告历史与预览"),
             i18n::t(
-                "保存在 ~/.isme/report/sb/boss 下的 Markdown 报告（最新在前）；点击一行可预览，点「删除」并再次确认即可删除该报告文件。",
+                "保存在 ~/.isme/report/sb/boss 下的 Markdown 报告（最新在前）；左栏点击一行即可在右栏预览全文（两栏各自独立滚动，预览内容较多时在右栏内滚动查看全部），点「打开文件所在位置」可在访达中定位该报告，点「删除」并再次确认即可删除该报告文件。",
             ),
         );
         if report_entries.is_empty() {
             reports_card = reports_card.child(hint_para(i18n::t("还没有生成过报告。")));
         } else {
+            // 左栏：报告列表，独立滚动。
             let mut list = div()
                 .id("boss-report-list")
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .w_full();
+                .w(px(300.0))
+                .flex_shrink_0()
+                .h(px(pane_h))
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.boss_report_list_scroll)
+                // 列表栏与预览区同样的边界放行：列表无溢出或已到边时放行给外层页面，
+                // 不会吞掉页面滚动。
+                // The list pane chains to the outer page at its edges, same as the preview.
+                .on_scroll(cx.listener(Self::handle_boss_report_list_scroll));
             for entry in &report_entries {
                 let name = &entry.name;
                 let active = self
@@ -23701,15 +25103,15 @@ impl LightAgent {
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
-                        .px(px(7.0))
+                        .px(px(6.0))
                         .py(px(3.0))
                         .rounded_lg()
                         .border_1()
                         .border_color(rgb(pal().danger_line))
                         .bg(rgb(pal().danger_soft))
                         .text_color(rgb(pal().danger))
-                        .text_size(px(11.0))
-                        .line_height(px(15.0))
+                        .text_size(px(10.0))
+                        .line_height(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(pal().danger_line)))
@@ -23725,15 +25127,15 @@ impl LightAgent {
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
-                        .px(px(6.0))
+                        .px(px(5.0))
                         .py(px(3.0))
                         .rounded_lg()
                         .border_1()
                         .border_color(rgb(pal().line))
                         .bg(rgb(pal().surface))
                         .text_color(rgb(pal().muted))
-                        .text_size(px(11.0))
-                        .line_height(px(15.0))
+                        .text_size(px(10.0))
+                        .line_height(px(14.0))
                         .cursor_pointer()
                         .hover(|style| {
                             style
@@ -23751,11 +25153,11 @@ impl LightAgent {
                     .id(format!("boss-report-{name}"))
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded_xl()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded_lg()
                     .border_1()
                     .border_color(rgb(if active {
                         pal().ok_line
@@ -23779,12 +25181,12 @@ impl LightAgent {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(4.0))
                                     .min_w_0()
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(12.0))
+                                            .text_size(px(11.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(if active {
                                                 pal().accent
@@ -23797,24 +25199,23 @@ impl LightAgent {
                                         line.child(
                                             div()
                                                 .flex_shrink_0()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
+                                                .px(px(4.0))
                                                 .rounded(px(4.0))
                                                 .bg(rgb(pal().surface))
                                                 .border_1()
                                                 .border_color(rgb(pal().ok_line))
-                                                .text_size(px(9.5))
-                                                .line_height(px(13.0))
+                                                .text_size(px(9.0))
+                                                .line_height(px(12.0))
                                                 .text_color(rgb(pal().accent))
-                                                .child(i18n::t("当前预览")),
+                                                .child(i18n::t("预览中")),
                                         )
                                     }),
                             )
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(10.5))
-                                    .line_height(px(15.0))
+                                    .text_size(px(10.0))
+                                    .line_height(px(14.0))
                                     .text_color(rgb(pal().muted))
                                     .child(detail),
                             ),
@@ -23822,109 +25223,159 @@ impl LightAgent {
                     .child(delete_btn);
                 list = list.child(row);
             }
-            reports_card = reports_card.child(list);
-        }
-        if let Some((name, text)) = &self.boss_preview {
-            let delete_armed = self.boss_report_delete_armed.as_deref() == Some(name.as_str());
-            let delete_value = name.clone();
-            let preview_delete_btn = if delete_armed {
-                div()
-                    .id("boss-preview-delete")
+            if let Some((name, text)) = &self.boss_preview {
+                // 右栏：文件预览，占据剩余宽度，可完整滚动阅读报告内容。
+                let delete_armed = self.boss_report_delete_armed.as_deref() == Some(name.as_str());
+                let delete_value = name.clone();
+                let preview_delete_btn = if delete_armed {
+                    div()
+                        .id("boss-preview-delete")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(pal().danger_line))
+                        .bg(rgb(pal().danger_soft))
+                        .text_color(rgb(pal().danger))
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(pal().danger_line)))
+                        .child(i18n::t("确认删除"))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            this.click_delete_boss_report(delete_value.clone(), event, window, cx)
+                        }))
+                } else {
+                    div()
+                        .id("boss-preview-delete")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(pal().line))
+                        .bg(rgb(pal().surface))
+                        .text_color(rgb(pal().muted))
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .cursor_pointer()
+                        .hover(|style| {
+                            style
+                                .border_color(rgb(pal().danger_line))
+                                .bg(rgb(pal().danger_soft))
+                                .text_color(rgb(pal().danger))
+                        })
+                        .child(i18n::t("删除报告"))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            this.click_delete_boss_report(delete_value.clone(), event, window, cx)
+                        }))
+                };
+                let reveal_value = name.clone();
+                let preview_reveal_btn = div()
+                    .id("boss-preview-reveal")
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(pal().danger_line))
-                    .bg(rgb(pal().danger_soft))
-                    .text_color(rgb(pal().danger))
-                    .text_size(px(11.0))
-                    .line_height(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(pal().danger_line)))
-                    .child(i18n::t("确认删除"))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        this.click_delete_boss_report(delete_value.clone(), event, window, cx)
-                    }))
-            } else {
-                div()
-                    .id("boss-preview-delete")
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .flex_shrink_0()
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded_lg()
                     .border_1()
                     .border_color(rgb(pal().line))
                     .bg(rgb(pal().surface))
-                    .text_color(rgb(pal().muted))
+                    .text_color(rgb(pal().ink))
                     .text_size(px(11.0))
                     .line_height(px(15.0))
                     .cursor_pointer()
-                    .hover(|style| {
-                        style
-                            .border_color(rgb(pal().danger_line))
-                            .bg(rgb(pal().danger_soft))
-                            .text_color(rgb(pal().danger))
-                    })
-                    .child(i18n::t("删除报告"))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        this.click_delete_boss_report(delete_value.clone(), event, window, cx)
-                    }))
-            };
-            reports_card = reports_card
-                .child(
+                    .hover(|style| style.border_color(rgb(pal().faint)).bg(rgb(pal().soft)))
+                    .child(i18n::t("打开文件所在位置"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.open_boss_report_location(&reveal_value, cx)
+                    }));
+                let header = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .flex_shrink_0()
+                    .mb(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal().ink))
+                                    .child(trf!("当前预览：{}", name)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .line_height(px(15.0))
+                                    .text_color(rgb(pal().faint))
+                                    .child(
+                                        report_dir
+                                            .as_ref()
+                                            .map(|dir| config::shorten_home(&dir.join(name)))
+                                            .unwrap_or_else(|| name.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(preview_reveal_btn)
+                    .child(preview_delete_btn);
+                let preview = div()
+                    .id("boss-preview")
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(pane_h))
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.boss_preview_scroll)
+                    // 预览区自带滚动条：预览还能滚时只滚预览，不带动外层页面；
+                    // 预览到顶 / 到底后放行，外层页面仍可继续滚到底，露出预览底边与底部留白。
+                    // 边界判断用上一事件记录的真实偏移（clamp 后无法反推），保证到边后必定放行。
+                    // Independent scroll viewport with edge chaining to the outer page; the
+                    // edge check uses the tracked pre-event offset so chaining always kicks
+                    // in once the preview hits its top / bottom.
+                    .on_scroll(cx.listener(Self::handle_boss_preview_scroll))
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(pal().line_soft))
+                    .bg(rgb(pal().paper))
+                    .child(memory_markdown_view(text));
+                reports_card = reports_card.child(header).child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(pal().muted))
-                                        .child(trf!("当前预览：{}", name)),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(10.5))
-                                        .line_height(px(15.0))
-                                        .text_color(rgb(pal().faint))
-                                        .child(
-                                            report_dir
-                                                .as_ref()
-                                                .map(|dir| config::shorten_home(&dir.join(name)))
-                                                .unwrap_or_else(|| name.clone()),
-                                        ),
-                                ),
-                        )
-                        .child(preview_delete_btn),
-                )
-                .child(
-                    div()
-                        .id("boss-preview")
+                        .gap(px(10.0))
                         .w_full()
-                        .px(px(14.0))
-                        .py(px(12.0))
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(rgb(pal().line_soft))
-                        .bg(rgb(pal().paper))
-                        .child(memory_markdown_view(text)),
+                        .flex_shrink_0()
+                        .child(list)
+                        .child(preview),
                 );
+            } else {
+                reports_card = reports_card.child(list);
+            }
         }
 
-        body = body.child(config_card).child(calendar).child(reports_card);
+        body = body
+            .child(config_card)
+            .child(calendar)
+            .child(reports_card.flex_shrink_0());
         let scroll = div()
             .id("boss-scroll")
             .flex_1()
@@ -23938,7 +25389,11 @@ impl LightAgent {
                         .w_full()
                         .max_w(px(960.0))
                         .px(px(24.0))
-                        .py(px(20.0))
+                        .pt(px(20.0))
+                        // 「报告历史与预览」模块底边与应用底边保留固定留白（20px），
+                        // 滚到页面底部时模块底边不会贴住窗口下沿。
+                        // Fixed bottom gap so the report module bottom sits cleanly above the window edge.
+                        .pb(px(BOSS_REPORTS_BOTTOM_GAP))
                         .child(body),
                 ),
             );
@@ -24238,6 +25693,31 @@ impl LightAgent {
             .child(hint_para(i18n::t(
                 "内部任务机器人用于凝练精华与思维沉淀合并；推荐搭配低成本模型，并已自动限制对话轮次与长度。",
             ))),
+        );
+
+        body = body.child(
+            section_card(
+                i18n::t("机器人生命周期"),
+                i18n::t("配置机器人自动销毁前的任务轮数；销毁前 AI 会新建或压缩精炼项目 AGENTS.md，单个机器人可在自己的设置页覆盖该轮数。"),
+            )
+            .child(
+                field_block(
+                    i18n::t("自动销毁轮数（默认）"),
+                    self.global_fields.bot_lifecycle_rounds.clone(),
+                    trf!(
+                        "默认 {} 轮；填 0 表示关闭自动销毁。机器人每完成一次任务计 1 轮（含完成、失败与取消），达到上限后先优化项目 AGENTS.md 再自动销毁。",
+                        config::BOT_LIFECYCLE_ROUNDS
+                    ),
+                )
+                .child(hint_para(if self.global.bot_lifecycle_rounds == 0 {
+                    i18n::t("当前：已关闭自动销毁（新建机器人也不会自动销毁）。").to_string()
+                } else {
+                    trf!(
+                        "当前生效：{} 轮；已执行轮数保存在 bots.json，修改后对新达到上限的机器人立即生效。",
+                        self.global.bot_lifecycle_rounds
+                    )
+                })),
+            ),
         );
 
         body = body.child(
@@ -24603,7 +26083,7 @@ impl LightAgent {
 impl Render for LightAgent {
     /// GPUI 根视图：按当前视图分发渲染。
     /// GPUI root render: dispatches to the active view.
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = self.render_sidebar(cx);
         let main = match self.view {
             View::Chat if self.bots.is_empty() => self.render_welcome(cx),
@@ -24613,7 +26093,7 @@ impl Render for LightAgent {
             View::Settings => self.render_settings(cx),
             View::Create => self.render_create(cx),
             View::CreateGroup => self.render_create_group(cx),
-            View::Studio => self.render_studio(cx),
+            View::Studio => self.render_studio(window, cx),
             View::Global => self.render_global_settings(cx),
         };
         let mut root = div()
@@ -24718,6 +26198,55 @@ fn usage_level_color(level: u8) -> u32 {
     }
 }
 
+/// 判断路径是否为常见图片格式（按扩展名，不区分大小写）。
+/// Whether the path has a common image extension (case-insensitive).
+fn is_chat_image_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "svg"
+    )
+}
+
+/// 以附件清单拼出最终发送给机器人的提示词：保留用户输入并在末尾列出每个附件的本地绝对路径；
+/// 只有附件没有文字时使用默认引导语。
+/// Builds the final prompt sent to the bot: keeps the user's text and appends every
+/// attachment's local absolute path; uses a default lead-in when only attachments are attached.
+fn build_chat_prompt_with_attachments(text: &str, attachments: &[ChatAttachment]) -> String {
+    let body = text.trim();
+    if attachments.is_empty() {
+        return body.to_string();
+    }
+    let mut out = String::new();
+    if body.is_empty() {
+        out.push_str(i18n::t("请查看并处理以下附件："));
+    } else {
+        out.push_str(body);
+    }
+    out.push_str("\n\n[");
+    out.push_str(i18n::t("附件"));
+    out.push_str("]\n");
+    for attachment in attachments {
+        let kind = if attachment.is_image {
+            i18n::t("图片")
+        } else {
+            i18n::t("文件")
+        };
+        let name = attachment
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| attachment.path.to_string_lossy().into_owned());
+        out.push_str(&format!(
+            "- {kind}：{name}（{}）\n",
+            attachment.path.display()
+        ));
+    }
+    out.trim_end().to_string()
+}
+
 /// 把 token 数格式化为带千分位的文本。
 /// Formats a token count with thousands separators.
 fn format_token_count(value: u64) -> String {
@@ -24798,13 +26327,17 @@ fn rollback_bytes(target: &mut String, bytes: usize) {
 /// Last max characters of a log, trimmed, for compact error summaries.
 fn tail_summary(text: &str, max: usize) -> String {
     let trimmed = text.trim();
-    let count = trimmed.chars().count();
-    if count <= max {
-        return trimmed.to_string();
+    // 从尾部反向定位第 max 个字符的下一字符边界，单次扫描，避免先统计再跳过两遍遍历。
+    if let Some((byte_index, ch)) = trimmed.char_indices().rev().nth(max) {
+        let start = byte_index + ch.len_utf8();
+        let tail = trimmed[start..].trim_start();
+        let mut out = String::with_capacity(tail.len() + '…'.len_utf8());
+        out.push('…');
+        out.push_str(tail);
+        out
+    } else {
+        trimmed.to_string()
     }
-    let skip = count - max;
-    let tail: String = trimmed.chars().skip(skip).collect();
-    format!("…{}", tail.trim_start())
 }
 
 /// 按上限把文本追加到目标串并标记是否截断。
@@ -25372,14 +26905,20 @@ fn memory_markdown_view(text: &str) -> Div {
                 continue;
             }
             doc = doc.child(
-                div().w_full().px(px(8.0)).bg(rgb(pal().code_bg)).child(
-                    div()
-                        .font_family("Menlo")
-                        .text_size(px(11.5))
-                        .line_height(px(18.0))
-                        .text_color(rgb(pal().code_text))
-                        .child(line.to_string()),
-                ),
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .bg(rgb(pal().code_bg))
+                    .child(
+                        div()
+                            .w_full()
+                            .font_family("Menlo")
+                            .text_size(px(11.5))
+                            .line_height(px(18.0))
+                            .text_color(rgb(pal().code_text))
+                            .child(line.to_string()),
+                    ),
             );
             continue;
         }
@@ -25387,9 +26926,14 @@ fn memory_markdown_view(text: &str) -> Div {
             fence = Some(trimmed.chars().take_while(|c| *c == '`').count());
             continue;
         }
+        // Every line keeps its natural height: inside a scrolling flex column,
+        // shrinkable children would be squashed instead of overflowing into the
+        // scroll range, hiding the tail of long reports.
         if let Some(title) = line.strip_prefix("# ") {
             doc = doc.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .pt(px(2.0))
                     .text_size(px(17.0))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -25399,6 +26943,8 @@ fn memory_markdown_view(text: &str) -> Div {
         } else if let Some(title) = line.strip_prefix("## ") {
             doc = doc.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .pt(px(10.0))
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -25408,6 +26954,8 @@ fn memory_markdown_view(text: &str) -> Div {
         } else if let Some(title) = line.strip_prefix("### ") {
             doc = doc.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .pt(px(6.0))
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -25417,6 +26965,8 @@ fn memory_markdown_view(text: &str) -> Div {
         } else if let Some(title) = line.strip_prefix("#### ") {
             doc = doc.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .pt(px(4.0))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -25426,16 +26976,20 @@ fn memory_markdown_view(text: &str) -> Div {
         } else if let Some(quote) = line.strip_prefix("> ") {
             doc = doc.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .text_size(px(11.5))
                     .line_height(px(17.0))
                     .text_color(rgb(pal().muted))
                     .child(quote.to_string()),
             );
         } else if line.trim().is_empty() {
-            doc = doc.child(div().h(px(6.0)).flex_shrink_0());
+            doc = doc.child(div().w_full().h(px(6.0)).flex_shrink_0());
         } else {
             doc = doc.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .text_size(px(12.5))
                     .line_height(px(19.0))
                     .text_color(rgb(pal().ink))

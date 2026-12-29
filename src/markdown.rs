@@ -39,7 +39,7 @@ pub fn parse(text: &str) -> Vec<Block> {
     let mut paragraph = String::new();
     let mut code = String::new();
     let mut in_code = false;
-    let mut fence = String::new();
+    let mut fence = "";
 
     let flush_paragraph = |blocks: &mut Vec<Block>, paragraph: &mut String| {
         let trimmed = paragraph.trim();
@@ -58,15 +58,19 @@ pub fn parse(text: &str) -> Vec<Block> {
         if !in_code && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
             flush_paragraph(&mut blocks, &mut paragraph);
             in_code = true;
-            fence = trimmed.chars().take(3).collect();
+            fence = if trimmed.starts_with("```") {
+                "```"
+            } else {
+                "~~~"
+            };
             continue;
         }
         if in_code {
-            if trimmed.starts_with(&fence) {
+            if trimmed.starts_with(fence) {
                 blocks.push(Block::Code(code.trim_end_matches('\n').to_string()));
                 code.clear();
                 in_code = false;
-                fence.clear();
+                fence = "";
             } else if code.len() < MAX_CODE_CHARS {
                 if !code.is_empty() {
                     code.push('\n');

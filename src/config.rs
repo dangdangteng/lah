@@ -390,164 +390,6 @@ impl Provider {
         }
     }
 
-    /// 返回设置下拉中展示的内置模型目录；`configured_models` 会补充本地配置发现的模型。
-    /// Built-in model catalog shown in the settings dropdown; `configured_models` adds models discovered from local CLI configs.
-    pub fn models(self) -> &'static [&'static str] {
-        match self {
-            Provider::Pi => &[
-                "anthropic/claude-sonnet-4-5",
-                "anthropic/claude-opus-4-5",
-                "anthropic/claude-haiku-4-5",
-                "openai/gpt-5.4-mini",
-                "google/gemini-3.5-flash",
-                "deepseek/deepseek-v4.1-flash",
-                "deepseek/deepseek-v4-pro",
-                "kimi/kimi-k3.2-flash",
-            ],
-            Provider::Qoder => &[
-                "qwen4-max",
-                "qwen4-plus",
-                "qwen4-coder-plus",
-                "qwen4-coder-flash",
-                "qwen3-max",
-                "qwen3-coder-plus",
-                "qwen3-coder-flash",
-            ],
-            Provider::Claude => &[
-                "sonnet",
-                "opus",
-                "haiku",
-                "claude-sonnet-4-5",
-                "claude-opus-4-5",
-                "claude-haiku-4-5",
-            ],
-            Provider::WorkBuddy => &[
-                "hy4std",
-                "hy4.1-flash",
-                "hy4.1-flash-paid",
-                "minimax-m4",
-                "minimax-m4-highspeed",
-                "qwen4-max",
-                "deepseek-v4.1-flash",
-                "deepseek-v4-pro",
-                "kimi-k3.2-flash",
-                "kimi-k3.1-pro",
-                "kimi-k3-1",
-                "kimi-k2.8-preview",
-                "glm-5.4",
-                "glm-5.3",
-                "glm-5.3-flash",
-                "glm-5.2",
-                "space-bunny",
-                "minimax-m3.1-flash",
-                "step-5",
-                "mimo-v2.6-pro",
-            ],
-            Provider::Codex => &[
-                "gpt-5.4",
-                "gpt-5.4-mini",
-                "gpt-5.4-nano",
-                "gpt-5.6-luna",
-                "gpt-5.3-codex",
-                "gpt-5.2-codex",
-                "o4-mini",
-            ],
-            Provider::Gemini => &[
-                "gemini-3.8-flash",
-                "gemini-3.7-flash",
-                "gemini-3.6-flash",
-                "gemini-3.5-flash",
-                "gemini-3.5-flash-lite",
-                "gemini-3-flash-preview",
-                "gemini-2.5-pro",
-                "gemini-2.5-flash",
-            ],
-            Provider::Qwen => &[
-                "qwen4-max",
-                "qwen4-plus",
-                "qwen3-max",
-                "qwen3-coder-plus",
-                "qwen3-coder-flash",
-                "qwen-plus",
-                "qwen-turbo",
-            ],
-            Provider::Kimi => &[
-                "kimi-k3.2-flash",
-                "kimi-k3.1-pro",
-                "kimi-k3-1",
-                "kimi-k2.8-preview",
-                "kimi-k2-thinking",
-                "kimi-k2",
-            ],
-            Provider::OpenCode => &[
-                "anthropic/claude-sonnet-4-5",
-                "anthropic/claude-opus-4-5",
-                "openai/gpt-5.4",
-                "google/gemini-3.5-flash",
-                "deepseek/deepseek-v4.1-flash",
-                "kimi/kimi-k3.2-flash",
-                "zhipu/glm-5.4",
-                "opencode/grok-code",
-            ],
-            Provider::Aider => &[
-                "anthropic/claude-sonnet-4-5",
-                "openai/gpt-5.4",
-                "gemini/gemini-3.5-flash",
-                "deepseek/deepseek-v4.1-flash",
-                "openrouter/anthropic/claude-sonnet-4-5",
-                "ollama/qwen3-coder",
-            ],
-            Provider::Cursor => &[
-                "auto",
-                "sonnet-4.5",
-                "opus-4.5",
-                "haiku-4.5",
-                "gpt-5.4",
-                "gpt-5.4-mini",
-                "gemini-3.5-flash",
-            ],
-            Provider::Copilot => &[
-                "gpt-5.4",
-                "gpt-5.4-mini",
-                "claude-sonnet-4.5",
-                "claude-opus-4.5",
-                "gemini-3.5-flash",
-                "o4-mini",
-            ],
-            Provider::Goose => &[
-                "anthropic/claude-sonnet-4-5",
-                "openai/gpt-5.4",
-                "google/gemini-3.5-flash",
-                "deepseek/deepseek-v4.1-flash",
-                "ollama/qwen3-coder",
-            ],
-            Provider::Crush => &[
-                "anthropic/claude-sonnet-4-5",
-                "openai/gpt-5.4",
-                "google/gemini-3.5-flash",
-                "deepseek/deepseek-v4.1-flash",
-                "groq/qwen3-coder",
-                "local/qwen3-coder",
-            ],
-            Provider::Amp => &[
-                "smart",
-                "rush",
-                "large",
-                "claude-sonnet-4-5",
-                "gpt-5.4",
-                "deepseek-v4.1-flash",
-            ],
-            Provider::Continue => &[
-                "anthropic/claude-sonnet-4-5",
-                "openai/gpt-5.4",
-                "google/gemini-3.5-flash",
-                "deepseek/deepseek-v4.1-flash",
-                "ollama/qwen3-coder",
-            ],
-            Provider::Dsh | Provider::Custom => &[],
-        }
-    }
-
     /// 返回该 CLI 支持的权限模式列表。
     /// Permission modes supported by this provider.
     pub fn permission_modes(self) -> &'static [&'static str] {
@@ -696,6 +538,34 @@ pub struct BotConfig {
     /// Per-run timeout in seconds; zero means unlimited, otherwise kills the process group.
     #[serde(default)]
     pub timeout_secs: u64,
+    /// 本机器人累计已执行的任务轮数；达到生效轮数上限后自动精炼 AGENTS.md 并销毁。
+    /// Completed task rounds for this bot; at the effective limit it refines AGENTS.md and self-destructs.
+    #[serde(default)]
+    pub run_rounds: u32,
+    /// 本机器人自定义的自动销毁轮数；留空跟随全局设置，0 表示禁用自动销毁。
+    /// Per-bot override for retirement rounds; empty follows global settings, zero disables it.
+    #[serde(default)]
+    pub lifecycle_rounds: Option<u32>,
+}
+
+/// 机器人自动销毁前的默认任务轮数（全局设置可修改，0 表示不自动销毁）。
+/// Default task rounds before a bot automatically retires (configurable; zero disables it).
+pub const BOT_LIFECYCLE_ROUNDS: u32 = 100;
+
+/// 允许配置的最大生命周期轮数。
+/// Maximum configurable lifecycle round limit.
+pub const MAX_BOT_LIFECYCLE_ROUNDS: u32 = 1_000_000;
+
+/// 计算机器人实际生效的自动销毁轮数；0 表示不自动销毁。
+/// Returns the effective retirement round limit; zero disables automatic retirement.
+pub fn effective_lifecycle_rounds(bot_override: Option<u32>, global_default: u32) -> u32 {
+    bot_override
+        .unwrap_or(global_default)
+        .min(MAX_BOT_LIFECYCLE_ROUNDS)
+}
+
+fn default_bot_lifecycle_rounds() -> u32 {
+    BOT_LIFECYCLE_ROUNDS
 }
 
 /// 单任务超时的最大允许秒数（24 小时）。
@@ -746,6 +616,8 @@ impl BotConfig {
             group_id: String::new(),
             custom_cli_id: String::new(),
             timeout_secs: 0,
+            run_rounds: 0,
+            lifecycle_rounds: None,
         }
     }
 }
@@ -1398,6 +1270,10 @@ pub struct GlobalFile {
     /// Hides the macOS Dock icon and relies on the status-bar icon instead.
     #[serde(default)]
     pub hide_dock_icon: bool,
+    /// 新建机器人默认的任务轮数上限；0 表示不自动销毁，默认 100。
+    /// Default retirement round limit for bots; zero disables auto-deletion, default 100.
+    #[serde(default = "default_bot_lifecycle_rounds")]
+    pub bot_lifecycle_rounds: u32,
 }
 
 fn default_auto_cli_update_check() -> bool {
@@ -1426,6 +1302,7 @@ impl Default for GlobalFile {
             output_price_per_million: 0.0,
             daily_cost_budget: 0.0,
             hide_dock_icon: false,
+            bot_lifecycle_rounds: BOT_LIFECYCLE_ROUNDS,
         }
     }
 }
@@ -1462,6 +1339,7 @@ pub fn sanitize_global_in_place(file: &mut GlobalFile) {
     file.input_price_per_million = clean_price(file.input_price_per_million);
     file.output_price_per_million = clean_price(file.output_price_per_million);
     file.daily_cost_budget = clean_price(file.daily_cost_budget);
+    file.bot_lifecycle_rounds = file.bot_lifecycle_rounds.min(MAX_BOT_LIFECYCLE_ROUNDS);
 }
 
 /// 规范化 Skill id 列表：trim、去空、去重并限制数量（保持原顺序）。
@@ -1902,6 +1780,9 @@ pub fn normalize(mut file: BotsFile) -> BotsFile {
         bot.group_id = bot.group_id.trim().to_string();
         bot.custom_cli_id = bot.custom_cli_id.trim().to_string();
         bot.timeout_secs = bot.timeout_secs.min(MAX_BOT_TIMEOUT_SECS);
+        bot.lifecycle_rounds = bot
+            .lifecycle_rounds
+            .map(|rounds| rounds.min(MAX_BOT_LIFECYCLE_ROUNDS));
     }
     dedupe_bot_names(&mut file.bots);
     normalize_groups(&mut file);
@@ -2291,6 +2172,68 @@ pub fn chat_dir() -> Result<PathBuf, String> {
     home_dir()
         .map(|home| home.join(".isme").join("chat"))
         .ok_or_else(|| "无法确定 HOME 目录".to_string())
+}
+
+/// 返回用户粘贴图片 / 文件的附件保存目录（`~/.isme/attachments`，`ISME_ATTACHMENT_DIR` 可覆盖）。
+/// Default directory for pasted chat attachments (`~/.isme/attachments`); `ISME_ATTACHMENT_DIR` overrides it for testing.
+pub fn attachments_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("ISME_ATTACHMENT_DIR")
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir));
+    }
+    home_dir()
+        .map(|home| home.join(".isme").join("attachments"))
+        .ok_or_else(|| "无法确定 HOME 目录".to_string())
+}
+
+/// 把粘贴的图片字节写入私有附件目录，返回保存后的路径。
+/// 文件名按本地时间 `pasted-YYYYMMDDHHMMSS.<ext>` 生成，同秒冲突时追加序号；目录 0700、文件 0600。
+/// Saves pasted image bytes into the private attachment directory and returns the saved path.
+/// Names use local time with a numeric suffix on collision; directory 0700, file 0600.
+pub fn save_pasted_image(dir: &Path, bytes: &[u8], extension: &str) -> Result<PathBuf, String> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("创建附件目录失败：{e}"))?;
+    let ext: String = extension
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let ext = if ext.is_empty() {
+        "png".to_string()
+    } else {
+        ext
+    };
+    let stamp: String = local_timestamp()
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    for attempt in 0..1000u32 {
+        let name = if attempt == 0 {
+            format!("pasted-{stamp}.{ext}")
+        } else {
+            format!("pasted-{stamp}-{attempt}.{ext}")
+        };
+        let path = dir.join(name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        match options.open(&path) {
+            Ok(mut handle) => {
+                if let Err(err) = handle.write_all(bytes) {
+                    drop(handle);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("写入粘贴图片失败：{err}"));
+                }
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("写入粘贴图片失败：{err}")),
+        }
+    }
+    Err("无法生成唯一的粘贴图片文件名".to_string())
 }
 
 pub const MAX_GROUP_NAME_CHARS: usize = 40;
@@ -3963,31 +3906,6 @@ mod tests {
         assert!(fixed.bots.is_empty());
     }
 
-    /// 验证每个支持模型的 CLI 都有内置模型目录。
-    /// Checks that every model-capable CLI exposes a built-in model catalog.
-    #[test]
-    fn model_catalogs_cover_every_model_capable_cli() {
-        for provider in Provider::ALL {
-            let models = provider.models();
-            assert_eq!(
-                provider.supports_model(),
-                !models.is_empty(),
-                "{:?} model catalog presence must match supports_model",
-                provider
-            );
-            for (index, model) in models.iter().enumerate() {
-                assert!(!model.trim().is_empty());
-                assert!(!model.chars().any(char::is_whitespace));
-                assert!(
-                    !models[..index].contains(model),
-                    "{:?} duplicates model {model}",
-                    provider
-                );
-            }
-        }
-        assert!(Provider::Dsh.models().is_empty());
-    }
-
     /// 验证设置的保存 / 读取往返与缺失回退。
     /// Checks global settings round-trip and fallback.
     #[test]
@@ -4018,6 +3936,7 @@ mod tests {
             output_price_per_million: 15.0,
             daily_cost_budget: 12.5,
             hide_dock_icon: false,
+            bot_lifecycle_rounds: 40,
         };
         save_global(&dir, &mut file).unwrap();
         let loaded = load_global(&dir);

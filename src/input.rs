@@ -1,18 +1,56 @@
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    Render, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
-    actions, div, fill, point, prelude::*, px, relative, rgb, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, Image, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, Render, ShapedLine, SharedString, Style, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
+    rgb, size,
 };
 
 /// 输入框回车回调类型。
 /// Type of the callback invoked when Enter is pressed in a text input.
 pub type EnterCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// 剪贴板中的非文本内容（图片与复制的文件路径）。
+/// Non-text clipboard content: images and copied file paths.
+#[derive(Clone, Debug, Default)]
+pub struct PastedMedia {
+    pub images: Vec<Image>,
+    pub paths: Vec<PathBuf>,
+}
+
+impl PastedMedia {
+    /// 是否包含可处理的图片或文件路径。
+    /// Whether there is any image or file path to handle.
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.paths.is_empty()
+    }
+
+    /// 从剪贴板条目中提取图片与外部文件路径。
+    /// Extracts images and external file paths from clipboard entries.
+    pub fn from_entries(entries: &[ClipboardEntry]) -> Self {
+        let mut media = Self::default();
+        for entry in entries {
+            match entry {
+                ClipboardEntry::Image(image) => media.images.push(image.clone()),
+                ClipboardEntry::ExternalPaths(paths) => {
+                    media.paths.extend(paths.0.iter().cloned());
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        media
+    }
+}
+
+/// 输入框粘贴媒体回调类型（由宿主决定是否当作附件处理）。
+/// Callback invoked when pasting media into an input (host decides whether to attach it).
+pub type PasteCallback = Rc<dyn Fn(PastedMedia, &mut Window, &mut App)>;
 
 const FONT_SIZE: f32 = 14.0;
 const LINE_HEIGHT: f32 = 22.0;
@@ -132,6 +170,7 @@ pub struct TextInput {
     last_scroll_x: Pixels,
     is_selecting: bool,
     on_enter: Option<EnterCallback>,
+    on_paste: Option<PasteCallback>,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -162,6 +201,7 @@ impl TextInput {
             last_scroll_x: px(0.0),
             is_selecting: false,
             on_enter: None,
+            on_paste: None,
         }
     }
 
@@ -209,6 +249,14 @@ impl TextInput {
     /// Sets the callback invoked when Enter is pressed.
     pub fn set_on_enter(&mut self, callback: EnterCallback) {
         self.on_enter = Some(callback);
+    }
+
+    /// 设置粘贴图片 / 文件时的回调；设置后，剪贴板含图片或文件路径时优先交给宿主管辖，
+    /// 不再把文件路径当作纯文本插入。
+    /// Sets the callback for pasted images / files; when present, media in the clipboard is
+    /// forwarded to the host instead of inserting file paths as plain text.
+    pub fn set_on_paste(&mut self, callback: PasteCallback) {
+        self.on_paste = Some(callback);
     }
 
     /// 替换文本、把光标移到末尾并请求重绘。
@@ -371,10 +419,31 @@ impl TextInput {
         window.show_character_palette();
     }
 
-    /// 粘贴剪贴板文本。
-    /// Handles Paste: inserts clipboard text.
+    /// 粘贴剪贴板内容：图片与复制的文件交给宿主回调，其余文本按普通文本插入。
+    /// Handles Paste: images and copied files go to the host callback; text is inserted normally.
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if let Some(callback) = self.on_paste.clone() {
+            let media = PastedMedia::from_entries(item.entries());
+            if !media.is_empty() {
+                self.log_edit(
+                    "粘贴媒体",
+                    &format!(
+                        "{} 张图片 / {} 个文件",
+                        media.images.len(),
+                        media.paths.len()
+                    ),
+                );
+                let window_handle = window.window_handle();
+                cx.defer(move |cx| {
+                    let _ = window_handle.update(cx, |_, window, cx| callback(media, window, cx));
+                });
+                return;
+            }
+        }
+        if let Some(text) = item.text() {
             let cleaned = clean_single_line(&text);
             self.log_edit("粘贴", &cleaned);
             self.replace_text_in_range(None, &cleaned, window, cx);
