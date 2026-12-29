@@ -37,6 +37,11 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("1–1000", "1–1000"),
     ("1–2 个字符", "1–2 characters"),
     ("> stderr / 日志：\\n\\n```\\n", "> stderr / log:\n\n```\n"),
+    ("AGENTS.md 优化失败", "AGENTS.md refinement failed"),
+    (
+        "AGENTS.md 写入失败：工作目录不可用",
+        "Failed to write AGENTS.md: working directory unavailable",
+    ),
     ("CLI Token 消耗", "CLI Token Usage"),
     ("CLI 升级结束：{} · {}", "CLI upgrade finished: {} · {}"),
     ("CLI 名称", "CLI name"),
@@ -100,6 +105,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Enter to post to the group · idle bots compete to claim tasks and reply when done; @ a bot name to assign directly",
     ),
     (
+        "Enter 发送到群里 · 空闲机器人竞争接单，执行完毕后在群里回复；@机器人名 可定向派活 · 支持粘贴图片",
+        "Enter to send to the group · Idle bots race to claim it and reply after running; @BotName directs the task · Images can be pasted",
+    ),
+    (
         "Enter 换行，Cmd+Enter 或点「完成」写入表单；粘贴多行文本可直接保留换行。",
         "Enter adds a newline, Cmd+Enter or Done writes to the form; pasted multi-line text keeps its line breaks.",
     ),
@@ -148,7 +157,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("SSH 远程执行", "SSH Remote Execution"),
     ("SSH 额外参数（可选）", "Extra SSH arguments (optional)"),
     ("Skill 凝练", "Skill Distill"),
-    ("Skill 精炼中…", "Refining Skill…"),
     (
         "Skills 只注入名称、一句话用途与缓存路径，记忆只注入摘要与绝对路径；CLI 需要时自行读取全文。",
         "Skills inject only names, one-line purposes and cache paths; memories inject only summaries and absolute paths; the CLI reads full files when needed.",
@@ -436,6 +444,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("不允许接收 Webhook", "Disallow inbound Webhook"),
     ("不加入群聊", "Not in a group chat"),
     ("不支持 Webhook", "Webhook Disabled"),
+    ("不是普通文件：{}", "Not a regular file: {}"),
     ("不生成，直接清空", "Skip and just clear"),
     ("不补跑", "Do not catch up"),
     ("不限", "Any"),
@@ -498,8 +507,8 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Choose from models supported by each CLI and models discovered from local CLI configuration; leave empty to omit the argument and use the CLI's own default.",
     ),
     (
-        "以及 CLI 本地配置的模型（自定义 provider / 本地模型）",
-        "plus models from local CLI configuration (custom providers / local models)",
+        "以及 CLI 本地配置的模型（列表由 CLI 动态读取）",
+        "plus models from local CLI configuration (list read dynamically from the CLI)",
     ),
     ("任务", "Task"),
     ("任务内容不能为空", "Task content cannot be empty"),
@@ -598,8 +607,8 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("保存任务队列失败：{}", "Failed to save task queue: {}"),
     (
-        "保存在 ~/.isme/report/sb/boss 下的 Markdown 报告（最新在前）；点击一行可预览，点「删除」并再次确认即可删除该报告文件。",
-        "Markdown reports under ~/.isme/report/sb/boss (newest first); click a row to preview, click Delete and confirm to remove the report file.",
+        "保存在 ~/.isme/report/sb/boss 下的 Markdown 报告（最新在前）；左栏点击一行即可在右栏预览全文（两栏各自独立滚动，预览内容较多时在右栏内滚动查看全部），点「打开文件所在位置」可在访达中定位该报告，点「删除」并再次确认即可删除该报告文件。",
+        "Markdown reports under ~/.isme/report/sb/boss (newest first); click a row to preview its full text in the right pane (each pane scrolls independently), click Open File Location to reveal the report in Finder, or click Delete twice to remove the report file.",
     ),
     ("保存定时任务失败：{}", "Failed to save schedules: {}"),
     ("保存对话记录失败：{}", "Failed to save chat history: {}"),
@@ -610,9 +619,14 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Failed to save the new group chat: {}",
     ),
     ("保存机器人设置", "Save Bot Settings"),
+    (
+        "保存机器人配置失败：{}",
+        "Failed to save bot configuration: {}",
+    ),
     ("保存检查点失败：{}", "Failed to save checkpoint: {}"),
     ("保存模块机器人", "Save Module Bot"),
     ("保存界面设置失败：{}", "Failed to save UI settings: {}"),
+    ("保存粘贴图片失败：{}", "Failed to save pasted image: {}"),
     ("保存群任务失败：{}", "Failed to save group tasks: {}"),
     (
         "保存群聊思维沉淀读取计数失败：{}",
@@ -685,10 +699,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("全部年份", "All years"),
     ("全部月份", "All months"),
     ("六", "Sa"),
-    (
-        "共 {} 个 Skill · {} 个已启用；聊天页“Skill 凝练”可精炼对话，也可导入外部 *.md 文件。",
-        "{} Skills · {} enabled; use “Clear Chat · Generate Skill” on the chat page to distil conversations, or import external *.md files.",
-    ),
     ("共 {} 条消息", "{} messages"),
     ("关闭", "Close"),
     ("关闭 CLI token 消耗弹窗", "Close CLI token usage popup"),
@@ -1084,6 +1094,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("回到底部", "Back to bottom"),
     ("回滚到任务前", "Roll back to pre-task state"),
     ("回滚失败：{}", "Rollback failed: {}"),
+    ("图片", "Image"),
     ("在外部打开群聊记录", "Open Log Externally"),
     (
         "在群聊下新建机器人（{group_id}）",
@@ -1091,10 +1102,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     (
         "在聊天页点击“Skill 凝练”后，可以选择“生成 Skill 并清空”（先以只读方式调用当前机器人绑定的 CLI，只提炼与最开始请求相关的精简要点；CLI 不可用、失败或输出无法解析时自动改用本地规则精炼），也可以选择“不生成，直接清空”。此外，点击右上角“导入凝练精华”可选择外部 `*.md` 凝练精华文件导入（支持 YAML frontmatter 的 name / description，缺省时取文件名与首个标题）。所有 Skill 会保存到本机 skills.json，并同步写入 ~/.isme/skill 下的 SKILL.md。",
-        "After clicking Clear Chat · Generate Skill on the chat page, you can choose Generate Skill and Clear (calls the current bot's CLI read-only to distill concise points related to the initial request; falls back to local rule-based distillation if the CLI is unavailable, fails or returns unparseable output), or Clear Without Generating. You can also click Import Distill in the top right to import an external *.md distill file (YAML frontmatter name / description supported, defaulting to the filename and first heading). All Skills are saved to local skills.json and synced to SKILL.md under ~/.isme/skill.",
-    ),
-    (
-        "在聊天页点击“清空对话 · 生成 Skill”后，可以选择“生成 Skill 并清空”（先以只读方式调用当前机器人绑定的 CLI，只提炼与最开始请求相关的精简要点；CLI 不可用、失败或输出无法解析时自动改用本地规则精炼），也可以选择“不生成，直接清空”。此外，点击右上角“导入凝练精华”可选择外部 `*.md` 凝练精华文件导入（支持 YAML frontmatter 的 name / description，缺省时取文件名与首个标题）。所有 Skill 会保存到本机 skills.json，并同步写入 ~/.isme/skill 下的 SKILL.md。",
         "After clicking Clear Chat · Generate Skill on the chat page, you can choose Generate Skill and Clear (calls the current bot's CLI read-only to distill concise points related to the initial request; falls back to local rule-based distillation if the CLI is unavailable, fails or returns unparseable output), or Clear Without Generating. You can also click Import Distill in the top right to import an external *.md distill file (YAML frontmatter name / description supported, defaulting to the filename and first heading). All Skills are saved to local skills.json and synced to SKILL.md under ~/.isme/skill.",
     ),
     ("在访达打开目录：{}", "Open folder in Finder: {}"),
@@ -1120,6 +1127,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "填写远程主机后，CLI 会通过系统 ssh 在远程主机上运行；留空则在本机运行。",
         "Once a remote host is set, the CLI runs over the system ssh on that host; leave empty to run locally.",
     ),
+    ("备份 AGENTS.md 失败：{}", "Failed to back up AGENTS.md: {}"),
     ("备份与迁移", "Backup & migration"),
     ("备份状态：{}", "Backup status: {}"),
     ("复制", "Copy"),
@@ -1375,6 +1383,14 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Created bot and saved to bots.json; modify as needed and save again.",
     ),
     (
+        "已创建机器人并保存到 bots.json；当前已关闭自动销毁。",
+        "Bot created and saved to bots.json; automatic deletion is currently disabled.",
+    ),
+    (
+        "已创建机器人并保存到 bots.json；每执行满 {} 轮任务将自动优化项目 AGENTS.md 并销毁该机器人。",
+        "Bot created and saved to bots.json; after {} task rounds its project AGENTS.md will be refined and the bot will be automatically deleted.",
+    ),
+    (
         "已创建群聊「{}」；对话记录到 ~/.isme/chat/{}.md，思维沉淀记录到 ~/.isme/memory/{}/{}.md。",
         "Created group chat \"{}\"; chat log goes to ~/.isme/chat/{}.md and memory warehouse to ~/.isme/memory/{}/{}.md.",
     ),
@@ -1397,6 +1413,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Deleted group chat \"{}\", ~/.isme/chat/{}.md and ~/.isme/memory/{}/{}.md; {} bots returned to \"No group chat\".",
     ),
     ("已加入队列：{}", "Added to queue: {}"),
+    (
+        "已压缩精炼 {}（旧版已备份）",
+        "Compressed and refined {} (previous version backed up)",
+    ),
     (
         "已发到群里，等待空闲机器人接单",
         "Posted to the group, waiting for an idle bot to claim it",
@@ -1435,6 +1455,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "已回滚 {} 个文件到任务前状态。",
         "Rolled back {} files to their pre-task state.",
     ),
+    ("已在访达中定位报告：{}", "Revealed report in Finder: {}"),
     (
         "已填入多行文本，点击所在页面的「保存」后生效。",
         "Filled in multi-line text; click Save on this page to apply.",
@@ -1537,8 +1558,14 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "已有展示自我报告正在生成中，请等待完成或先取消。",
         "A Show Self report is already being generated; wait for it to finish or cancel it first.",
     ),
+    ("已根据项目创建 {}", "Created {} based on the project"),
     ("已检测到", "Detected"),
     ("已派发待接单", "Dispatched · awaiting claim"),
+    ("已添加 {} 个附件。", "Added {} attachment(s)."),
+    (
+        "已满 {} 轮：正在优化项目 AGENTS.md 并即将自动销毁",
+        "Reached {} rounds: refining project AGENTS.md before automatic deletion",
+    ),
     (
         "已生成报告：{}（时间范围 {}，使用材料 {} 份）。",
         "Generated report: {} (range {}, {} source materials).",
@@ -1546,6 +1573,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     (
         "已用系统默认应用打开 {}",
         "Opened {} with the system default app",
+    ),
+    (
+        "已由远程 CLI 优化 AGENTS.md",
+        "AGENTS.md refined by the remote CLI",
     ),
     (
         "已直接清空对话，未生成 Skill。",
@@ -1650,15 +1681,31 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "当前机器人未绑定可用 Skill（可在机器人设置中绑定）",
         "Current bot has no usable Skill bound (can be bound in bot settings)",
     ),
+    (
+        "当前机器人通过 SSH 在远程主机运行，暂不支持上传本机文件或图片。",
+        "This bot runs on a remote host over SSH; uploading local files or images is not supported.",
+    ),
     ("当前模型", "Current model"),
+    (
+        "当前生效：{} 轮；已执行轮数保存在 bots.json，修改后对新达到上限的机器人立即生效。",
+        "Currently effective: {} rounds; completed rounds are stored in bots.json, and changes apply immediately to bots reaching the limit next.",
+    ),
     ("当前生效：{}（解析为 {}）", "Active: {} (resolved to {})"),
     (
         "当前界面语言：{}。选择其它语言并点击“保存语言”后，下次重启应用时自动生效。",
         "Current UI language: {}. Choose another language and click Save Language; it takes effect on next app restart.",
     ),
+    (
+        "当前群聊的机器人都通过 SSH 在远程主机运行，暂不支持上传本机文件或图片。",
+        "All bots in this group run on remote hosts over SSH; uploading local files or images is not supported yet.",
+    ),
     ("当前预览", "Current preview"),
     ("当前预览：{}", "Previewing: {}"),
     ("当前：不加入群聊", "Current: Not in a group chat"),
+    (
+        "当前：已关闭自动销毁（新建机器人也不会自动销毁）。",
+        "Current: automatic deletion is disabled (new bots will not self-destruct either).",
+    ),
     ("彩虹国度", "Rainbow Realm"),
     ("待保存", "Unsaved"),
     ("待派发", "Waiting to dispatch"),
@@ -1713,6 +1760,11 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("打开展示自我设置", "Open Show Self settings"),
     ("打开工作台", "Open Studio"),
     ("打开思维沉淀文件夹：{rel}", "Open memory folder: {rel}"),
+    ("打开文件所在位置", "Open File Location"),
+    (
+        "打开文件所在位置失败：{}",
+        "Failed to open file location: {}",
+    ),
     ("打开新建机器人页", "Open New Bot page"),
     ("打开日志目录", "Open Log Folder"),
     ("打开日志目录失败：{}", "Failed to open the log folder: {}"),
@@ -1747,6 +1799,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "报告名称（留空用日期范围），例如：年度复盘",
         "Report name (empty uses date range), e.g. Annual Review",
     ),
+    ("报告文件不存在：{}", "Report file not found: {}"),
     (
         "拒绝工具（--disallowedTools）",
         "Disallowed tools (--disallowedTools)",
@@ -1791,6 +1844,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     (
         "提示词：参数（点击切 stdin）",
         "Prompt: arguments (click to switch to stdin)",
+    ),
+    (
+        "提示：当前已关闭机器人自动销毁",
+        "Note: automatic bot deletion is currently disabled",
     ),
     ("搜", "Search"),
     ("搜索", "Search"),
@@ -1876,6 +1933,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "无法定位配置目录：{}",
         "Failed to locate config directory: {}",
     ),
+    ("无法读取附件：{}", "Cannot read attachment: {}"),
     (
         "无法调整所属群聊：{}",
         "Failed to change group chat membership: {}",
@@ -1914,6 +1972,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("更新 CLI：{}（{}）", "Update CLI: {} ({})"),
     ("更新中…", "Updating…"),
     ("更新于 {}", "Updated {}"),
+    (
+        "最多上传 10 个附件。",
+        "At most 10 attachments are allowed.",
+    ),
     ("最大轮数", "Max Turns"),
     ("最大轮数：已启用", "Max turns: enabled"),
     ("最大轮数：未启用", "Max turns: disabled"),
@@ -2013,6 +2075,26 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "机器人「{}」· 已选 {} / {} 份记忆",
         "Bot \"{}\" · selected {} / {} memories",
     ),
+    (
+        "机器人「{}」已执行满 {} 轮任务，正在优化项目 AGENTS.md，完成后将自动销毁。",
+        "Bot \"{}\" has completed {} task rounds and is refining the project AGENTS.md before automatic deletion.",
+    ),
+    (
+        "机器人「{}」已执行满 {} 轮，{}，现已自动销毁。",
+        "Bot \"{}\" completed {} rounds, {}, and has now been automatically deleted.",
+    ),
+    (
+        "机器人「{}」已执行满 {} 轮，{}，现已自动销毁；项目文件与思维沉淀已保留。",
+        "Bot \"{}\" completed {} rounds, {}, and has now been automatically deleted; project files and memories were kept.",
+    ),
+    (
+        "机器人「{}」销毁前优化 AGENTS.md 失败：{}",
+        "Failed to refine AGENTS.md before deleting bot \"{}\": {}",
+    ),
+    (
+        "机器人「{}」销毁前写入 AGENTS.md 失败：{}",
+        "Failed to write AGENTS.md before deleting bot \"{}\": {}",
+    ),
     ("机器人名称不能为空", "Bot name cannot be empty"),
     (
         "机器人名称不能包含控制字符",
@@ -2022,6 +2104,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "机器人已在当前会话创建，但保存到磁盘失败：{}",
         "Bot created in the current session, but saving to disk failed: {}",
     ),
+    ("机器人生命周期", "Bot Lifecycle"),
     ("机器人设置", "Bot Settings"),
     ("机器人设置：不加入群聊", "Bot settings: no group chat"),
     (
@@ -2242,6 +2325,14 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "珠光淡紫与宝石七彩，静态无动画开销",
         "Pearl lilac with jewel-tone rainbow, static with no animation overhead",
     ),
+    (
+        "生命周期：已执行 {} / {} 轮，满额后自动销毁",
+        "Lifecycle: {} / {} rounds completed, automatically deleted at the limit",
+    ),
+    (
+        "生命周期：已执行 {} 轮（自动销毁已关闭）",
+        "Lifecycle: {} rounds completed (automatic deletion disabled)",
+    ),
     ("生成 Skill 并清空", "Generate Skill & Clear"),
     ("生成 Skill 并清空对话", "Generate Skill and clear chat"),
     (
@@ -2281,6 +2372,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     (
         "留空自动使用默认命令；可填可执行文件的绝对路径或 PATH 中的命令名。",
         "Leave empty to use the default command; an absolute path or a command name in PATH can be entered.",
+    ),
+    (
+        "留空跟随全局设置（当前 {} 轮，0 表示不自动销毁）；填正整数可单独覆盖，保存后生效。",
+        "Leave blank to follow the global setting (currently {} rounds; 0 disables automatic deletion); enter a positive integer to override for this bot, applied on save.",
     ),
     (
         "留空跟随设置默认目录",
@@ -2336,6 +2431,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("结束拖动调整面板", "Ended panel resize drag"),
     ("结果", "Results"),
     ("缺少任务 ID", "Missing task ID"),
+    ("群", "Group"),
     ("群任务", "Group task"),
     (
         "群任务触发（来自「{}」）",
@@ -2383,6 +2479,15 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("耗", "Usage"),
     ("耗时 {}", "Took {}"),
     ("聊天文件打开", "Open Chat File"),
+    (
+        "自动销毁轮数必须是不小于 0 的整数（0 表示不自动销毁）。",
+        "Auto-deletion rounds must be a non-negative integer (0 disables automatic deletion).",
+    ),
+    (
+        "自动销毁轮数（本机器人）",
+        "Auto-deletion rounds (this bot)",
+    ),
+    ("自动销毁轮数（默认）", "Auto-deletion rounds (default)"),
     ("自定义 CLI 名称", "Custom CLI name"),
     (
         "自定义 CLI（声明式接入）",
@@ -2465,6 +2570,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "This CLI's headless mode only offers permission presets and approval policies; model, reasoning effort and tool filtering are managed in its own configuration. Role, system prompt and Skills can still be configured independently below under Role, Prompt & Skill (prepended to the task text when the CLI has no system-prompt argument).",
     ),
     (
+        "该机器人已执行满 {} 轮任务，正在优化项目 AGENTS.md 并即将自动销毁。",
+        "This bot has completed {} task rounds and is refining the project AGENTS.md before automatic deletion.",
+    ),
+    (
         "该机器人有任务正在运行，请先停止并等待结束后再删除机器人。",
         "A task is running for this bot; stop and wait for it to finish before deleting the bot.",
     ),
@@ -2514,6 +2623,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Enter a bot's memory folder first, then check at least 2 memories to merge.",
     ),
     (
+        "请查看并处理以下附件：",
+        "Please review and handle the attached files:",
+    ),
+    (
         "请至少勾选 2 份记忆文件再合并。",
         "Check at least 2 memory files before merging.",
     ),
@@ -2538,6 +2651,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("超时（{} 秒）· {}", "Timed out ({} s) · {}"),
     ("跟随设置（{}）", "Follow Settings ({})"),
     ("身份", "Identity"),
+    (
+        "轮数可在“设置 → 全局设置 → 机器人生命周期”中修改（默认 100，填 0 表示不自动销毁），也可以在单个机器人的设置页单独覆盖；开启后销毁前会用 AI 新建或压缩精炼项目 AGENTS.md。",
+        "The round limit can be changed under Settings → Global Settings → Bot Lifecycle (default 100; 0 disables automatic deletion), or overridden per bot in its settings; when enabled, AI creates or compresses the project AGENTS.md before deletion.",
+    ),
     (
         "轮次需为 {}–{} 的整数",
         "Turns must be an integer between {} and {}",
@@ -2649,6 +2766,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("选择目录", "Choose Folder"),
     (
+        "选择要上传的文件或图片（可多选）",
+        "Choose files or images to upload (multiple allowed)",
+    ),
+    (
         "选择要导入的 .ismebak 备份包路径",
         "Select the .ismebak archive path to import",
     ),
@@ -2705,6 +2826,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "配置文件：{} · 缓存目录：{}",
         "Config file: {} · cache directory: {}",
     ),
+    (
+        "配置机器人自动销毁前的任务轮数；销毁前 AI 会新建或压缩精炼项目 AGENTS.md，单个机器人可在自己的设置页覆盖该轮数。",
+        "Configures the number of task rounds before a bot is automatically deleted; before deletion, AI creates or compresses the project AGENTS.md, and each bot can override the round limit in its own settings.",
+    ),
     ("配置模块机器人", "Configure Module Bot"),
     ("重复提交去重", "Deduplicate submissions"),
     ("重新检查", "Recheck"),
@@ -2717,12 +2842,33 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("重置机器人设置为默认值", "Reset bot settings to defaults"),
     ("重置设置为默认值", "Reset settings to defaults"),
+    (
+        "重要提示：每个机器人执行满 {} 轮任务后自动销毁",
+        "Important: every bot is automatically deleted after {} task rounds",
+    ),
     ("重试", "Retry"),
+    (
+        "销毁前 AI 会新建或压缩精炼项目 AGENTS.md（保留旧版备份），随后删除该机器人；项目文件、思维沉淀与报告不受影响。",
+        "Before deletion, AI creates or compresses the project AGENTS.md (keeping a backup of the previous version), then removes the bot; project files, memories and reports are unaffected.",
+    ),
+    (
+        "销毁前会用 AI 优化项目 AGENTS.md（不存在则按项目新建，存在则压缩精炼以提升 AI 处理性能），随后自动删除该机器人及其配置、对话与绑定关系；项目文件、思维沉淀与报告会保留。",
+        "Before deletion, AI refines the project AGENTS.md (creating one from the project if missing, or compressing and refining an existing one for better AI performance), then automatically removes the bot along with its configuration, chat history and bindings; project files, memories and reports are kept.",
+    ),
+    (
+        "销毁前会用 AI 优化项目 AGENTS.md（不存在则按项目新建，存在则压缩精炼以提升 AI 处理性能），随后自动删除该机器人及其配置、对话与绑定关系；项目文件、思维沉淀与报告会保留。轮数可在全局设置或单个机器人设置中调整，填 0 可关闭自动销毁。",
+        "Before deletion, AI refines the project AGENTS.md (creating one from the project if missing, or compressing and refining an existing one for better AI performance), then automatically removes the bot along with its configuration, chat history and bindings; project files, memories and reports are kept. The round limit can be adjusted in Global Settings or per bot; enter 0 to disable automatic deletion.",
+    ),
     ("错误", "Error"),
     ("错过补偿：{}（点击切换）", "Catch-up: {} (click to switch)"),
     (
         "队列中暂无未执行的消息",
         "No unexecuted messages in the queue",
+    ),
+    ("附件", "Attachments"),
+    (
+        "附件超过 64 MB 上限：{}",
+        "Attachment exceeds the 64 MB limit: {}",
     ),
     ("附加 Skill（{}）", "Extra Skills ({})"),
     ("隐藏 Dock 图标", "Hide Dock Icon"),
@@ -2747,6 +2893,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("额外参数", "Extra Arguments"),
     ("黎明曙光", "Dawnlight"),
     ("默认", "Default"),
+    (
+        "默认 {} 轮；填 0 表示关闭自动销毁。机器人每完成一次任务计 1 轮（含完成、失败与取消），达到上限后先优化项目 AGENTS.md 再自动销毁。",
+        "Default {} rounds; enter 0 to disable automatic deletion. Each completed task counts as one round (including success, failure and cancellation); at the limit, the project AGENTS.md is refined before the bot is automatically deleted.",
+    ),
     (
         "默认命令：{} · 已检测到 {}",
         "Default command: {} · detected {}",
@@ -2790,8 +2940,8 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("（这个记忆文件是空的）", "(this memory file is empty)"),
     (
-        "（远程机器人仅显示内置目录）",
-        "(remote bots only show the built-in catalogue)",
+        "（远程机器人不探测本地 CLI 模型）",
+        "(remote bots do not probe local CLI models)",
     ),
     ("＋ 保存为模板", "+ Save as Template"),
     ("＋ 保存声明", "+ Save Spec"),

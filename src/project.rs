@@ -854,47 +854,6 @@ fn missing_text_note(kind: ChangeKind) -> String {
     }
 }
 
-/// 计算单条改动相对基线的 diff。
-/// Computes the diff of one change against the baseline.
-pub fn change_diff(root: &Path, baseline: &Baseline, change: &FileChange) -> FileDiff {
-    let abs = root.join(&change.path);
-    let name = change.path.rsplit('/').next().unwrap_or(&change.path);
-    match change.kind {
-        ChangeKind::Added => match read_text_capped(&abs, name) {
-            Some(new_text) => diff_texts("", &new_text, MAX_DIFF_LINES),
-            None => FileDiff {
-                note: Some(missing_text_note(ChangeKind::Added)),
-                ..Default::default()
-            },
-        },
-        ChangeKind::Deleted => match baseline
-            .files
-            .get(&change.path)
-            .and_then(|f| f.text.as_deref())
-        {
-            Some(old_text) => diff_texts(old_text, "", MAX_DIFF_LINES),
-            None => FileDiff {
-                note: Some(missing_text_note(ChangeKind::Deleted)),
-                ..Default::default()
-            },
-        },
-        ChangeKind::Modified => {
-            let old_text = baseline
-                .files
-                .get(&change.path)
-                .and_then(|f| f.text.as_deref());
-            let new_text = read_text_capped(&abs, name);
-            match (old_text, new_text) {
-                (Some(old_text), Some(new_text)) => diff_texts(old_text, &new_text, MAX_DIFF_LINES),
-                _ => FileDiff {
-                    note: Some(missing_text_note(ChangeKind::Modified)),
-                    ..Default::default()
-                },
-            }
-        }
-    }
-}
-
 /// 计算任意文件相对任务基线的视图；文件未变时 `kind` 为 `None`。
 /// Computes the current view of any file relative to the task baseline; `kind` is `None` when unchanged.
 pub fn file_view(root: &Path, baseline: &Baseline, path: &str) -> DisplayDiff {

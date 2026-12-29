@@ -170,16 +170,6 @@ fn format_transcript(messages: &[TranscriptMessage]) -> String {
     out.trim().to_string()
 }
 
-/// 生成发给机器人 CLI 的 Skill 精炼提示词。
-/// Prompt sent to the bot's CLI to distill the whole conversation into a skill.
-pub fn build_distill_prompt(
-    bot_name: &str,
-    provider: Provider,
-    messages: &[TranscriptMessage],
-) -> String {
-    build_distill_prompt_inner(bot_name, provider, messages, messages.len())
-}
-
 /// 省 token 版凝练提示词：本地先保留起始主题与最近对话，再按字符预算裁剪。
 /// Budgeted distillation prompt: locally keeps the opening topic and recent turns within a char cap.
 pub fn build_distill_prompt_budgeted(
@@ -765,12 +755,6 @@ pub fn make_skill(
     };
     sanitize_skill(&mut skill);
     skill
-}
-
-/// 为全部启用 Skill 生成注入到运行中的指令块（没有则 `None`）。
-/// Instruction block injected into runs for all enabled skills, if any.
-pub fn instruction_block(skills: &[Skill]) -> Option<String> {
-    render_instruction_block(skills.iter().filter(|skill| skill.enabled))
 }
 
 /// 为当前对话勾选且启用的 Skill 生成指令块。

@@ -104,15 +104,14 @@ pub fn render_entry(entry: &ContextEntry) -> String {
     )
 }
 
-/// 按唯一锚点把尾部文本拆成条目原文列表，跳过内嵌的标题文本。
-/// Splits a tail chunk into raw entry chunks by the unique anchor, ignoring embedded headings.
-fn split_entries(text: &str) -> Vec<String> {
+/// 按唯一锚点把尾部文本拆成条目原文切片（借用尾部字符串，不复制正文），跳过内嵌的标题文本。
+/// Splits a tail chunk into borrowed raw entry slices by the unique anchor, ignoring embedded headings.
+fn split_entries(text: &str) -> Vec<&str> {
     let mut parts = text.split(ENTRY_MARKER);
     let _header = parts.next().unwrap_or_default();
     parts
         .map(str::trim)
         .filter(|part| part.starts_with(ENTRY_PREFIX))
-        .map(str::to_string)
         .collect()
 }
 
@@ -194,19 +193,25 @@ pub fn recent_context_block(root: &Path, group_name: &str) -> Result<String, Str
     for raw in entries.iter().rev() {
         // Demote line-leading `## [` headings so embedded headings never look like
         // top-level entries once this injected block enters a later memory record.
-        let demoted = raw
-            .lines()
-            .map(|line| match line.strip_prefix(ENTRY_PREFIX) {
-                Some(rest) => format!("### [{rest}"),
-                None => line.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut demoted = String::with_capacity(raw.len() + 16);
+        for (index, line) in raw.lines().enumerate() {
+            if index > 0 {
+                demoted.push('\n');
+            }
+            match line.strip_prefix(ENTRY_PREFIX) {
+                Some(rest) => {
+                    demoted.push_str("### [");
+                    demoted.push_str(rest);
+                }
+                None => demoted.push_str(line),
+            }
+        }
         let clipped = config::clip_chars(&demoted, MAX_ENTRY_CHARS);
-        if used + clipped.chars().count() > MAX_CONTEXT_CHARS && !chosen.is_empty() {
+        let chars = clipped.chars().count();
+        if used + chars > MAX_CONTEXT_CHARS && !chosen.is_empty() {
             break;
         }
-        used += clipped.chars().count();
+        used += chars;
         chosen.push(clipped);
         if chosen.len() >= MAX_RECENT_ENTRIES {
             break;

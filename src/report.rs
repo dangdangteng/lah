@@ -446,6 +446,11 @@ fn find_date_in_name(name: &str) -> Option<Date> {
     }
     for start in 0..=bytes.len() - 10 {
         let end = start + 10;
+        // 按字节扫描时起点 / 终点可能落在多字节字符（如中文「号」「助手」）中间；
+        // 只接受字符边界，避免切片 panic（release 下 panic=abort 会直接退出应用）。
+        if !name.is_char_boundary(start) || !name.is_char_boundary(end) {
+            continue;
+        }
         let prev_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
         let next_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
         if prev_ok
@@ -889,6 +894,61 @@ mod tests {
             .find(|item| item.key == "机器人A/20261225/a.md")
             .unwrap();
         assert_eq!(dated.date, Date::new(2026, 12, 25).unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 校验多字节中文文件名（如「测试 1 号_2026-12-28_17-47-27.md」）不会因按字节切片越界 panic，
+    /// 并且仍能正确解析其中的日期。
+    /// Verifies multibyte Chinese file names such as 测试 1 号_2026-12-28_17-47-27.md
+    /// never panic on byte slicing and still yield the embedded date.
+    #[test]
+    fn find_date_in_multibyte_names() {
+        let date = Date::new(2026, 12, 28).unwrap();
+        assert_eq!(
+            find_date_in_name("测试 1 号_2026-12-28_17-47-27.md"),
+            Some(date)
+        );
+        assert_eq!(
+            find_date_in_name("小国_2026-12-29_11-44-25.md"),
+            Some(Date::new(2026, 12, 29).unwrap())
+        );
+        assert_eq!(
+            find_date_in_name("Pi 助手_2026-12-29_13-46-29.md"),
+            Some(Date::new(2026, 12, 29).unwrap())
+        );
+        assert_eq!(find_date_in_name("纯中文文件名没有日期.md"), None);
+        assert_eq!(find_date_in_name("号号号号号号号"), None);
+        assert_eq!(find_date_in_name("1234567890号"), None);
+        assert_eq!(find_date_in_name("a号2026-12-28号.md"), Some(date));
+    }
+
+    /// 校验包含多字节文件名的候选扫描不会 panic，且日期仍从路径中读取。
+    /// Verifies scanning candidates with multibyte names does not panic and still reads dates.
+    #[test]
+    fn candidates_with_multibyte_names_do_not_panic() {
+        let root =
+            std::env::temp_dir().join(format!("isme-report-multibyte-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("测试 1 号/20261228")).unwrap();
+        fs::create_dir_all(root.join("Pi 助手")).unwrap();
+        fs::write(
+            root.join("测试 1 号/20261228/测试 1 号_2026-12-28_17-47-27.md"),
+            "x",
+        )
+        .unwrap();
+        fs::write(root.join("Pi 助手/助手记录_2026-12-29.md"), "x").unwrap();
+        let list = collect_memory_candidates(&root);
+        assert_eq!(list.len(), 2);
+        let first = list
+            .iter()
+            .find(|item| item.key.contains("测试 1 号"))
+            .unwrap();
+        assert_eq!(first.date, Date::new(2026, 12, 28).unwrap());
+        let second = list
+            .iter()
+            .find(|item| item.key.contains("Pi 助手"))
+            .unwrap();
+        assert_eq!(second.date, Date::new(2026, 12, 29).unwrap());
         let _ = fs::remove_dir_all(&root);
     }
 
