@@ -138,8 +138,8 @@ pub fn run() -> i32 {
     test_thinking_panel_toggle(&mut h);
     println!("== group transcript parsing ==");
     test_group_transcript_parsing(&mut h);
-    println!("== Me name, tags & bot push decision ==");
-    test_me_role_name_tags_and_push(&mut h);
+    println!("== Me name & webhook settings ==");
+    test_me_role_name_and_webhook(&mut h);
     println!("== Me inbound webhook ==");
     test_me_inbound_webhook(&mut h);
     println!("== Me execution queue & w/r bot counts ==");
@@ -597,15 +597,15 @@ fn test_config(h: &mut Harness) {
     h.check_eq(dir_mode.ok(), Some(0o700), "config dir mode 0700");
     let file_mode = fs::metadata(dir.join("bots.json")).map(|m| m.permissions().mode() & 0o777);
     h.check_eq(file_mode.ok(), Some(0o600), "bots.json mode 0600");
-    let (loaded, warning) = config::load_or_init(&dir);
-    h.check(warning.is_none(), "load_or_init has no warning");
+    let (loaded, warning) = config::load_or_migrate(&dir, None);
+    h.check(warning.is_none(), "load_or_migrate has no warning");
     h.check_eq(loaded, file, "config roundtrip equality");
 
     // Invalid JSON must not be overwritten.
     let bad_dir = h.root.join("config-bad");
     fs::create_dir_all(&bad_dir).unwrap();
     fs::write(bad_dir.join("bots.json"), "{ this is not json").unwrap();
-    let (fallback, warning) = config::load_or_init(&bad_dir);
+    let (fallback, warning) = config::load_or_migrate(&bad_dir, None);
     h.check(warning.is_some(), "invalid config yields warning");
     h.check_eq(
         fallback.bots.len(),
@@ -621,11 +621,11 @@ fn test_config(h: &mut Harness) {
 
     // Missing file is created on first load, with no pre-created bots.
     let fresh_dir = h.root.join("config-fresh");
-    let (fresh, warning) = config::load_or_init(&fresh_dir);
-    h.check(warning.is_none(), "fresh load_or_init no warning");
+    let (fresh, warning) = config::load_or_migrate(&fresh_dir, None);
+    h.check(warning.is_none(), "fresh load_or_migrate no warning");
     h.check(
         fresh_dir.join("bots.json").is_file(),
-        "fresh load_or_init writes bots.json",
+        "fresh load_or_migrate writes bots.json",
     );
     h.check_eq(fresh.bots.len(), 0, "fresh defaults have no bots");
     let fresh_text = fs::read_to_string(fresh_dir.join("bots.json")).unwrap();
@@ -4745,9 +4745,6 @@ fn test_harness_modules(h: &mut Harness) {
     // 路径与权限 / Paths and private permissions
     h.check(
         tasks::tasks_path().is_ok_and(|p| p == cfg.join("tasks.json"))
-            && trigger::schedules_path().is_ok_and(|p| p == cfg.join("schedules.json"))
-            && checkpoint::checkpoints_path().is_ok_and(|p| p == cfg.join("checkpoints.json"))
-            && custom_cli::custom_clis_path().is_ok_and(|p| p == cfg.join("custom_clis.json"))
             && ipc::socket_path().is_ok_and(|p| p == cfg.join("isme.sock")),
         "harness files follow the private config directory",
     );
@@ -4793,10 +4790,8 @@ fn test_harness_modules(h: &mut Harness) {
     h.check(
         manual.status == tasks::TaskStatus::Queued
             && manual.max_retries == tasks::MAX_RETRIES
-            && tasks::counts(&file).queued == 2
-            && tasks::queued_count_for_bot(&file, "bot-1") == 1
-            && tasks::next_queued_for_bot(&file, "bot-1").is_some_and(|t| t.id == manual.id),
-        "task enqueue caps retries and indexes queued tasks by bot",
+            && tasks::counts(&file).queued == 2,
+        "task enqueue caps retries and counts queued tasks",
     );
     let restored = tasks::pending_notify_jobs(&file);
     h.check(
@@ -5835,7 +5830,6 @@ fn test_reliability_and_experience(h: &mut Harness) {
         crate::group_task::CLAIM_REPLY,
         "写入群聊思维沉淀失败：{}",
         "删除群聊思维沉淀失败：{}",
-        "机器人名称「{}」已存在，请使用唯一名称",
     ];
     h.check(
         required.iter().all(|key| unique.contains(key)),
@@ -6138,6 +6132,50 @@ fn test_rainbow_realm_theme(h: &mut Harness) {
             .all(|key| keys.contains(key)),
         "rainbow realm strings are localized in English",
     );
+    // 群聊框大小三档：ui.json 往返、缺省 / 未知值回落标准，选中底色取主题 accent_soft 而非纯白 surface。
+    let group_box_ui = h.root.join("group-box-ui");
+    fs::create_dir_all(&group_box_ui).unwrap();
+    let prefs = config::UiFile {
+        theme: config::Theme::Rainbow,
+        group_box_size: "relaxed".to_string(),
+        ..Default::default()
+    };
+    config::save_ui(&group_box_ui, &prefs).expect("save group box ui.json");
+    let loaded = config::load_ui(&group_box_ui);
+    let legacy_ui = h.root.join("group-box-legacy");
+    fs::create_dir_all(&legacy_ui).unwrap();
+    fs::write(
+        legacy_ui.join("ui.json"),
+        r#"{"version":1,"theme":"rainbow","lang":"zh"}"#,
+    )
+    .unwrap();
+    let compact = crate::group_box_metrics("compact");
+    let standard = crate::group_box_metrics("standard");
+    let relaxed = crate::group_box_metrics("relaxed");
+    h.check(
+        loaded.group_box_size == "relaxed"
+            && config::load_ui(&legacy_ui).group_box_size == config::DEFAULT_GROUP_BOX_SIZE
+            && config::normalize_group_box_size("compact") == "compact"
+            && config::normalize_group_box_size("huge") == "standard"
+            && config::UiFile::default().group_box_size == "standard"
+            && compact.pad_y < standard.pad_y
+            && standard.pad_y < relaxed.pad_y
+            && compact.font < standard.font
+            && standard.font < relaxed.font,
+        "group box size presets persist in ui.json and fall back to standard",
+    );
+    h.check(
+        [dawn, warp, rainbow]
+            .iter()
+            .all(|p| p.accent_soft != p.surface && p.accent_soft != 0xFFFFFF),
+        "selected group background follows each theme accent instead of pure white",
+    );
+    h.check(
+        ["群聊框大小", "紧凑", "标准", "宽松"]
+            .iter()
+            .all(|key| keys.contains(key)),
+        "group box size strings are localized in English",
+    );
 }
 
 /// 校验机器人聊天群的广播、@派活、空闲抢单与完成回复基础设施。
@@ -6177,6 +6215,16 @@ fn test_group_task_dispatch(h: &mut Harness) {
         "第一行 第二行…".to_string(),
         "group completion summary compresses whitespace and clips safely",
     );
+    let long_answer = format!("第一段\n\n- 列表项 A\n- 列表项 B\n{}", "长内容".repeat(120));
+    let full_reply = group_task::completion_reply(true, &long_answer);
+    let empty_reply = group_task::completion_reply(false, "   ");
+    h.check(
+        full_reply.starts_with("执行完毕 · 第一段\n\n- 列表项 A\n- 列表项 B")
+            && full_reply.contains(&"长内容".repeat(120))
+            && full_reply.chars().count() > group_task::DONE_SUMMARY_CHARS + 200
+            && empty_reply == crate::i18n::t("执行失败"),
+        "group completion reply preserves the full multi-line answer instead of a short summary",
+    );
 
     let idle = vec![
         Claimant {
@@ -6196,17 +6244,17 @@ fn test_group_task_dispatch(h: &mut Harness) {
         },
     ];
     h.check_eq(
-        group_task::pick_claimant(&idle, "", 0),
+        group_task::pick_claimant_excluding(&idle, "", 0, ""),
         Some(1),
         "busy group bots never claim broadcast tasks",
     );
     h.check_eq(
-        group_task::pick_claimant(&idle, "b1", 0),
+        group_task::pick_claimant_excluding(&idle, "b1", 0, ""),
         None,
         "directed task never waits for a busy target",
     );
     h.check_eq(
-        group_task::pick_claimant(&idle, "b3", 0),
+        group_task::pick_claimant_excluding(&idle, "b3", 0, ""),
         Some(2),
         "directed task claims only the named idle bot",
     );
@@ -6216,7 +6264,7 @@ fn test_group_task_dispatch(h: &mut Harness) {
         busy: true,
     }];
     h.check_eq(
-        group_task::pick_claimant(&all_busy, "", 0),
+        group_task::pick_claimant_excluding(&all_busy, "", 0, ""),
         None,
         "queue waits when every group member is busy",
     );
@@ -6238,7 +6286,7 @@ fn test_group_task_dispatch(h: &mut Harness) {
         },
     ];
     let winners: Vec<Option<usize>> = (0..3)
-        .map(|cursor| group_task::pick_claimant(&all_idle, "", cursor))
+        .map(|cursor| group_task::pick_claimant_excluding(&all_idle, "", cursor, ""))
         .collect();
     h.check(
         winners == vec![Some(0), Some(1), Some(2)],
@@ -6322,11 +6370,6 @@ fn test_group_task_dispatch(h: &mut Harness) {
             && forwarded.exclude_bot_id == "b1",
         "group task enqueue records broadcast, directed and bot-to-Me forwarded tasks",
     );
-    h.check_eq(
-        group_task::group_counts(&file, "g1"),
-        (3, 0),
-        "group_counts reports queued and running tasks per group",
-    );
     group_task::save(&dir, &file).expect("save group tasks");
     let loaded = group_task::load(&dir);
     h.check(
@@ -6408,7 +6451,6 @@ fn test_group_task_dispatch(h: &mut Harness) {
         [
             "派活",
             "群任务",
-            "群任务空闲",
             "执行完毕",
             "执行完毕 · {}",
             "执行失败 · {}",
@@ -6418,7 +6460,6 @@ fn test_group_task_dispatch(h: &mut Harness) {
             "群任务触发（来自「{}」）",
             "群聊",
             "群成员",
-            "刷新群聊记录",
             "在外部打开群聊记录",
             "群里还没有消息，发一条试试；@机器人名 可定向派活。",
             "Enter 发送到群里 · 空闲机器人竞争接单，执行完毕后在群里回复；@机器人名 可定向派活",
@@ -6427,7 +6468,6 @@ fn test_group_task_dispatch(h: &mut Harness) {
             "写入群聊思维沉淀失败：{}",
             "定位群聊思维沉淀目录失败：{}",
             "删除群聊思维沉淀失败：{}",
-            "机器人名称「{}」已存在，请使用唯一名称",
         ]
         .iter()
         .all(|key| keys.contains(key)),
@@ -6690,7 +6730,6 @@ fn test_me_roles_and_forwarding(h: &mut Harness) {
                 id: "me-ghost".to_string(),
                 group_id: "ghost".to_string(),
                 name: config::ME_ROLE_NAME.to_string(),
-                tags: Vec::new(),
                 webhook_enabled: false,
                 webhook_url: String::new(),
                 inbound_enabled: false,
@@ -6845,7 +6884,6 @@ fn test_me_roles_and_forwarding(h: &mut Harness) {
             "支持 Webhook",
             "不支持 Webhook",
             "设置「{}」",
-            "关注标签",
             "Webhook 地址",
             "已保存「我」的设置。",
         ]
@@ -6908,30 +6946,80 @@ fn test_group_transcript_parsing(h: &mut Harness) {
             && messages[1].2 == "收到",
         "Markdown headings inside a forwarded me message stay in one bubble",
     );
+    let group = config::Group {
+        id: "g-search".into(),
+        name: "研发群".into(),
+        created_at: 1,
+        memory_rounds: config::DEFAULT_GROUP_MEMORY_ROUNDS,
+        memory_interval_secs: config::DEFAULT_GROUP_MEMORY_INTERVAL_SECS,
+    };
+    let view = crate::GroupChatView {
+        group_id: group.id.clone(),
+        group_name: group.name.clone(),
+        path: None,
+        text: String::new(),
+        messages: vec![
+            (
+                "2026-12-28 11:40:39".into(),
+                config::ME_ROLE_NAME.into(),
+                "今晚发布新版本".into(),
+            ),
+            ("2026-12-28 11:40:40".into(), "小国".into(), "收到".into()),
+        ],
+        stamp: None,
+        truncated: false,
+        error: None,
+    };
+    let hits = crate::LightAgent::collect_search_hits(
+        &[],
+        &[],
+        std::slice::from_ref(&group),
+        Some(&view),
+        &[],
+        &crate::tasks::TasksFile::default(),
+        "发布",
+    );
+    h.check(
+        hits.len() == 1
+            && hits[0].section == crate::i18n::t("群聊")
+            && hits[0].title == "研发群 · 我"
+            && hits[0].target == "group:g-search"
+            && hits[0].detail.contains("发布"),
+        "global search finds matching group chat messages and targets the group chat",
+    );
+    let name_hits = crate::LightAgent::collect_search_hits(
+        &[],
+        &[],
+        std::slice::from_ref(&group),
+        Some(&view),
+        &[],
+        &crate::tasks::TasksFile::default(),
+        "研发",
+    );
+    h.check(
+        name_hits.len() == 1
+            && name_hits[0].title == "研发群"
+            && name_hits[0].target == "group:g-search",
+        "global search matches a group chat by its name",
+    );
+    h.check(
+        crate::group_chat_gap_to_bottom(-300.0, 300.0) == 0.0
+            && crate::group_chat_gap_to_bottom(-120.0, 300.0) == 180.0
+            && crate::group_chat_gap_to_bottom(0.0, 0.0) == 0.0
+            && crate::group_chat_gap_to_bottom(-60.0, 300.0) > crate::GROUP_CHAT_BOTTOM_TOLERANCE,
+        "group chat gap helper detects scrolling away from the latest message",
+    );
 }
 
-/// 校验「我」的改名、标签清洗与机器人按标签点名推送的判断逻辑。
-/// Checks custom "Me" name, tag cleaning and bot push-decision helpers.
-fn test_me_role_name_tags_and_push(h: &mut Harness) {
+/// 校验「我」的改名与 Webhook 配置迁移、旧标签字段忽略与弹窗文案英文覆盖。
+/// Checks custom "Me" name and webhook persistence, legacy tag field tolerance and modal localisation.
+fn test_me_role_name_and_webhook(h: &mut Harness) {
     h.check(
         config::clean_me_role_name("  @老王\n") == "老王"
             && config::clean_me_role_name("   ") == config::ME_ROLE_NAME
             && config::clean_me_role_name(&"甲".repeat(80)).chars().count()
                 == config::MAX_ME_ROLE_NAME_CHARS,
         "Me display name is cleaned, bounded and falls back to 我",
-    );
-    let tags = config::clean_me_tags(
-        " #构建 ， 发布、告警|构建\n 发布 , 监控, 部署, 安全, 测试, 性能, 额外",
-    );
-    h.check(
-        tags.len() == config::MAX_ME_TAGS
-            && tags[0] == "构建"
-            && tags[1] == "发布"
-            && tags[2] == "告警"
-            && tags
-                .iter()
-                .all(|tag| tag.chars().count() <= config::MAX_ME_TAG_CHARS),
-        "Me tags split on common separators, deduplicate and respect the cap",
     );
     let dir = h.root.join("me-settings");
     let group = config::Group {
@@ -6943,7 +7031,6 @@ fn test_me_role_name_tags_and_push(h: &mut Harness) {
     };
     let mut role = config::make_me_role(&group.id);
     role.name = "老王".into();
-    role.tags = tags.clone();
     role.webhook_enabled = true;
     role.webhook_url = "https://example.com/hook".into();
     let file = config::BotsFile {
@@ -6960,48 +7047,34 @@ fn test_me_role_name_tags_and_push(h: &mut Harness) {
     h.check(
         loaded.version == config::CONFIG_VERSION
             && restored.name == "老王"
-            && restored.tags == tags
             && restored.webhook_enabled
             && restored.webhook_url == "https://example.com/hook",
-        "custom Me name, tags and webhook survive config migration and reload",
+        "custom Me name and webhook survive config migration and reload",
     );
-    let directive = config::me_role_directive(restored);
+    // 旧版曾保存 tags 字段；读取时应兼容忽略且不影响改名与 Webhook。
+    let legacy_dir = h.root.join("me-legacy-tags");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy = r#"{"version":17,"bots":[],"groups":[{"id":"grp-1","name":"研发群","created_at":1}],"me_roles":[{"id":"me-grp-1","group_id":"grp-1","name":"老王","tags":["构建"],"webhook_enabled":true,"webhook_url":"https://example.com/hook","inbound_enabled":false,"inbound_token":"abcdefghijklmnop"}],"notify_rules":[],"selected":0}"#;
+    fs::write(legacy_dir.join("bots.json"), legacy).unwrap();
+    let (migrated, warning) = config::load_or_migrate(&legacy_dir, None);
+    let migrated_role = config::me_role_for_group(&migrated.me_roles, &group.id).unwrap();
     h.check(
-        directive.contains("老王")
-            && directive.contains("构建")
-            && directive.contains("告警")
-            && directive.contains("@我")
-            && directive.contains("推送给我"),
-        "Me directive injects identity, tags and explicit push instructions",
-    );
-    h.check(
-        config::me_push_requested(restored, "构建通过，@老王 请查收")
-            && config::me_push_requested(restored, "发布完成，推送给我")
-            && config::me_push_requested(restored, "告警已触发，转发给老王")
-            && !config::me_push_requested(restored, "构建通过，无需推送给老王")
-            && !config::me_push_requested(restored, "不要 @我")
-            && !config::me_push_requested(restored, "一切正常，暂不通知任何人"),
-        "bot push decision matches @/verb mentions and respects negation",
-    );
-    let mark = config::me_push_chain_mark(&restored.id);
-    h.check(
-        config::me_push_chain_count(&["rule-a".to_string(), mark.clone()]) == 1
-            && config::me_push_chain_count(&["rule-a".to_string()]) == 0
-            && mark == format!("@me:{}", restored.id),
-        "Me push chain marks are counted to bound repeated push triggers",
+        warning.is_none() && migrated_role.name == "老王" && migrated_role.webhook_enabled,
+        "legacy Me tags field is ignored without breaking the role",
     );
     let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
     h.check(
         [
             "设置「{}」",
-            "关注标签",
             "Webhook 地址",
             "保存设置",
             "已保存「我」的设置。",
         ]
         .iter()
-        .all(|key| keys.contains(key)),
-        "Me settings modal strings are localized in English",
+        .all(|key| keys.contains(key))
+            && !keys.contains("关注标签")
+            && !keys.contains("推送给我"),
+        "Me settings modal strings are localized in English and obsolete tag copy is removed",
     );
 }
 
@@ -7062,7 +7135,7 @@ fn test_me_inbound_webhook(h: &mut Harness) {
     };
     legacy.me_roles[0].inbound_enabled = true;
     config::save_to(&dir, &legacy).expect("save legacy v14 config");
-    let (migrated, warning) = config::load_or_init(&dir);
+    let (migrated, warning) = config::load_or_migrate(&dir, None);
     let restored = config::me_role_for_group(&migrated.me_roles, &group.id);
     h.check(
         warning.is_none()
@@ -7218,11 +7291,13 @@ fn test_me_inbound_webhook(h: &mut Harness) {
 /// 自检群内机器人 w/r 状态统计与每个「我」独立的 1000 容量执行队列。
 /// Checks group bot w/r counts and per-"Me" bounded guaranteed execution queues.
 fn test_me_execution_queue_and_bot_counts(h: &mut Harness) {
+    let counts = crate::group_task::group_bot_counts(
+        ["g1", "g2"],
+        [("g1", false), ("g1", true), ("g2", false), ("gx", true)],
+    );
     h.check(
-        crate::group_task::bot_state_counts([false, true, false, true]) == (2, 2)
-            && crate::group_task::bot_state_counts([]) == (0, 0)
-            && crate::group_task::bot_state_counts([true]) == (0, 1),
-        "group bot w/r counts derive from ready vs executing bot states",
+        counts.get("g1") == Some(&(1, 1)) && counts.get("g2") == Some(&(1, 0)) && counts.len() == 2,
+        "group bot w/r counts derive from ready vs executing bot states per group",
     );
     let dir = h.root.join("me-queues");
     fs::create_dir_all(&dir).unwrap();
@@ -7268,7 +7343,8 @@ fn test_me_execution_queue_and_bot_counts(h: &mut Harness) {
         "Me queues are isolated per identity",
     );
     let first_id = file.items[0].id.clone();
-    crate::group_task::mark_me_item_dispatched(&mut file, &first_id, "gt-001");
+    file.items[0].linked_group_task_id = "gt-001".to_string();
+    file.items[0].dispatched_at = Some(crate::tasks::unix_now());
     h.check(
         crate::group_task::me_item_by_group_task(&file, "gt-001")
             .is_some_and(|item| item.id == first_id && item.dispatched_at.is_some()),
@@ -7283,7 +7359,8 @@ fn test_me_execution_queue_and_bot_counts(h: &mut Harness) {
             && crate::group_task::me_retry_backoff_secs(99) == 60,
         "failed dispatch returns to pending with bounded backoff for guaranteed retry",
     );
-    crate::group_task::mark_me_item_dispatched(&mut file, &first_id, "gt-002");
+    file.items[0].linked_group_task_id = "gt-002".to_string();
+    file.items[0].dispatched_at = Some(crate::tasks::unix_now());
     crate::group_task::complete_me_item_for_group_task(&mut file, "gt-002");
     h.check(
         crate::group_task::pending_for_role(&file, "me-alpha").len()
@@ -7352,7 +7429,7 @@ fn test_group_memory_periodic_read(h: &mut Harness) {
         selected: 0,
     };
     config::save_to(&dir, &file).unwrap();
-    let (loaded, warning) = config::load_or_init(&dir);
+    let (loaded, warning) = config::load_or_migrate(&dir, None);
     let upgraded = loaded
         .groups
         .first()
@@ -7370,7 +7447,7 @@ fn test_group_memory_periodic_read(h: &mut Harness) {
     file.groups[0].memory_rounds = 4;
     file.groups[0].memory_interval_secs = 120;
     config::save_to(&dir, &file).unwrap();
-    let (custom, _) = config::load_or_init(&dir);
+    let (custom, _) = config::load_or_migrate(&dir, None);
     h.check(
         custom
             .groups

@@ -621,7 +621,7 @@ const THINKING_OPEN_BY_DEFAULT: bool = false;
 const WORKSPACE_POLL_MS: u64 = 700;
 /// 群聊机器人就绪/执行状态（w/r）与「我」执行队列的轮询间隔。
 /// Poll interval for group bot w/r status counts and "Me" execution queues.
-const GROUP_STATUS_POLL_MS: u64 = 500;
+const GROUP_STATUS_POLL_MS: u64 = 200;
 
 actions!(
     isme,
@@ -1436,8 +1436,31 @@ struct GroupChatView {
     group_name: String,
     path: Option<PathBuf>,
     text: String,
+    /// 解析后的消息列表缓存，避免每次重绘都重新解析整份 Markdown。
+    messages: Vec<(String, String, String)>,
+    /// 记录文件指纹（修改时间纳秒 + 字节长度），供 200ms 轮询跳过未变化文件的读取。
+    stamp: Option<(u128, u64)>,
     truncated: bool,
     error: Option<String>,
+}
+
+/// 判定群聊视口离开底部的容差（像素）。
+/// Distance tolerance for treating the group transcript as pinned to the bottom.
+const GROUP_CHAT_BOTTOM_TOLERANCE: f32 = 2.0;
+
+/// 计算群聊视口距离底部的像素差（贴底时为 0）。
+/// Returns how far the group transcript viewport is above the bottom (0 when pinned).
+fn group_chat_gap_to_bottom(offset_y: f32, max_y: f32) -> f32 {
+    // 贴底时 offset_y == -max_y；向上滚动后 offset_y 变大，与最大偏移之差即离底像素。
+    (offset_y + max_y).max(0.0)
+}
+
+/// 读取群聊记录文件的轻量指纹（修改时间纳秒 + 字节长度），用于轮询去重。
+/// Lightweight metadata stamp (mtime nanos + byte length) used to skip unchanged transcript reads.
+fn transcript_file_stamp(path: &Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((modified.as_nanos(), meta.len()))
 }
 
 /// Cached preview of one file opened in the 思维沉淀 browser.
@@ -1531,6 +1554,142 @@ fn new_global_fields(cx: &mut Context<LightAgent>) -> GlobalFields {
         output_price_per_million: make_input(cx, "例如：15.0", ""),
         daily_cost_budget: make_input(cx, "0 表示不限制", ""),
     }
+}
+
+/// 侧栏群聊条目框尺寸参数：紧凑 / 标准 / 宽松三档。
+/// Sidebar group box metrics for the compact / standard / relaxed presets.
+#[derive(Clone, Copy)]
+struct GroupBoxMetrics {
+    pad_x: f32,
+    pad_y: f32,
+    gap: f32,
+    font: f32,
+    action: f32,
+    action_font: f32,
+    chip_px: f32,
+    chip_py: f32,
+    chip_font: f32,
+}
+
+/// 返回指定群聊框大小代码对应的尺寸参数（未知值按标准处理）。
+/// Returns the sidebar group box metrics for a size code (unknown values fall back to standard).
+fn group_box_metrics(size: &str) -> GroupBoxMetrics {
+    match config::normalize_group_box_size(size).as_str() {
+        "compact" => GroupBoxMetrics {
+            pad_x: 5.0,
+            pad_y: 4.0,
+            gap: 5.0,
+            font: 10.5,
+            action: 18.0,
+            action_font: 11.0,
+            chip_px: 5.0,
+            chip_py: 1.0,
+            chip_font: 9.0,
+        },
+        "relaxed" => GroupBoxMetrics {
+            pad_x: 10.0,
+            pad_y: 10.0,
+            gap: 8.0,
+            font: 12.5,
+            action: 24.0,
+            action_font: 13.0,
+            chip_px: 8.0,
+            chip_py: 4.0,
+            chip_font: 10.5,
+        },
+        _ => GroupBoxMetrics {
+            pad_x: 6.0,
+            pad_y: 6.0,
+            gap: 6.0,
+            font: 11.5,
+            action: 20.0,
+            action_font: 12.0,
+            chip_px: 6.0,
+            chip_py: 2.0,
+            chip_font: 9.5,
+        },
+    }
+}
+
+/// 渲染设置页的群聊框大小选择行（紧凑 / 标准 / 宽松，立即生效并写入 ui.json）。
+/// Group box size picker shown on the Settings page (compact / standard / relaxed; applies immediately and saves to ui.json).
+fn group_box_size_options_row(active_size: &str, cx: &mut Context<LightAgent>) -> Div {
+    let active = config::normalize_group_box_size(active_size);
+    let mut row = div().flex().items_center().gap(px(10.0));
+    for (value, id, title, subtitle) in [
+        (
+            "compact",
+            "group-box-compact",
+            i18n::t("紧凑"),
+            i18n::t("群聊框更紧凑，侧栏可容纳更多群聊"),
+        ),
+        (
+            "standard",
+            "group-box-standard",
+            i18n::t("标准"),
+            i18n::t("默认群聊框大小"),
+        ),
+        (
+            "relaxed",
+            "group-box-relaxed",
+            i18n::t("宽松"),
+            i18n::t("群聊框更大，点击区域更舒适"),
+        ),
+    ] {
+        let selected = active == value;
+        let option_card = div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .flex_1()
+            .min_w_0()
+            .px(px(14.0))
+            .py(px(10.0))
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(if selected { pal().accent } else { pal().line }))
+            .bg(rgb(if selected {
+                pal().ok_soft
+            } else {
+                pal().surface
+            }))
+            .cursor_pointer()
+            .hover(|style| style.border_color(rgb(pal().accent)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                this.choose_group_box_size(value, cx)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if selected { pal().accent } else { pal().ink }))
+                            .child(title),
+                    )
+                    .when(selected, |card| {
+                        card.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(pal().accent))
+                                .child(i18n::t("当前使用")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .line_height(px(16.0))
+                    .text_color(rgb(pal().muted))
+                    .child(subtitle),
+            );
+        row = row.child(option_card);
+    }
+    row
 }
 
 /// 渲染设置页的主题选择行。
@@ -1921,8 +2080,6 @@ struct LightAgent {
     me_role_settings_open: bool,
     /// Display name input for the currently open group's "Me".
     me_name_input: Entity<TextInput>,
-    /// Tag input for the currently open group's "Me" (comma-separated).
-    me_tags_input: Entity<TextInput>,
     /// Webhook URL input for the currently open group's "Me".
     me_webhook_url_input: Entity<TextInput>,
     /// Group name input on the create page.
@@ -1934,6 +2091,15 @@ struct LightAgent {
     /// Rendered Markdown transcript of the currently open group chat.
     group_chat_view: Option<GroupChatView>,
     group_chat_scroll: ScrollHandle,
+    /// 群聊是否自动跟随最新消息（贴底）。用户拖动滚动条 / 上滚后置为 false 并显示回到底部箭头。
+    /// Whether the group transcript follows the latest message; paused when the user scrolls away.
+    group_chat_follow: bool,
+    /// 是否刚请求过程序化滚底，等待 GPUI 下一帧应用后清除，避免误判为用户滚动。
+    /// Set after a programmatic scroll-to-bottom request until the next layout applies it.
+    group_chat_scroll_pending: bool,
+    /// 刚刚复制过的群聊消息键（群聊 id | 时间 | 发言人 | 字数），用于把按钮文案切换为「已复制」。
+    /// Key of the last copied group message, used to show the "Copied" state on that bubble.
+    group_chat_copied: Option<String>,
     create_group_error: Option<String>,
     create_group_notice: Option<String>,
     /// Configured notification edges (multi-node self-dialogue), persisted in bots.json.
@@ -1966,7 +2132,7 @@ struct LightAgent {
     me_queues: group_task::MeQueuesFile,
     /// Queue item id awaiting a second click before deletion.
     me_queue_delete_armed: Option<String>,
-    /// Cached 500ms poll of (ready "w", executing "r") bot counts per group.
+    /// Cached 200ms poll of (ready "w", executing "r") bot counts per group.
     group_status_counts: BTreeMap<String, (usize, usize)>,
     /// Round-robin cursor used when idle group members claim a broadcast task.
     group_claim_cursor: usize,
@@ -2019,6 +2185,9 @@ struct LightAgent {
     /// 设置页语言卡片中当前选中的草稿语言代码（点击“保存语言”后写入 ui.json）。
     /// Draft language code selected in the Settings language card (written to ui.json by “Save language”).
     ui_lang_draft: String,
+    /// 侧栏群聊条目框大小：`compact` / `standard` / `relaxed`，保存在本机 ui.json。
+    /// Sidebar group box size (`compact` / `standard` / `relaxed`), persisted in ui.json.
+    group_box_size: String,
     /// 设置: global defaults (default project directory + global env vars).
     global: config::GlobalFile,
     global_fields: GlobalFields,
@@ -2178,6 +2347,10 @@ struct LightAgent {
     thinking_copied: Option<String>,
     /// `(bot index, message index)` of the last user message copied to clipboard.
     user_copied: Option<(usize, usize)>,
+    /// `(bot index, message index)` of the last assistant reply copied to clipboard.
+    assistant_copied: Option<(usize, usize)>,
+    /// `(bot index, message index)` of the last assistant stderr / error log copied to clipboard.
+    assistant_log_copied: Option<(usize, usize)>,
     workspace: WorkspaceState,
     workspace_generation: u64,
     workspace_inflight: Option<u64>,
@@ -2403,6 +2576,7 @@ impl LightAgent {
         let ui_lang = ui_prefs.lang;
         let ui_lang_saved = ui_lang.clone();
         let ui_lang_draft = ui_lang.clone();
+        let group_box_size = ui_prefs.group_box_size;
         i18n::set_language(&ui_lang);
         let (file, mut config_warning) = match &dir {
             Ok(dir) => {
@@ -2500,9 +2674,8 @@ impl LightAgent {
         let workspace_name_input = make_input(cx, "新工作空间名称", "");
         let fields = new_settings_fields(cx);
         let global_fields = new_global_fields(cx);
-        let search_input = make_input(cx, "搜索对话、凝练精华、任务与思维沉淀…", "");
+        let search_input = make_input(cx, "搜索对话、群聊、凝练精华、任务与思维沉淀…", "");
         let me_name_input = make_input(cx, "我的显示名（默认「我」）", "");
-        let me_tags_input = make_input(cx, "关注标签，逗号分隔（如：构建、发布、告警）", "");
         let me_webhook_url_input = make_input(cx, "https://example.com/webhook（留空不发送）", "");
         let group_memory_rounds_input =
             make_input(cx, "单机器人累计多少轮对话读取一次，默认 15", "");
@@ -2511,7 +2684,6 @@ impl LightAgent {
         let mut subs: Vec<Subscription> = Vec::new();
         for input in [
             &me_name_input,
-            &me_tags_input,
             &me_webhook_url_input,
             &group_memory_rounds_input,
             &group_memory_secs_input,
@@ -2755,13 +2927,15 @@ impl LightAgent {
             me_roles,
             me_role_settings_open: false,
             me_name_input,
-            me_tags_input,
             me_webhook_url_input,
             group_name_input,
             create_group_target: None,
             group_delete_armed: None,
             group_chat_view: None,
             group_chat_scroll: ScrollHandle::new(),
+            group_chat_follow: true,
+            group_chat_scroll_pending: false,
+            group_chat_copied: None,
             create_group_error: None,
             create_group_notice: None,
             notify_rules,
@@ -2813,6 +2987,7 @@ impl LightAgent {
             ui_lang,
             ui_lang_saved,
             ui_lang_draft,
+            group_box_size,
             global,
             global_fields,
             global_scroll: ScrollHandle::new(),
@@ -2899,6 +3074,8 @@ impl LightAgent {
             thinking,
             thinking_copied: None,
             user_copied: None,
+            assistant_copied: None,
+            assistant_log_copied: None,
             workspace: WorkspaceState::default(),
             workspace_generation: 0,
             workspace_inflight: None,
@@ -3669,25 +3846,20 @@ impl LightAgent {
         }
     }
 
-    /// 统计每个群聊内就绪（w）与执行中（r）的机器人数，供 500ms 轮询缓存。
+    /// 统计每个群聊内就绪（w）与执行中（r）的机器人数，供 200ms 轮询缓存。
     /// Computes cached (ready, executing) bot counts for each group.
     fn compute_group_status_counts(&self) -> BTreeMap<String, (usize, usize)> {
-        let mut out = BTreeMap::new();
-        for group in &self.groups {
-            let counts = group_task::bot_state_counts(
-                self.bots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, bot)| bot.group_id == group.id)
-                    .map(|(index, _)| self.bot_busy(index)),
-            );
-            out.insert(group.id.clone(), counts);
-        }
-        out
+        group_task::group_bot_counts(
+            self.groups.iter().map(|group| group.id.as_str()),
+            self.bots
+                .iter()
+                .enumerate()
+                .map(|(index, bot)| (bot.group_id.as_str(), self.bot_busy(index))),
+        )
     }
 
-    /// 每 500ms 轮询一次群内机器人 w/r 状态与「我」的执行队列，确保未执行消息最终被派发。
-    /// Polls group bot w/r status every 500ms and pumps "Me" execution queues.
+    /// 每 200ms 轮询一次群内机器人 w/r 状态与「我」的执行队列，确保未执行消息最终被派发。
+    /// Polls group bot w/r status every 200ms and pumps "Me" execution queues.
     fn start_group_status_watch(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
@@ -4563,6 +4735,46 @@ impl LightAgent {
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.user_copied = Some((self.selected, index));
+        cx.notify();
+    }
+
+    /// 复制当前选中机器人的一条机器人回复（原文 Markdown）。
+    /// Copies one assistant reply (raw Markdown) of the selected bot to the clipboard.
+    fn copy_assistant_message(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.user_action(format!("复制机器人回复第 {} 条", index + 1));
+        let Some(text) = self
+            .histories
+            .get(self.selected)
+            .and_then(|history| history.get(index))
+            .map(|message| message.content.clone())
+        else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.assistant_copied = Some((self.selected, index));
+        cx.notify();
+    }
+
+    /// 复制一条机器人回复的错误日志（stderr）全文到剪贴板。
+    /// Copies the full stderr / error log of one assistant reply to the clipboard.
+    fn copy_assistant_log(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.user_action(format!("复制机器人错误日志第 {} 条", index + 1));
+        let Some(text) = self
+            .histories
+            .get(self.selected)
+            .and_then(|history| history.get(index))
+            .map(|message| message.log.clone())
+        else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.assistant_log_copied = Some((self.selected, index));
         cx.notify();
     }
 
@@ -5583,7 +5795,7 @@ impl LightAgent {
                         } else {
                             failure.clone().unwrap_or_default()
                         };
-                        self.finish_group_task_reply(&active_task_id, done, &detail, cx);
+                        self.finish_group_task_reply(&active_task_id, done, &detail);
                     } else if let Some(job) = self.group_tasks.tasks.iter_mut().find(|job| {
                         job.status == group_task::GroupTaskStatus::Claimed
                             && job.linked_task_id == active_task_id
@@ -5735,7 +5947,7 @@ impl LightAgent {
                         && job.linked_task_id == active_task_id
                 });
             if is_group_task {
-                self.finish_group_task_reply(&active_task_id, false, &answer, cx);
+                self.finish_group_task_reply(&active_task_id, false, &answer);
             } else {
                 self.record_group_chat(bot_index, &speaker, &answer);
             }
@@ -6070,6 +6282,8 @@ impl LightAgent {
             self.delete_armed = None;
             self.thinking_copied = None;
             self.user_copied = None;
+            self.assistant_copied = None;
+            self.assistant_log_copied = None;
             if changed {
                 self.load_composer_draft(window, cx);
             }
@@ -6093,6 +6307,8 @@ impl LightAgent {
         }
         self.reset_chat_skills(bot_index);
         self.user_copied = None;
+        self.assistant_copied = None;
+        self.assistant_log_copied = None;
         if let Some(bot) = self.bots.get(bot_index)
             && let Some(handle) = self.transcript_scrolls.get(&bot.id)
         {
@@ -6373,6 +6589,8 @@ impl LightAgent {
             handle.set_offset(point(px(0.0), px(0.0)));
         }
         self.user_copied = None;
+        self.assistant_copied = None;
+        self.assistant_log_copied = None;
         // Completion notices belong to the bot whose conversation was distilled;
         // never show them in another bot's composer after a switch.
         if self.selected == bot_index {
@@ -6803,6 +7021,8 @@ impl LightAgent {
     fn collect_search_hits(
         bots: &[BotConfig],
         histories: &[Vec<Message>],
+        groups: &[Group],
+        group_chat: Option<&GroupChatView>,
         skills: &[Skill],
         tasks: &tasks::TasksFile,
         query: &str,
@@ -6827,6 +7047,53 @@ impl LightAgent {
                         title: format!("{} · {}", bot.name, role),
                         detail: search::preview(&message.content, 100),
                         target: format!("bot:{}", bot.id),
+                    });
+                }
+            }
+        }
+        for group in groups {
+            if hits.len() >= search::MAX_HITS {
+                return hits;
+            }
+            let cached = group_chat.filter(|view| view.group_id == group.id);
+            let parsed_messages;
+            let messages: &[(String, String, String)] = if let Some(view) = cached {
+                &view.messages
+            } else {
+                let Ok(root) = config::chat_dir() else {
+                    continue;
+                };
+                let Ok((text, _)) = config::read_group_chat(&root, &group.name) else {
+                    continue;
+                };
+                parsed_messages = Self::parse_group_messages(&text);
+                &parsed_messages
+            };
+            let preview_last = messages
+                .iter()
+                .rev()
+                .map(|(_, _, body)| body.as_str())
+                .find(|body| !body.trim().is_empty());
+            if search::matches(query, &group.name) {
+                hits.push(search::SearchHit {
+                    section: i18n::t("群聊").to_string(),
+                    title: group.name.clone(),
+                    detail: preview_last
+                        .map(|body| search::preview(body, 100))
+                        .unwrap_or_else(|| i18n::t("群聊").to_string()),
+                    target: format!("group:{}", group.id),
+                });
+            }
+            for (_, speaker, body) in messages {
+                if hits.len() >= search::MAX_HITS {
+                    return hits;
+                }
+                if search::matches(query, body) || search::matches(query, speaker) {
+                    hits.push(search::SearchHit {
+                        section: i18n::t("群聊").to_string(),
+                        title: format!("{} · {}", group.name, speaker),
+                        detail: search::preview(body, 100),
+                        target: format!("group:{}", group.id),
                     });
                 }
             }
@@ -6897,6 +7164,8 @@ impl LightAgent {
         self.search_hits = Self::collect_search_hits(
             &self.bots,
             &self.histories,
+            &self.groups,
+            self.group_chat_view.as_ref(),
             &self.skills,
             &self.tasks,
             &query,
@@ -6930,6 +7199,8 @@ impl LightAgent {
         {
             self.view = View::Chat;
             self.select_bot(index, window, cx);
+        } else if let Some(id) = target.strip_prefix("group:") {
+            self.open_group_chat(id, window, cx);
         } else if let Some(tab) = target.strip_prefix("studio:") {
             let tab = match tab {
                 "skills" => StudioTab::Skills,
@@ -7357,11 +7628,11 @@ impl LightAgent {
         let mut changed = false;
         let mut idx = 0;
         while idx < self.group_tasks.tasks.len() {
-            let job = self.group_tasks.tasks[idx].clone();
-            if job.status != group_task::GroupTaskStatus::Queued {
+            if self.group_tasks.tasks[idx].status != group_task::GroupTaskStatus::Queued {
                 idx += 1;
                 continue;
             }
+            let job = self.group_tasks.tasks[idx].clone();
             let Some(group) = self.group_for_id(&job.group_id).cloned() else {
                 self.group_tasks.tasks[idx].status = group_task::GroupTaskStatus::Cancelled;
                 self.group_tasks.tasks[idx].finished_at = Some(tasks::unix_now());
@@ -7413,22 +7684,13 @@ impl LightAgent {
                 group.memory_rounds,
                 group.memory_interval_secs,
             );
-            let recent_context = if memory_due {
+            let group_context_text = if memory_due {
                 group_context::groupchat_dir()
                     .ok()
                     .and_then(|root| group_context::recent_context_block(&root, &group.name).ok())
                     .unwrap_or_default()
             } else {
                 String::new()
-            };
-            let me_directive = config::me_role_for_group(&self.me_roles, &group.id)
-                .map(config::me_role_directive)
-                .unwrap_or_default();
-            let group_context_text = match (recent_context.is_empty(), me_directive.is_empty()) {
-                (true, true) => String::new(),
-                (true, false) => me_directive,
-                (false, true) => recent_context,
-                (false, false) => format!("{recent_context}\n\n{me_directive}"),
             };
             let estimated_input = if group_context_text.is_empty() {
                 prompt.clone()
@@ -7539,13 +7801,7 @@ impl LightAgent {
     /// 群任务结束时在群里回复「执行完毕」或「执行失败」并附结果短摘要。
     /// 完整记忆另由 `append_group_memory` 追加到群聊思维沉淀，不写聊天话术。
     /// Posts a completion/failure reply with a short result summary to the group transcript.
-    fn finish_group_task_reply(
-        &mut self,
-        linked_task_id: &str,
-        done: bool,
-        answer: &str,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish_group_task_reply(&mut self, linked_task_id: &str, done: bool, answer: &str) {
         let Some(pos) = self.group_tasks.tasks.iter().position(|job| {
             job.status == group_task::GroupTaskStatus::Claimed
                 && job.linked_task_id == linked_task_id
@@ -7559,17 +7815,8 @@ impl LightAgent {
             group_task::FAIL_SUMMARY_CHARS
         };
         let summary = group_task::short_summary(answer, limit);
-        let reply = if done {
-            if summary.is_empty() {
-                i18n::t("执行完毕").to_string()
-            } else {
-                trf!("执行完毕 · {}", summary)
-            }
-        } else if summary.is_empty() {
-            i18n::t("执行失败").to_string()
-        } else {
-            trf!("执行失败 · {}", summary)
-        };
+        // 群里展示完整结果（保留换行与 Markdown）；`result_summary` 只存短摘要用于元数据。
+        let reply = group_task::completion_reply(done, answer);
         self.group_tasks.tasks[pos].status = if done {
             group_task::GroupTaskStatus::Done
         } else {
@@ -7586,36 +7833,8 @@ impl LightAgent {
         self.persist_group_tasks();
         group_task::complete_me_item_for_group_task(&mut self.me_queues, &job.id);
         self.persist_me_queues();
-        // 机器人按「我」的标签判断后，若结果里点名 @我 / 推送给我，则等同用户消息转发给该「我」并触发 Webhook。
-        if done
-            && config::me_push_chain_count(&job.chain_used) < config::MAX_ME_PUSH_TRIGGERS
-            && let Some(role) = config::me_role_for_group(&self.me_roles, &job.group_id).cloned()
-            && config::me_push_requested(&role, answer)
-            && let Some(group) = self.group_for_id(&job.group_id).cloned()
-        {
-            let prompt = config::clip_chars(answer.trim(), config::MAX_ME_PUSH_CHARS);
-            let mut chain = job.chain_used.clone();
-            chain.push(config::me_push_chain_mark(&role.id));
-            self.dispatch_group_message_as_me(
-                &group,
-                prompt.clone(),
-                &job.claimed_bot_id,
-                chain,
-                cx,
-            );
-            if role.webhook_enabled && !role.webhook_url.trim().is_empty() {
-                let payload = webhook::build_payload(
-                    &role.id,
-                    &group.id,
-                    &group.name,
-                    &job.claimed_bot_name,
-                    &job.message,
-                    answer,
-                    &prompt,
-                );
-                webhook::send_async(&role.webhook_url, payload);
-            }
-        }
+        // 转发给「我」只由该机器人自己在「完成后通知（自我对话）」里绑定的规则触发
+        // （enqueue_notify_for 按 from_bot_id 匹配），不再根据回复文本自动转发。
     }
 
     // ---------- 机器人通知 / 自我对话 ----------
@@ -8222,13 +8441,14 @@ impl LightAgent {
     fn pump_notify_queue(&mut self, cx: &mut Context<Self>) {
         let mut cursor = 0;
         while cursor < self.notify_queue.len() {
-            let front = self.notify_queue[cursor].clone();
             let Some(index) = self
                 .bots
                 .iter()
-                .position(|bot| bot.id == front.target_bot_id)
+                .position(|bot| bot.id == self.notify_queue[cursor].target_bot_id)
             else {
-                self.notify_queue.remove(cursor);
+                let Some(front) = self.notify_queue.remove(cursor) else {
+                    break;
+                };
                 tasks::finish_by_id(
                     &mut self.tasks,
                     &front.task_id,
@@ -8276,7 +8496,7 @@ impl LightAgent {
 
     /// 打开指定群聊的微信群聊页并加载其 Markdown 记录。
     /// Opens the WeChat-style group chat for a group and loads its transcript.
-    /// 把当前群聊「我」的名称、标签与 webhook 地址装入设置弹窗输入框。
+    /// 把当前群聊「我」的名称与 webhook 地址装入设置弹窗输入框。
     /// Loads the current group's "Me" fields into the settings modal inputs.
     fn sync_me_role_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(role) = self
@@ -8286,12 +8506,9 @@ impl LightAgent {
             .cloned()
         {
             let name = config::clean_me_role_name(&role.name);
-            let tags = config::format_me_tags(&role.tags);
             let url = role.webhook_url.clone();
             self.me_name_input
                 .update(cx, |input, cx| input.set_text(&name, window, cx));
-            self.me_tags_input
-                .update(cx, |input, cx| input.set_text(&tags, window, cx));
             self.me_webhook_url_input
                 .update(cx, |input, cx| input.set_text(&url, window, cx));
         }
@@ -8440,8 +8657,8 @@ impl LightAgent {
         cx.notify();
     }
 
-    /// 保存当前群聊「我」的显示名、标签与 webhook 地址并关闭弹窗。
-    /// Saves the current group's "Me" name, tags and webhook URL, then closes the modal.
+    /// 保存当前群聊「我」的显示名与 webhook 地址并关闭弹窗。
+    /// Saves the current group's "Me" name and webhook URL, then closes the modal.
     fn save_me_role_settings(
         &mut self,
         _: &ClickEvent,
@@ -8456,7 +8673,6 @@ impl LightAgent {
             return;
         };
         let name = config::clean_me_role_name(self.me_name_input.read(cx).text());
-        let tags = config::clean_me_tags(self.me_tags_input.read(cx).text());
         let raw = self.me_webhook_url_input.read(cx).text().trim().to_string();
         let url = match config::validate_webhook_url(&raw) {
             Ok(url) => url,
@@ -8474,7 +8690,6 @@ impl LightAgent {
             return;
         };
         role.name = name;
-        role.tags = tags;
         role.webhook_url = url;
         if role.webhook_url.is_empty() {
             role.webhook_enabled = false;
@@ -8508,6 +8723,9 @@ impl LightAgent {
         self.clear_choice = None;
         self.composer_error = None;
         self.composer_notice = None;
+        self.group_chat_follow = true;
+        self.group_chat_scroll_pending = false;
+        self.group_chat_copied = None;
         self.load_group_chat(&group, true);
         self.me_role_settings_open = false;
         self.group_manage_open = false;
@@ -8519,35 +8737,59 @@ impl LightAgent {
         cx.notify();
     }
 
+    /// 从群聊成员条点击机器人：保存当前群聊草稿并切换到该机器人的对话页。
+    /// Opens the chat dialog of one group member from the member strip, saving the group draft first.
+    fn open_bot_chat_from_group(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.bots.len() {
+            return;
+        }
+        self.save_composer_draft(cx);
+        self.select_bot(index, window, cx);
+        self.load_composer_draft(window, cx);
+        self.focus_prompt(window, cx);
+    }
+
     /// 加载群聊记录缓存。
     /// Loads the cached Markdown transcript for a group.
     fn load_group_chat(&mut self, group: &Group, scroll_bottom: bool) {
         let (path, text, truncated, error) = match config::chat_dir() {
-            Ok(root) => match config::read_group_chat(&root, &group.name) {
-                Ok((text, truncated)) => (
-                    config::group_chat_path(&root, &group.name).ok(),
-                    text,
-                    truncated,
-                    None,
-                ),
-                Err(err) => (None, String::new(), false, Some(err)),
-            },
+            Ok(root) => {
+                let path = config::group_chat_path(&root, &group.name).ok();
+                match config::read_group_chat(&root, &group.name) {
+                    Ok((text, truncated)) => (path, text, truncated, None),
+                    Err(err) => (path, String::new(), false, Some(err)),
+                }
+            }
             Err(err) => (None, String::new(), false, Some(err)),
+        };
+        let stamp = path.as_deref().and_then(transcript_file_stamp);
+        let messages = if error.is_none() {
+            Self::parse_group_messages(&text)
+        } else {
+            Vec::new()
         };
         self.group_chat_view = Some(GroupChatView {
             group_id: group.id.clone(),
             group_name: group.name.clone(),
             path,
             text,
+            messages,
+            stamp,
             truncated,
             error,
         });
         if scroll_bottom {
+            self.group_chat_scroll_pending = true;
             self.group_chat_scroll.scroll_to_bottom();
         }
     }
 
-    /// 群聊成员写入时刷新正在展示的群聊记录，并锁定到最新消息。
+    /// 群聊成员写入时刷新正在展示的群聊记录；自动跟随时锁定到最新消息，否则保持用户当前位置。
     /// Keeps the displayed transcript fresh and pinned to the latest message.
     fn refresh_group_chat_view_if_current(&mut self, group_id: &str) {
         let current = self
@@ -8555,23 +8797,32 @@ impl LightAgent {
             .as_ref()
             .is_some_and(|view| view.group_id == group_id);
         if current && let Some(group) = self.groups.iter().find(|g| g.id == group_id).cloned() {
-            self.load_group_chat(&group, true);
+            let follow = self.group_chat_follow;
+            self.load_group_chat(&group, follow);
         }
     }
 
-    /// 500ms 轮询群聊记录文件：内容有变化立即刷新并滚到底部，用户上滚也会拉回最新消息。
-    /// Polls the group transcript every 500ms, refreshing and locking to the latest message.
+    /// 200ms 轮询群聊记录文件：先用文件指纹跳过未变化的读取；内容有变化立即刷新，自动跟随时滚到底部；
+    /// 用户拖动滚动条 / 上滚后暂停强制贴底并显示回到底部箭头，点击箭头恢复跟随。
+    /// Polls the group transcript every 200ms via a metadata stamp; auto-scrolls only while following and pauses when the user scrolls away.
     fn poll_group_chat_freshness(&mut self, cx: &mut Context<Self>) {
         if self.view != View::GroupChat {
             return;
         }
-        let Some(group_id) = self
-            .group_chat_view
-            .as_ref()
-            .map(|view| view.group_id.clone())
-        else {
+        let Some(view) = self.group_chat_view.as_ref() else {
             return;
         };
+        let stamp = view.path.as_deref().and_then(transcript_file_stamp);
+        let unchanged = stamp == view.stamp;
+        // 先检测用户是否已拖动滚动条 / 上滚离开底部，再决定本轮是否刷底，避免与用户滚动打架。
+        self.pin_group_chat_bottom(cx);
+        if unchanged {
+            return;
+        }
+        let Some(view) = self.group_chat_view.as_ref() else {
+            return;
+        };
+        let group_id = view.group_id.clone();
         let Some(group) = self
             .groups
             .iter()
@@ -8591,35 +8842,77 @@ impl LightAgent {
             view.text != text || view.truncated != truncated || view.error != error
         });
         if changed {
+            let messages = if error.is_none() {
+                Self::parse_group_messages(&text)
+            } else {
+                Vec::new()
+            };
             self.group_chat_view = Some(GroupChatView {
                 group_id: group.id.clone(),
                 group_name: group.name.clone(),
                 path: config::group_chat_path(&root, &group.name).ok(),
                 text,
+                messages,
+                stamp,
                 truncated,
                 error,
             });
-            self.group_chat_scroll.scroll_to_bottom();
+            if self.group_chat_follow {
+                self.group_chat_scroll_pending = true;
+                self.group_chat_scroll.scroll_to_bottom();
+            }
             cx.notify();
+            return;
+        }
+        // 文件已变但展示内容一致（例如截断区间外的变化）：只更新指纹并保持贴底。
+        if let Some(view) = self.group_chat_view.as_mut() {
+            view.stamp = stamp;
+        }
+        self.pin_group_chat_bottom(cx);
+    }
+
+    /// 自动跟随时检测用户是否拖动滚动条 / 上滚离开底部；离开则关闭强制贴底并显示回到底部箭头。
+    /// Detects when the user scrolls away from the bottom while following and pauses auto-scroll.
+    fn pin_group_chat_bottom(&mut self, cx: &mut Context<Self>) {
+        if !self.group_chat_follow {
             return;
         }
         let offset = self.group_chat_scroll.offset();
         let max_offset = self.group_chat_scroll.max_offset();
-        if offset.y > -max_offset.y + px(1.0) {
-            self.group_chat_scroll.scroll_to_bottom();
+        let gap = group_chat_gap_to_bottom(offset.y.to_f64() as f32, max_offset.y.to_f64() as f32);
+        let at_bottom = max_offset.y <= px(1.0) || gap <= GROUP_CHAT_BOTTOM_TOLERANCE;
+        if self.group_chat_scroll_pending {
+            // 程序化滚底在下一帧才生效：等真正贴底后再清除，期间不视为用户滚动。
+            if at_bottom {
+                self.group_chat_scroll_pending = false;
+            }
+            return;
+        }
+        if !at_bottom {
+            self.group_chat_follow = false;
             cx.notify();
         }
     }
 
-    /// 手动刷新群聊记录面板。
-    /// Manual refresh of the group transcript pane.
-    fn reload_group_chat(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        self.user_action("刷新群聊记录");
-        if let Some(group_id) = self.group_chat_view.as_ref().map(|v| v.group_id.clone())
-            && let Some(group) = self.groups.iter().find(|g| g.id == group_id).cloned()
-        {
-            self.load_group_chat(&group, true);
+    /// 复制一条群聊消息（含机器人完整回复）到剪贴板。
+    /// Copies one group chat message (including full bot replies) to the clipboard.
+    fn copy_group_message(&mut self, key: String, text: String, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
         }
+        self.user_action("复制群聊消息");
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.group_chat_copied = Some(key);
+        cx.notify();
+    }
+
+    /// 点击回到底部箭头：恢复自动跟随并滚到最新消息。
+    /// Restores auto-follow and scrolls the group transcript to the latest message.
+    fn jump_group_chat_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.user_action("群聊回到底部并恢复自动跟随");
+        self.group_chat_follow = true;
+        self.group_chat_scroll_pending = true;
+        self.group_chat_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -9433,6 +9726,8 @@ impl LightAgent {
         self.composer_drafts.remove(&removed_id);
         self.thinking_copied = None;
         self.user_copied = None;
+        self.assistant_copied = None;
+        self.assistant_log_copied = None;
         self.statuses.remove(index);
         self.histories.remove(index);
         self.active.remove(index);
@@ -9949,6 +10244,21 @@ impl LightAgent {
         self.mark_dirty(cx);
     }
 
+    /// 选择并持久化侧栏群聊框大小（紧凑 / 标准 / 宽松），立即生效。
+    /// Selects and persists the sidebar group box size (compact / standard / relaxed) with immediate effect.
+    fn choose_group_box_size(&mut self, size: &str, cx: &mut Context<Self>) {
+        let size = config::normalize_group_box_size(size);
+        self.user_action(format!("切换群聊框大小：{}", size));
+        if self.group_box_size == size {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.group_box_size, size);
+        if !self.save_ui_prefs() {
+            self.group_box_size = previous;
+        }
+        cx.notify();
+    }
+
     /// 选择并持久化全局主题。
     /// Selects and persists the global theme.
     fn choose_theme(&mut self, theme: config::Theme, cx: &mut Context<Self>) {
@@ -10003,6 +10313,7 @@ impl LightAgent {
                 version: config::UI_VERSION,
                 theme: self.theme,
                 lang: self.ui_lang_saved.clone(),
+                group_box_size: self.group_box_size.clone(),
             },
         ) {
             Ok(()) => true,
@@ -13474,17 +13785,29 @@ impl LightAgent {
                 .filter(|bot| bot.group_id == group.id)
                 .count();
             let open_id = group_id.clone();
+            let metrics = group_box_metrics(&self.group_box_size);
+            // 选中群聊的底色随主题变化（accent_soft 在各主题下分别为淡蓝 / 深青 / 淡紫，不使用纯白 surface）。
             let header = div()
                 .id(format!("group-header-{group_id}"))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(metrics.gap))
                 .w_full()
-                .px(px(6.0))
-                .pt(px(8.0))
-                .pb(px(4.0))
+                .px(px(metrics.pad_x))
+                .py(px(metrics.pad_y))
+                .mb(px(2.0))
                 .rounded_lg()
-                .bg(rgb(if active { pal().surface } else { pal().sidebar }))
+                .border_1()
+                .border_color(rgb(if active {
+                    pal().accent
+                } else {
+                    pal().line_soft
+                }))
+                .bg(rgb(if active {
+                    pal().accent_soft
+                } else {
+                    pal().sidebar
+                }))
                 .child(
                     div()
                         .id(format!("group-chat-open-{group_id}"))
@@ -13492,7 +13815,7 @@ impl LightAgent {
                         .min_w_0()
                         .truncate()
                         .cursor_pointer()
-                        .text_size(px(11.5))
+                        .text_size(px(metrics.font))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(if active { pal().accent } else { pal().muted }))
                         .hover(|style| style.text_color(rgb(pal().accent)))
@@ -13511,10 +13834,10 @@ impl LightAgent {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(20.0))
+                        .size(px(metrics.action))
                         .rounded_lg()
                         .cursor_pointer()
-                        .text_size(px(12.0))
+                        .text_size(px(metrics.action_font))
                         .text_color(rgb(pal().accent))
                         .hover(|style| style.bg(rgb(pal().soft)))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -13528,18 +13851,20 @@ impl LightAgent {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .px(px(6.0))
-                        .py(px(2.0))
+                        .px(px(metrics.chip_px))
+                        .py(px(metrics.chip_py))
                         .rounded_lg()
                         .cursor_pointer()
                         .border_1()
                         .border_color(rgb(if armed { pal().danger } else { pal().line }))
                         .bg(rgb(if armed {
                             pal().danger_soft
+                        } else if active {
+                            pal().accent_soft
                         } else {
                             pal().sidebar
                         }))
-                        .text_size(px(9.5))
+                        .text_size(px(metrics.chip_font))
                         .text_color(rgb(pal().danger))
                         .hover(|style| style.bg(rgb(pal().danger_soft)))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -15311,17 +15636,6 @@ impl LightAgent {
             .border_b_1()
             .border_color(rgb(pal().line_soft))
             .child(
-                btn_ghost(div().id("group-back-chat").child(i18n::t("← 返回对话"))).on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.save_composer_draft(cx);
-                        this.view = View::Chat;
-                        this.load_composer_draft(window, cx);
-                        this.focus_prompt(window, cx);
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -15353,10 +15667,6 @@ impl LightAgent {
             .child(
                 btn_subtle(div().id("group-chat-manage").child(i18n::t("查看群聊管理")))
                     .on_click(cx.listener(Self::open_group_manage)),
-            )
-            .child(
-                btn_subtle(div().id("group-chat-reload").child(i18n::t("刷新")))
-                    .on_click(cx.listener(Self::reload_group_chat)),
             )
             .child(
                 btn_subtle(div().id("group-chat-open").child(i18n::t("聊天文件打开")))
@@ -15435,6 +15745,11 @@ impl LightAgent {
                             .border_1()
                             .border_color(rgb(pal().line_soft))
                             .bg(rgb(pal().surface))
+                            .cursor_pointer()
+                            .hover(|style| style.border_color(rgb(pal().accent)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.open_bot_chat_from_group(index, window, cx)
+                            }))
                             .child(bot_avatar_tile(bot, 18.0, 9.0))
                             .child(
                                 div()
@@ -15479,7 +15794,7 @@ impl LightAgent {
                         )),
                 );
             }
-            let messages = Self::parse_group_messages(&view.text);
+            let messages = &view.messages;
             if messages.is_empty() {
                 body = body.child(
                     div().flex_1().flex().items_center().justify_center().child(
@@ -15498,11 +15813,19 @@ impl LightAgent {
                     let mine = speaker == config::ME_ROLE_NAME
                         || speaker == "用户"
                         || speaker == "我的角色";
+                    let raw_speaker = speaker.clone();
                     let speaker = if mine {
                         i18n::t(config::ME_ROLE_NAME).to_string()
                     } else {
-                        speaker
+                        speaker.clone()
                     };
+                    let copy_key = format!(
+                        "{group_id}|{timestamp}|{raw_speaker}|{}",
+                        content.chars().count()
+                    );
+                    let copied = self.group_chat_copied.as_deref() == Some(copy_key.as_str());
+                    let copy_text = content.clone();
+                    let copy_cx_key = copy_key.clone();
                     let mut bubble = div()
                         .flex()
                         .flex_col()
@@ -15539,14 +15862,51 @@ impl LightAgent {
                                         }))
                                         .child(speaker.clone()),
                                 )
-                                .child(timestamp),
+                                .child(timestamp.clone())
+                                .child(
+                                    div()
+                                        .id(format!("group-copy-{copy_key}"))
+                                        .ml(px(4.0))
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(rgb(pal().line))
+                                        .bg(rgb(pal().surface))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(if copied {
+                                            pal().accent
+                                        } else {
+                                            pal().muted
+                                        }))
+                                        .cursor_pointer()
+                                        .hover(|style| {
+                                            style.bg(rgb(pal().soft)).text_color(rgb(pal().ink))
+                                        })
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _window, cx| {
+                                                this.copy_group_message(
+                                                    copy_cx_key.clone(),
+                                                    copy_text.clone(),
+                                                    cx,
+                                                )
+                                            },
+                                        ))
+                                        .child(if copied {
+                                            i18n::t("已复制")
+                                        } else {
+                                            i18n::t("复制")
+                                        }),
+                                ),
                         )
                         .child(
                             div()
                                 .text_size(px(12.5))
                                 .line_height(px(19.0))
                                 .text_color(rgb(pal().ink))
-                                .child(content),
+                                .child(content.clone()),
                         );
                     let _ = &mut bubble;
                     body = body.child(
@@ -15560,6 +15920,49 @@ impl LightAgent {
                     );
                 }
             }
+        }
+        let mut body_wrap = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(body);
+        if !self.group_chat_follow {
+            // 用户拖动过滚动条：暂停强制贴底，在聊天框底部显示向下箭头以恢复自动跟随。
+            body_wrap = body_wrap.child(
+                div()
+                    .absolute()
+                    .bottom(px(14.0))
+                    .left_0()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("group-chat-jump-bottom")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(pal().accent))
+                            .bg(rgb(pal().surface))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(pal().accent))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(pal().accent_soft)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.jump_group_chat_to_bottom(cx)
+                            }))
+                            .child("↓")
+                            .child(i18n::t("回到底部")),
+                    ),
+            );
         }
         let draft_empty = self.prompt_input.read(cx).text().trim().is_empty();
         let composer = div()
@@ -15620,7 +16023,7 @@ impl LightAgent {
             .bg(rgb(pal().paper))
             .child(header)
             .child(member_strip)
-            .child(body)
+            .child(body_wrap)
             .child(composer)
     }
 
@@ -17181,6 +17584,8 @@ impl LightAgent {
                     RunStatus::Stopping => i18n::t("正在停止…"),
                     _ => i18n::t("(没有文本输出)"),
                 };
+                let reply_copied = self.assistant_copied == Some((self.selected, index));
+                let log_copied = self.assistant_log_copied == Some((self.selected, index));
                 let mut bubble = div()
                     .flex()
                     .flex_col()
@@ -17220,10 +17625,47 @@ impl LightAgent {
                             .border_color(rgb(pal().warn_line))
                             .child(
                                 div()
-                                    .font_family("Menlo")
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(pal().amber_ink))
-                                    .child("stderr"),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .font_family("Menlo")
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(pal().amber_ink))
+                                            .child("stderr"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(format!("copy-assistant-log-{index}"))
+                                            .flex_shrink_0()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(rgb(pal().warn_line))
+                                            .bg(rgb(pal().surface))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(if log_copied {
+                                                pal().accent
+                                            } else {
+                                                pal().amber_ink
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(pal().soft)))
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _window, cx| {
+                                                    this.copy_assistant_log(index, cx)
+                                                },
+                                            ))
+                                            .child(if log_copied {
+                                                i18n::t("已复制")
+                                            } else {
+                                                i18n::t("复制")
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
@@ -17288,7 +17730,43 @@ impl LightAgent {
                                             .text_size(px(10.0))
                                             .text_color(rgb(pal().faint))
                                             .child(message.time_label()),
-                                    ),
+                                    )
+                                    .when(!message.content.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .id(format!("copy-assistant-{index}"))
+                                                .flex_shrink_0()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .border_1()
+                                                .border_color(rgb(pal().line))
+                                                .bg(rgb(pal().surface))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(if reply_copied {
+                                                    pal().accent
+                                                } else {
+                                                    pal().muted
+                                                }))
+                                                .cursor_pointer()
+                                                .hover(|style| {
+                                                    style
+                                                        .bg(rgb(pal().soft))
+                                                        .text_color(rgb(pal().ink))
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _: &ClickEvent, _window, cx| {
+                                                        this.copy_assistant_message(index, cx)
+                                                    },
+                                                ))
+                                                .child(if reply_copied {
+                                                    i18n::t("已复制")
+                                                } else {
+                                                    i18n::t("复制")
+                                                }),
+                                        )
+                                    }),
                             )
                             .child(bubble),
                     )
@@ -18842,8 +19320,8 @@ impl LightAgent {
         )
     }
 
-    /// 渲染「我」身份设置弹窗（名称、关注标签与 Webhook）。
-    /// Renders the "Me" identity settings modal (name, tags and webhook).
+    /// 渲染「我」身份设置弹窗（名称与 Webhook）。
+    /// Renders the "Me" identity settings modal (name and webhook).
     fn render_me_role_modal(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         if !self.me_role_settings_open {
             return None;
@@ -19016,23 +19494,6 @@ impl LightAgent {
                             .child(i18n::t("名称")),
                     )
                     .child(self.me_name_input.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(pal().ink))
-                            .child(i18n::t("关注标签")),
-                    )
-                    .child(self.me_tags_input.clone())
-                    .child(hint_para(i18n::t(
-                        "标签会写进群任务上下文供机器人判断；机器人认为结果相关时，在回复中 @我 或写「推送给我」即转发给本「我」并触发 Webhook。多个标签用逗号分隔。",
-                    ))),
             )
             .child(
                 div()
@@ -19261,7 +19722,9 @@ impl LightAgent {
                     .py(px(8.0))
                     .text_size(px(12.0))
                     .text_color(rgb(pal().faint))
-                    .child(i18n::t("输入关键词以搜索对话、凝练精华、任务与全局设置。")),
+                    .child(i18n::t(
+                        "输入关键词以搜索对话、群聊、凝练精华、任务与全局设置。",
+                    )),
             );
         }
         for (index, hit) in self.search_hits.iter().enumerate() {
@@ -23810,7 +24273,24 @@ impl LightAgent {
                 i18n::t("外观主题"),
                 i18n::t("全局界面配色，立即生效并保存到本机 ui.json；不属于任何单个机器人。"),
             )
-            .child(theme_options_row(self.theme, cx)),
+            .child(theme_options_row(self.theme, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal().ink))
+                            .child(i18n::t("群聊框大小")),
+                    )
+                    .child(hint_para(i18n::t(
+                        "调整侧栏群聊条目框的大小，立即生效并保存到本机 ui.json；选中的群聊底色随当前主题变化。",
+                    )))
+                    .child(group_box_size_options_row(&self.group_box_size, cx)),
+            ),
         );
 
         let lang_note = if self.ui_lang_draft != self.ui_lang_saved {

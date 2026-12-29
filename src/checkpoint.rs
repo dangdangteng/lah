@@ -128,12 +128,6 @@ pub fn snapshot_root() -> Result<PathBuf, String> {
     Ok(config::config_dir()?.join("checkpoint"))
 }
 
-/// 返回 checkpoints.json 的完整路径。
-/// Returns the full path of checkpoints.json.
-pub fn checkpoints_path() -> Result<PathBuf, String> {
-    Ok(config::config_dir()?.join(CHECKPOINTS_FILE_NAME))
-}
-
 /// 从配置目录读取 checkpoints.json，损坏时回退为空且不覆盖原文件。
 /// Loads checkpoints.json from the config directory, falling back to empty on errors.
 pub fn load_checkpoints(dir: &Path) -> CheckpointsFile {

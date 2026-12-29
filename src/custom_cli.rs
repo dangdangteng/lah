@@ -97,12 +97,6 @@ impl Default for CustomClisFile {
     }
 }
 
-/// 返回 custom_clis.json 的完整路径。
-/// Returns the full path of custom_clis.json.
-pub fn custom_clis_path() -> Result<std::path::PathBuf, String> {
-    Ok(config::config_dir()?.join(CUSTOM_CLIS_FILE_NAME))
-}
-
 /// 从配置目录读取 custom_clis.json，损坏时回退为空且不覆盖原文件。
 /// Loads custom_clis.json from the config directory, falling back to empty on errors.
 pub fn load_custom_clis(dir: &Path) -> CustomClisFile {

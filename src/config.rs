@@ -829,8 +829,6 @@ pub struct MeRole {
     #[serde(default = "default_me_role_name")]
     pub name: String,
     #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
     pub webhook_enabled: bool,
     #[serde(default)]
     pub webhook_url: String,
@@ -856,13 +854,6 @@ pub const MAX_INBOUND_TOKEN_CHARS: usize = 128;
 /// 「我」身份自定义名称最大字符数。
 /// Maximum characters of a custom "Me" identity name.
 pub const MAX_ME_ROLE_NAME_CHARS: usize = 40;
-/// 「我」身份最多标签数。
-/// Maximum number of tags on a "Me" identity.
-pub const MAX_ME_TAGS: usize = 8;
-/// 单个标签最大字符数。
-/// Maximum characters of one tag.
-pub const MAX_ME_TAG_CHARS: usize = 40;
-
 fn default_me_role_name() -> String {
     ME_ROLE_NAME.to_string()
 }
@@ -886,132 +877,6 @@ pub fn clean_me_role_name(raw: &str) -> String {
     }
 }
 
-/// 按逗号 / 顿号 / 竖线 / 换行拆分并清洗「我」的标签，去重且限制数量。
-/// Splits and cleans "Me" tags, deduplicating and bounding the count.
-pub fn clean_me_tags(raw: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for part in raw.split([',', '，', '、', '|', '｜', '\n', '\r']) {
-        let cleaned: String = part
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .collect::<String>()
-            .trim()
-            .trim_start_matches('#')
-            .trim()
-            .to_string();
-        let tag = clip_chars(&cleaned, MAX_ME_TAG_CHARS);
-        if tag.is_empty() {
-            continue;
-        }
-        if !out
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&tag))
-        {
-            out.push(tag);
-        }
-        if out.len() >= MAX_ME_TAGS {
-            break;
-        }
-    }
-    out
-}
-
-/// 规范化已有的标签列表（供配置文件读取时清洗）。
-/// Normalises a stored tag list when loading configuration.
-pub fn clean_me_tag_list(tags: &[String]) -> Vec<String> {
-    clean_me_tags(&tags.join("、"))
-}
-
-/// 把标签列表拼接为可读文本。
-/// Joins tags into a human-readable string.
-pub fn format_me_tags(tags: &[String]) -> String {
-    tags.join("、")
-}
-
-/// 生成注入群任务提示词的「我」身份与标签推送指令。
-/// Builds the identity/tag push directive injected into group task prompts.
-pub fn me_role_directive(role: &MeRole) -> String {
-    let name = clean_me_role_name(&role.name);
-    let tags = format_me_tags(&clean_me_tag_list(&role.tags));
-    let tag_line = if tags.is_empty() {
-        "未设置关注标签。".to_string()
-    } else {
-        format!("关注标签：{tags}。")
-    };
-    format!(
-        "本群「我」的身份名为「{name}」（唯一标识 {}）；{tag_line}\n\
-         若本次结果涉及这些标签或需要让「我」知晓，请在回复中 @我 或写「推送给我」，系统会将结果转发给该「我」并触发其 Webhook；未点名则不会主动推送。",
-        role.id
-    )
-}
-
-/// 判断机器人结果是否点名要把信息推送给指定名称的「我」。
-/// Checks whether a bot result explicitly asks to push information to the named "Me".
-pub fn me_push_requested_for_name(name: &str, result: &str) -> bool {
-    let name = clean_me_role_name(name);
-    if result.trim().is_empty() {
-        return false;
-    }
-    let haystack = result.to_lowercase();
-    let needle = name.to_lowercase();
-    let verbs = ["推送给", "转发给", "同步给", "通知", "发给", "报给", "抄送"];
-    let mut search = 0usize;
-    while search <= haystack.len() {
-        let Some(offset) = haystack[search..].find(&needle) else {
-            break;
-        };
-        let index = search + offset;
-        let before = &haystack[..index];
-        let at_mention =
-            before.ends_with('@') && !negated_before(&haystack, index.saturating_sub(1));
-        let verb_hit = verbs
-            .iter()
-            .any(|verb| before.ends_with(verb) && !negated_before(&haystack, index - verb.len()));
-        if at_mention || verb_hit {
-            return true;
-        }
-        search = index + needle.len().max(1);
-    }
-    false
-}
-
-/// 判断命中位置之前的文本（忽略尾部空白）是否含否定词。
-/// Checks the text before a match for negation, ignoring trailing whitespace.
-fn negated_before(haystack: &str, byte_index: usize) -> bool {
-    let before = haystack[..byte_index].trim_end();
-    preceded_by_negation(before, before.len())
-}
-
-/// 判断机器人结果是否点名推送给该「我」（同时兼容默认称呼「我」）。
-/// Checks whether a bot result explicitly asks to push to this "Me" identity.
-pub fn me_push_requested(role: &MeRole, result: &str) -> bool {
-    let name = clean_me_role_name(&role.name);
-    me_push_requested_for_name(&name, result)
-        || (name != ME_ROLE_NAME && me_push_requested_for_name(ME_ROLE_NAME, result))
-}
-
-/// 单条通知链里最多允许的「@我」主动推送次数，防止机器人间循环推送。
-/// Maximum number of "Me" push triggers in one notification chain.
-pub const MAX_ME_PUSH_TRIGGERS: usize = 3;
-/// 「@我」主动推送消息的最大字符数。
-/// Maximum characters of an explicitly pushed "Me" message.
-pub const MAX_ME_PUSH_CHARS: usize = 2000;
-
-/// 生成「@我」主动推送的链标记，用于通知链去重与防循环。
-/// Builds the chain marker for an explicit "Me" push.
-pub fn me_push_chain_mark(role_id: &str) -> String {
-    format!("@me:{role_id}")
-}
-
-/// 统计通知链中已发生的「@我」主动推送次数。
-/// Counts explicit "Me" push triggers in a notification chain.
-pub fn me_push_chain_count(chain_used: &[String]) -> usize {
-    chain_used
-        .iter()
-        .filter(|entry| entry.starts_with("@me:"))
-        .count()
-}
-
 /// 为指定群聊生成唯一识别 ID 与「我」身份。
 /// Builds the unique ID and lightweight user identity for a group chat.
 pub fn make_me_role(group_id: &str) -> MeRole {
@@ -1030,7 +895,6 @@ pub fn make_me_role(group_id: &str) -> MeRole {
         id,
         group_id: group_id.trim().to_string(),
         name: ME_ROLE_NAME.to_string(),
-        tags: Vec::new(),
         webhook_enabled: false,
         webhook_url: String::new(),
         inbound_enabled: false,
@@ -1390,6 +1254,29 @@ pub struct UiFile {
     /// UI language: `zh` (default) or `en`.
     #[serde(default)]
     pub lang: String,
+    /// 侧栏群聊条目框大小：`compact` / `standard`（默认）/ `relaxed`。
+    /// Sidebar group box size: `compact` / `standard` (default) / `relaxed`.
+    #[serde(default = "default_group_box_size")]
+    pub group_box_size: String,
+}
+
+/// 默认群聊框大小代码。
+/// Default group box size code.
+pub fn default_group_box_size() -> String {
+    DEFAULT_GROUP_BOX_SIZE.to_string()
+}
+
+/// 群聊框大小默认值：标准。
+pub const DEFAULT_GROUP_BOX_SIZE: &str = "standard";
+
+/// 归一化群聊框大小代码：仅接受 `compact` / `relaxed`，其余一律回退 `standard`。
+/// Normalises the sidebar group box size: only `compact` / `relaxed` are kept, everything else falls back to `standard`.
+pub fn normalize_group_box_size(size: &str) -> String {
+    match size.trim() {
+        "compact" => "compact".to_string(),
+        "relaxed" => "relaxed".to_string(),
+        _ => DEFAULT_GROUP_BOX_SIZE.to_string(),
+    }
 }
 
 /// 归一化界面语言代码：仅接受 `en`，其余（含空值）一律回退 `zh`。
@@ -1410,6 +1297,7 @@ impl Default for UiFile {
             version: UI_VERSION,
             theme: Theme::default(),
             lang: "zh".to_string(),
+            group_box_size: default_group_box_size(),
         }
     }
 }
@@ -1423,6 +1311,7 @@ pub fn load_ui(dir: &Path) -> UiFile {
             Ok(mut parsed) => {
                 parsed.version = UI_VERSION;
                 parsed.lang = normalize_lang(&parsed.lang);
+                parsed.group_box_size = normalize_group_box_size(&parsed.group_box_size);
                 parsed
             }
             Err(_) => UiFile::default(),
@@ -2042,7 +1931,6 @@ fn normalize_me_roles(file: &mut BotsFile) {
         }
         role.group_id = group_id.clone();
         role.name = clean_me_role_name(&role.name);
-        role.tags = clean_me_tag_list(&role.tags);
         role.webhook_url = role.webhook_url.trim().to_string();
         role.webhook_enabled = role.webhook_enabled && !role.webhook_url.is_empty();
         role.inbound_token = clean_inbound_token(&role.inbound_token);
@@ -2169,12 +2057,6 @@ fn normalize_groups(file: &mut BotsFile) {
 /// Returns the default bots file.
 pub fn default_state() -> BotsFile {
     BotsFile::default()
-}
-
-/// 加载配置，必要时初始化空配置。
-/// Loads the bots file or initialises an empty one.
-pub fn load_or_init(dir: &Path) -> (BotsFile, Option<String>) {
-    load_or_migrate(dir, None)
 }
 
 /// 加载 `bots.json`；缺失时尝试从旧目录迁移并规范化写回，全新安装则生成空配置。
@@ -2598,7 +2480,8 @@ pub fn read_group_chat(root: &Path, group_name: &str) -> Result<(String, bool), 
         }
     }
     let mut truncated = byte_truncated;
-    if text.chars().count() > MAX_GROUP_CHAT_VIEW_CHARS {
+    // 字符数不超过字节数：字节长度未超上限时无需逐字符计数。
+    if text.len() > MAX_GROUP_CHAT_VIEW_CHARS && text.chars().count() > MAX_GROUP_CHAT_VIEW_CHARS {
         text = clip_chars(&text, MAX_GROUP_CHAT_VIEW_CHARS);
         truncated = true;
     }
@@ -2611,14 +2494,20 @@ pub fn clip_chars(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
-    let count = text.chars().count();
-    if count <= max {
-        return text.to_string();
+    // 单次扫描：在发现超过上限时直接按字符边界切出前 max-1 个字符，避免先计数再收集两次遍历。
+    let mut keep_end = 0usize;
+    for (index, (byte_index, _)) in text.char_indices().enumerate() {
+        if index == max {
+            let mut out = String::with_capacity(keep_end + '…'.len_utf8());
+            out.push_str(&text[..keep_end]);
+            out.push('…');
+            return out;
+        }
+        if index == max - 1 {
+            keep_end = byte_index;
+        }
     }
-    let keep = max.saturating_sub(1);
-    let mut out: String = text.chars().take(keep).collect();
-    out.push('…');
-    out
+    text.to_string()
 }
 
 // ---------- CLI-configured models (read from each CLI's own local files) ----------

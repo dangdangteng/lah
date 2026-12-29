@@ -4,7 +4,7 @@
 use crate::config;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Current schema version of schedules.json.
 pub const SCHEDULES_VERSION: u32 = 2;
@@ -203,12 +203,6 @@ pub fn minute_key(secs: u64) -> i64 {
         + ((f.day as i64) * 10_000)
         + ((f.hour as i64) * 100)
         + (f.minute as i64)
-}
-
-/// 返回 schedules.json 的完整路径。
-/// Returns the full path of schedules.json.
-pub fn schedules_path() -> Result<PathBuf, String> {
-    Ok(config::config_dir()?.join(SCHEDULES_FILE_NAME))
 }
 
 /// 从配置目录读取 schedules.json，损坏时回退为空且不覆盖原文件。

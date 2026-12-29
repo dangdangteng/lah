@@ -167,14 +167,38 @@ pub struct NewGroupTask {
 
 /// Compresses whitespace and clips a result to a short single-line summary.
 /// Returns an empty string when `text` has no visible content.
+/// 构造写进群聊记录的完整完成 / 失败回复：保留换行与 Markdown 原文，不做 160 字摘要截断。
+/// Builds the full completion/failure reply posted to the group transcript, preserving newlines and Markdown.
+pub fn completion_reply(done: bool, answer: &str) -> String {
+    let full = answer.trim();
+    if full.is_empty() {
+        return if done {
+            crate::i18n::t("执行完毕").to_string()
+        } else {
+            crate::i18n::t("执行失败").to_string()
+        };
+    }
+    // 仅受群聊单条记录 20,000 字符上限约束，与 `append_group_chat` 的截断保持一致。
+    let full = config::clip_chars(full, config::MAX_CHAT_ENTRY_CHARS.saturating_sub(8));
+    if done {
+        crate::i18n::format_tr("执行完毕 · {}", &[full])
+    } else {
+        crate::i18n::format_tr("执行失败 · {}", &[full])
+    }
+}
+
 pub fn short_summary(text: &str, limit: usize) -> String {
-    let flat: String = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim()
-        .to_string();
-    if flat.is_empty() || limit == 0 {
+    if limit == 0 {
+        return String::new();
+    }
+    let mut flat = String::with_capacity(text.len().min(256));
+    for word in text.split_whitespace() {
+        if !flat.is_empty() {
+            flat.push(' ');
+        }
+        flat.push_str(word);
+    }
+    if flat.is_empty() {
         return String::new();
     }
     config::clip_chars(&flat, limit)
@@ -188,6 +212,12 @@ pub fn parse_mention(
     members: &[(String, String)],
 ) -> (String, Option<(String, String)>) {
     let bytes = message.as_bytes();
+    // Longest name first so `@小王爷` wins over `@小王`; sort once per call instead of per `@`.
+    let mut ordered: Vec<&(String, String)> = members
+        .iter()
+        .filter(|(_, name)| !name.is_empty())
+        .collect();
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.1.chars().count()));
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != b'@' {
@@ -195,10 +225,7 @@ pub fn parse_mention(
             continue;
         }
         let start = i + 1;
-        // Longest name first so `@小王爷` wins over `@小王`.
-        let mut ordered: Vec<&(String, String)> = members.iter().collect();
-        ordered.sort_by_key(|a| std::cmp::Reverse(a.1.chars().count()));
-        for (bot_id, name) in ordered {
+        for (bot_id, name) in &ordered {
             if name.is_empty() || !message[start..].starts_with(name.as_str()) {
                 continue;
             }
@@ -237,12 +264,6 @@ pub fn prepare_forwarded_message(
         return None;
     }
     Some((task_prompt, target_bot_id, target_bot_name))
-}
-
-/// Picks the bot that claims a task using round-robin fairness among idle members.
-/// Busy bots are never returned; a directed task only considers its target.
-pub fn pick_claimant(members: &[Claimant], target_bot_id: &str, cursor: usize) -> Option<usize> {
-    pick_claimant_excluding(members, target_bot_id, cursor, "")
 }
 
 /// Picks an idle claimant while never choosing `exclude_bot_id` (the forwarding bot).
@@ -391,37 +412,33 @@ pub fn save(dir: &Path, file: &GroupTasksFile) -> Result<(), String> {
     config::write_private_json(dir, GROUP_TASKS_FILE_NAME, &text)
 }
 
-/// Counts pending and running group tasks for one group.
-pub fn group_counts(file: &GroupTasksFile, group_id: &str) -> (usize, usize) {
-    let mut queued = 0;
-    let mut running = 0;
-    for task in &file.tasks {
-        if task.group_id != group_id {
-            continue;
-        }
-        match task.status {
-            GroupTaskStatus::Queued => queued += 1,
-            GroupTaskStatus::Claimed => running += 1,
-            _ => {}
-        }
-    }
-    (queued, running)
-}
-
-/// Counts ready ("w") and executing ("r") bots from their busy flags.
-/// Each bot is either waiting to accept work or occupied with an execution.
-/// 从群内机器人的忙碌状态统计就绪（w）与执行中（r）数量。
-pub fn bot_state_counts<I: IntoIterator<Item = bool>>(busy_flags: I) -> (usize, usize) {
-    let mut ready = 0;
-    let mut running = 0;
-    for busy in busy_flags {
-        if busy {
-            running += 1;
-        } else {
-            ready += 1;
+/// Counts ready ("w") and executing ("r") bots per group in one pass over members.
+/// `members` yields `(group_id, busy)`; bots whose group is unknown are ignored.
+/// 一次遍历按群统计就绪（w）与执行中（r）的机器人数量。
+pub fn group_bot_counts<'a, I>(
+    group_ids: impl IntoIterator<Item = &'a str>,
+    members: I,
+) -> BTreeMap<String, (usize, usize)>
+where
+    I: IntoIterator<Item = (&'a str, bool)>,
+{
+    let mut by_group: BTreeMap<&str, (usize, usize)> = group_ids
+        .into_iter()
+        .map(|group_id| (group_id, (0usize, 0usize)))
+        .collect();
+    for (group_id, busy) in members {
+        if let Some(counts) = by_group.get_mut(group_id) {
+            if busy {
+                counts.1 += 1;
+            } else {
+                counts.0 += 1;
+            }
         }
     }
-    (ready, running)
+    by_group
+        .into_iter()
+        .map(|(group_id, counts)| (group_id.to_string(), counts))
+        .collect()
 }
 
 // ---------- 每个「我」独立的执行任务队列 ----------
@@ -526,7 +543,10 @@ pub fn enqueue_me_item(
         .filter(|item| item.me_role_id == req.me_role_id)
         .count();
     if count >= ME_QUEUE_LIMIT {
-        return Err(format!("「我」的执行队列已满（{ME_QUEUE_LIMIT}）"));
+        return Err(crate::i18n::format_tr(
+            "「我」的执行队列已满（{}）",
+            &[ME_QUEUE_LIMIT.to_string()],
+        ));
     }
     let now = crate::tasks::unix_now();
     let item = MeQueuedItem {
@@ -633,15 +653,6 @@ pub fn remove_me_item(file: &mut MeQueuesFile, item_id: &str) -> Option<MeQueued
 /// Removes all unexecuted items belonging to a deleted group.
 pub fn remove_me_items_for_group(file: &mut MeQueuesFile, group_id: &str) {
     file.items.retain(|item| item.group_id != group_id);
-}
-
-/// Links a queued item to its group task record (dispatched, awaiting a bot claim).
-pub fn mark_me_item_dispatched(file: &mut MeQueuesFile, item_id: &str, group_task_id: &str) {
-    if let Some(item) = file.items.iter_mut().find(|item| item.id == item_id) {
-        item.linked_group_task_id = group_task_id.to_string();
-        item.dispatched_at = Some(crate::tasks::unix_now());
-        item.retry_at = None;
-    }
 }
 
 /// Returns the unexecuted item linked to `group_task_id`, if any.

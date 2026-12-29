@@ -428,14 +428,6 @@ pub fn remove_by_id(file: &mut TasksFile, id: &str) -> bool {
     file.tasks.len() != before
 }
 
-/// 返回某机器人最早的一条排队任务。
-/// Returns the earliest queued task for a bot.
-pub fn next_queued_for_bot<'a>(file: &'a TasksFile, bot_id: &str) -> Option<&'a TaskRecord> {
-    file.tasks
-        .iter()
-        .find(|task| task.status == TaskStatus::Queued && task.bot_id == bot_id)
-}
-
 /// 提取重启后需要恢复的通知任务（按创建顺序）。
 /// Extracts queued notification tasks that must be restored after restart.
 pub fn pending_notify_jobs(file: &TasksFile) -> Vec<QueuedNotify> {
@@ -470,13 +462,4 @@ pub fn counts(file: &TasksFile) -> TaskCounts {
         }
     }
     result
-}
-
-/// 返回某机器人的排队任务数量。
-/// Returns the number of queued tasks for a bot.
-pub fn queued_count_for_bot(file: &TasksFile, bot_id: &str) -> usize {
-    file.tasks
-        .iter()
-        .filter(|task| task.status == TaskStatus::Queued && task.bot_id == bot_id)
-        .count()
 }

@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "isme"
-version = "2.11.24"
+version = "2.12.7"
 dependencies = [
  "async-channel",
  "gpui",

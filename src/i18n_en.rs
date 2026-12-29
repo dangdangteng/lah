@@ -34,10 +34,8 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "0 表示不限制；超过上限的请求会在发送前被拦截，输入区会显示预估拆分。",
         "0 means unlimited; requests over the cap are blocked before sending, and the composer shows the estimate breakdown.",
     ),
-    ("1 · 创建群聊（可选）", "1 · Create a group chat (optional)"),
     ("1–1000", "1–1000"),
     ("1–2 个字符", "1–2 characters"),
-    ("2 · 选择 CLI 创建机器人", "2 · Pick a CLI to create a bot"),
     ("> stderr / 日志：\\n\\n```\\n", "> stderr / log:\n\n```\n"),
     ("CLI Token 消耗", "CLI Token Usage"),
     ("CLI 升级结束：{} · {}", "CLI upgrade finished: {} · {}"),
@@ -329,15 +327,12 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "{} · {} backups · {} changes{git}",
     ),
     ("{} · {} 份", "{} · {} entries"),
-    ("{} · 已就绪", "{} · Ready"),
     ("{} · 当日无消耗", "{} · No usage today"),
-    ("{} · 未安装", "{} · Not installed"),
     ("{} · 未检测到可执行文件", "{} · executable not detected"),
     ("{} 个", "{} total"),
     ("{} 个 .md 文件", "{} .md files"),
     ("{} 个 CLI 可更新", "{} CLIs have updates"),
     ("{} 个 Skill · {} 启用", "{} Skills · {} enabled"),
-    ("{} 个 · {} 启用", "{} total · {} enabled"),
     (
         "{} 安装命令已执行完成，已自动重新检测。",
         "{} install command completed; version was re-detected automatically.",
@@ -443,10 +438,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("不支持 Webhook", "Webhook Disabled"),
     ("不生成，直接清空", "Skip and just clear"),
     ("不补跑", "Do not catch up"),
-    (
-        "不读取记忆文件（默认）",
-        "Do not read memory file (default)",
-    ),
     ("不限", "Any"),
     (
         "与上一次提交完全相同且间隔很短，已跳过重复请求。",
@@ -666,7 +657,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "允许规则（--allowed-tools）",
         "Allowed rules (--allowed-tools)",
     ),
-    ("允许读取记忆文件", "Allow reading memory file"),
     ("全局搜索", "Global search"),
     ("全局环境变量", "Global Environment Variables"),
     (
@@ -700,11 +690,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "{} Skills · {} enabled; use “Clear Chat · Generate Skill” on the chat page to distil conversations, or import external *.md files.",
     ),
     ("共 {} 条消息", "{} messages"),
-    ("关注标签", "Followed Tags"),
-    (
-        "关注标签，逗号分隔（如：构建、发布、告警）",
-        "Followed tags, comma-separated (e.g. build, release, alerts)",
-    ),
     ("关闭", "Close"),
     ("关闭 CLI token 消耗弹窗", "Close CLI token usage popup"),
     ("关闭主窗口", "Close main window"),
@@ -780,16 +765,11 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "写入群聊记录失败：{}",
         "Failed to write the group chat log: {}",
     ),
-    (
-        "写入群聊转发消息失败：{}",
-        "Failed to write forwarded message to group chat: {}",
-    ),
     ("凝练精华", "Skill Library"),
     (
         "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀",
         "Distill · Show Self · Task Queue · CLI Updates · Memory",
     ),
-    ("凝练精华管理", "Skill Library"),
     (
         "分别配置思维沉淀「无损合并」与「压缩合并」的自定义提示词和额外注入的 Skill；留空提示词时使用内置合并要求。随设置保存到 global.json。",
         "Configure custom prompts and extra injected Skills for lossless and compact memory merging; empty prompts use the built-in requirements. Saved to global.json with settings.",
@@ -926,7 +906,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("刷新", "Refresh"),
     ("刷新思维沉淀", "Refresh memory"),
-    ("刷新群聊记录", "Refresh Group Chat"),
     ("助手", "Assistant"),
     (
         "勾选/取消对话记忆文件：{rel}",
@@ -1018,10 +997,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("只读工具", "Read-only tools"),
     (
-        "可先创建群聊，再选择新机器人所属群聊与 CLI；也可稍后在机器人设置中调整群聊。",
-        "Create a group chat first, then choose its CLI bot; group chat membership can also be changed later in bot settings.",
-    ),
-    (
         "可在独立的「创建群聊」页先建群，再在这里选择；也可稍后在机器人设置中调整群聊。",
         "Create a group first on the standalone Create Group Chat page, then select it here; you can also change it later in bot settings.",
     ),
@@ -1106,9 +1081,9 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("喂给 AI：关", "Feed AI: Off"),
     ("喂给 AI：开", "Feed AI: On"),
     ("四", "Th"),
+    ("回到底部", "Back to bottom"),
     ("回滚到任务前", "Roll back to pre-task state"),
     ("回滚失败：{}", "Rollback failed: {}"),
-    ("回看每轮工程记忆", "Replay every run's engineering memory"),
     ("在外部打开群聊记录", "Open Log Externally"),
     (
         "在群聊下新建机器人（{group_id}）",
@@ -1210,6 +1185,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("实时", "Live"),
     ("实时跟踪中", "Live tracking"),
     ("审批策略", "Approval Policy"),
+    ("宽松", "Relaxed"),
     (
         "对应 Pi 的命令行参数，保存后在下一次调用时生效。",
         "CLI arguments for Pi; takes effect on the next invocation after saving.",
@@ -1293,7 +1269,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("展开侧栏", "Expand sidebar"),
     ("展开候选文件列表", "Expand candidate file list"),
-    ("展开工作台窗口", "Expand workbench window"),
     ("展开思考过程", "Expand thinking process"),
     ("展开新建工作空间表单", "Expand new workspace form"),
     ("展开模型菜单", "Expand model menu"),
@@ -1529,10 +1504,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Enabled duplicate submission suppression (identical submissions within {} seconds are not repeated).",
     ),
     (
-        "已恢复机器人的默认工作空间。",
-        "Restored the bot's default workspace.",
-    ),
-    (
         "已恢复默认工作目录，但保存到 bots.json 失败：{}",
         "Restored default working directory, but saving to bots.json failed: {}",
     ),
@@ -1733,7 +1704,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "所选目录不存在或不可访问：{}",
         "Selected directory does not exist or is inaccessible: {}",
     ),
-    ("手动工作空间", "Manual workspace"),
     ("打开 CLI 更新", "Open CLI Updates"),
     ("打开主窗口失败：{err}", "Failed to open main window: {err}"),
     ("打开多行提示词编辑", "Open multi-line prompt editor"),
@@ -1789,11 +1759,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "持久化到 {}；排队中的通知与定时任务在重启后会自动恢复。",
         "Persisted to {}; queued notifications and scheduled tasks are automatically restored on restart.",
     ),
-    ("按天生成汇报报告", "Generate reports by day"),
-    (
-        "按天选择时间范围，用模块内独立配置的机器人把记忆与群聊对话整理成 Markdown 报告（~/.isme/report/sb/boss）。",
-        "Pick a day range and let the module's own bot turn memories and group chat logs into a Markdown report (~/.isme/report/sb/boss).",
-    ),
     (
         "按空格切分后追加到 ssh，例如：-J jump-host -4。",
         "Split on spaces and appended to ssh, e.g. -J jump-host -4.",
@@ -1830,8 +1795,8 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("搜", "Search"),
     ("搜索", "Search"),
     (
-        "搜索对话、凝练精华、任务与思维沉淀…",
-        "Search chats, distilled Skills, tasks and memories…",
+        "搜索对话、群聊、凝练精华、任务与思维沉淀…",
+        "Search chats, group chats, distilled Skills, tasks and memories…",
     ),
     ("支持 Webhook", "Webhook Enabled"),
     (
@@ -1962,10 +1927,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("未加入群聊", "Not in a group chat"),
     ("未启用", "Disabled"),
     ("未安装", "Not installed"),
-    (
-        "未安装的 CLI 也可以先创建；聊天页会显示官方安装指引，安装后点击“重新检测”即可。",
-        "You can create a bot for a CLI that isn't installed yet; the chat page shows official install instructions, then click “Re-detect” after installing.",
-    ),
     ("未完成", "Unfinished"),
     ("未找到可取消的任务 {}", "Cancellable task {} not found"),
     ("未找到机器人「{}」", "Bot \"{}\" not found"),
@@ -2019,7 +1980,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("未选择机器人", "No bot selected"),
     ("本地不扫描", "Local scan off"),
     ("本地精炼", "Locally refined"),
-    ("本机 CLI 检测结果", "Local CLI detection results"),
     (
         "本机器人成功完成任务后，自动按配置通知其他机器人并启动它们的下一轮任务，或把结果转发给绑定的群聊「我」；机器人链路可配置成 A→B、B→A、B→C。",
         "After this bot finishes a task successfully, it notifies other bots to start their next run, or forwards the result to the bound \"Me\" in a group chat; bot chains can be A→B, B→A, B→C.",
@@ -2053,18 +2013,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "机器人「{}」· 已选 {} / {} 份记忆",
         "Bot \"{}\" · selected {} / {} memories",
     ),
-    (
-        "机器人名称「{}」已存在，请使用唯一名称",
-        "Bot name \"{}\" already exists; please use a unique name",
-    ),
     ("机器人名称不能为空", "Bot name cannot be empty"),
     (
         "机器人名称不能包含控制字符",
         "Bot name cannot contain control characters",
-    ),
-    (
-        "机器人名称不能超过 {} 个字符",
-        "Bot name cannot exceed {} characters",
     ),
     (
         "机器人已在当前会话创建，但保存到磁盘失败：{}",
@@ -2096,10 +2048,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("查看 CLI token 消耗", "View CLI token usage"),
     ("查看 CLI 更新", "View CLI Updates"),
     ("查看群聊管理", "View group management"),
-    (
-        "标签会写进群任务上下文供机器人判断；机器人认为结果相关时，在回复中 @我 或写「推送给我」即转发给本「我」并触发 Webhook。多个标签用逗号分隔。",
-        "Tags are injected into the group task context so bots can decide whether to push results. When a bot considers a result relevant, writing @me or \"push to me\" forwards it to this \"Me\" and triggers its webhook. Separate multiple tags with commas.",
-    ),
+    ("标准", "Standard"),
     ("根目录", "Root"),
     ("检查中", "Checking"),
     ("检查中…", "Checking…"),
@@ -2207,10 +2156,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     (
         "每轮任务结束（完成、失败或取消）都会自动写入一份完整记忆；记忆文件保存在 ~/.isme/memory/<机器人名称>/<日期 yyyyMMdd>/<机器人名称>_<创建时间>.md；在对话输入区可勾选这里的记忆喂给 AI，仓库内文件本身只读展示。",
         "After every run (done, failed or cancelled) a full memory is written to ~/.isme/memory/<BotName>/<Date yyyyMMdd>/<BotName>_<CreatedAt>.md; these memories can be selected in the composer to feed to the AI, and repository files are read-only.",
-    ),
-    (
-        "没有其他可切换的通知目标（同一目标不能重复通知）。",
-        "No other notification target available (the same target cannot be notified twice).",
     ),
     (
         "没有可添加的通知目标：需要另一个机器人，且同一目标不能重复添加。",
@@ -2385,13 +2330,13 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("精简上下文（省最多）", "Lean context (biggest savings)"),
     ("系统提示词：已启用", "System prompt: enabled"),
     ("系统提示词：未启用", "System prompt: disabled"),
+    ("紧凑", "Compact"),
     ("绑定 Skill", "Bound Skills"),
     ("绑定机器人（{}）", "Bound bots ({})"),
     ("结束拖动调整面板", "Ended panel resize drag"),
     ("结果", "Results"),
     ("缺少任务 ID", "Missing task ID"),
     ("群任务", "Group task"),
-    ("群任务空闲", "Group tasks idle"),
     (
         "群任务触发（来自「{}」）",
         "Group task triggered (from \"{}\")",
@@ -2421,6 +2366,15 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "群聊机器人已移入聊天内展示；这里可查看绑定了哪些机器人，并调整思维沉淀读取周期。",
         "Group bots are now shown inside the chat; view which bots are bound here and adjust the memory read interval.",
     ),
+    ("群聊框大小", "Group Box Size"),
+    (
+        "群聊框更大，点击区域更舒适",
+        "Larger group boxes with a more comfortable click target",
+    ),
+    (
+        "群聊框更紧凑，侧栏可容纳更多群聊",
+        "Tighter group boxes fit more groups in the sidebar",
+    ),
     ("群聊管理 · {}", "Group management · {}"),
     (
         "群里还没有消息，发一条试试；@机器人名 可定向派活。",
@@ -2436,10 +2390,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("自定义目录", "Custom folder"),
     ("自定义规则", "Custom rules"),
-    (
-        "至少需要两个机器人，才能配置通知目标。",
-        "At least two bots are required to configure notification targets.",
-    ),
     (
         "色盲友好蓝橙配色，不依赖红绿区分状态，静态无动画开销",
         "Colour-blind-friendly blue/orange palette, no red/green reliance, static with zero animation",
@@ -2581,6 +2531,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("读取群聊思维沉淀", "Read group memory file"),
     ("读取记忆「{}」失败：{}", "Failed to read memory “{}”: {}"),
     ("读取记忆目录失败", "Failed to read the memory directory"),
+    (
+        "调整侧栏群聊条目框的大小，立即生效并保存到本机 ui.json；选中的群聊底色随当前主题变化。",
+        "Adjust the sidebar group entry box size; applies immediately and saves to ui.json. The selected group background follows the active theme.",
+    ),
     ("超时（{} 秒）· {}", "Timed out ({} s) · {}"),
     ("跟随设置（{}）", "Follow Settings ({})"),
     ("身份", "Identity"),
@@ -2602,8 +2556,8 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Enter a task for the current bot; Enter to send",
     ),
     (
-        "输入关键词以搜索对话、凝练精华、任务与全局设置。",
-        "Enter keywords to search chats, distilled Skills, tasks and global settings.",
+        "输入关键词以搜索对话、群聊、凝练精华、任务与全局设置。",
+        "Enter keywords to search chats, group chats, distilled Skills, tasks and global settings.",
     ),
     ("输入单价", "Input unit price"),
     (
@@ -2794,10 +2748,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("黎明曙光", "Dawnlight"),
     ("默认", "Default"),
     (
-        "默认不主动读取 ~/.isme/memory/<群名>/<群名>.md；仅手动开启后，机器人派发任务时才会读取该群思维沉淀作为上下文，不会按轮次或时间自动同步。",
-        "Does not read ~/.isme/memory/<group>/<group>.md by default; only when manually enabled will bots read the group memory file as context while dispatching tasks, with no automatic sync by turns or time.",
-    ),
-    (
         "默认命令：{} · 已检测到 {}",
         "Default command: {} · detected {}",
     ),
@@ -2809,6 +2759,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "默认命令：{} · 未检测到；可点击“一键安装”，或先创建后在聊天页查看安装指引",
         "Default command: {} · not detected; click One-click Install, or create it first and view install guidance on the chat page",
     ),
+    ("默认群聊框大小", "Default group box size"),
     ("默认项目目录", "Default Project Directory"),
     (
         "鼠标按下 按钮={button} 位置=({:.0},{:.0}) 次数={} 修饰={}",

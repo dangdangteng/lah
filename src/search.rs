@@ -5,8 +5,8 @@
 /// One search result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchHit {
-    /// 分组名称（对话 / 凝练精华 / 任务 / 思维沉淀 / 设置）。
-    /// Section name (chat / skill / task / memory / settings).
+    /// 分组名称（对话 / 群聊 / 凝练精华 / 任务 / 思维沉淀 / 设置）。
+    /// Section name (chat / group chat / skill / task / memory / settings).
     pub section: String,
     /// 命中标题。
     /// Hit title.
@@ -14,7 +14,7 @@ pub struct SearchHit {
     /// 命中内容摘要。
     /// Short preview of the matched content.
     pub detail: String,
-    /// 跳转目标编码（`bot:<id>` / `studio:<tab>` / `global`）。
+    /// 跳转目标编码（`bot:<id>` / `group:<id>` / `studio:<tab>` / `global`）。
     /// Encoded navigation target.
     pub target: String,
 }
