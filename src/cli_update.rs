@@ -1,7 +1,7 @@
 //! Local CLI update monitor.
 //!
 //! Probes the installed version of each configured CLI, queries the official
-//! version source (npm registry, pip index, or the CLI's own `--check` command),
+//! version source (npm registry or the CLI's own `--check` command),
 //! and executes the provider's upgrade command when the user clicks "更新".
 //! Everything runs as short-lived local subprocesses: no extra crate, no daemon,
 //! no database, and no implicit upgrade without an explicit click.
@@ -30,8 +30,6 @@ const UPGRADE_TIMEOUT: Duration = Duration::from_secs(600);
 pub enum VersionSource {
     /// `npm view <package> version`
     Npm(&'static str),
-    /// `python3 -m pip index versions <package>`
-    Pip(&'static str),
     /// `<resolved command> <args>` (e.g. `qoderclicn update --check`)
     CheckArgs(&'static str),
     /// No reliable public version source; do not claim an update is available.
@@ -105,12 +103,7 @@ pub fn version_source(provider: Provider) -> VersionSource {
         Provider::Gemini => VersionSource::Npm("@google/gemini-cli"),
         Provider::Qwen => VersionSource::Npm("@qwen-code/qwen-code"),
         Provider::OpenCode => VersionSource::Npm("@opencode/cli"),
-        Provider::Aider => VersionSource::Pip("aider-chat"),
-        Provider::Copilot => VersionSource::Npm("@github/copilot"),
-        Provider::Crush => VersionSource::Npm("@charmland/crush"),
-        Provider::Amp => VersionSource::Npm("@sourcegraph/amp"),
-        Provider::Continue => VersionSource::Npm("@continuedev/cli"),
-        Provider::Kimi | Provider::Cursor | Provider::Goose | Provider::Dsh | Provider::Custom => {
+        Provider::Lac | Provider::Kimi | Provider::Dsh | Provider::Custom | Provider::Legacy => {
             VersionSource::None
         }
     }
@@ -132,7 +125,7 @@ pub fn update_command(provider: Provider, command: &str) -> String {
         Provider::Qoder => format!("{quoted} update"),
         Provider::WorkBuddy => format!("{quoted} update"),
         Provider::OpenCode => format!("{quoted} upgrade"),
-        Provider::Aider => "python3 -m pip install --upgrade aider-chat".to_string(),
+        Provider::Lac => format!("{quoted} update"),
         _ => provider.install_command().to_string(),
     }
 }
@@ -265,19 +258,6 @@ pub fn parse_check_output(text: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Parses the first available version from `pip index versions` output.
-pub fn parse_pip_versions(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("available versions:")
-            && let Some((_, rest)) = line.split_once(':')
-        {
-            return parse_version(rest);
-        }
-    }
-    parse_version(text)
 }
 
 /// Runs `/bin/sh -c <command>` with a timeout, returning combined output.
@@ -415,13 +395,6 @@ pub fn latest_version(
             )?;
             Ok(parse_version(&output))
         }
-        VersionSource::Pip(package) => {
-            let output = run_shell(
-                &format!("python3 -m pip index versions {}", shell_quote(package)),
-                LATEST_LOOKUP_TIMEOUT,
-            )?;
-            Ok(parse_pip_versions(&output))
-        }
         VersionSource::CheckArgs(args) => {
             let path = runner::resolve_command(provider, command)?;
             let mut parts = args.split_whitespace();
@@ -530,12 +503,10 @@ mod tests {
     }
 
     #[test]
-    fn parses_check_and_pip_outputs() {
+    fn parses_check_output() {
         let check = "Checking for updates...\nUpdate available: 1.2.5 -> 1.2.6\n";
         assert_eq!(parse_check_output(check), Some("1.2.6".into()));
         assert_eq!(parse_check_output("You are up to date"), None);
-        let pip = "aider-chat (2025.03.21)\nAvailable versions: 0.80.1, 0.80.0, 0.79.0";
-        assert_eq!(parse_pip_versions(pip), Some("0.80.1".into()));
     }
 
     #[test]

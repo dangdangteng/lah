@@ -11,7 +11,6 @@ pub const CONFIG_VERSION: u32 = 17;
 /// Max number of Skill ids bound to one bot.
 pub const BOT_MAX_BOUND_SKILLS: usize = 256;
 pub const HISTORIES_VERSION: u32 = 1;
-pub const THINKING_VERSION: u32 = 1;
 pub const UI_VERSION: u32 = 1;
 pub const GLOBAL_VERSION: u32 = 5;
 /// `boss.json` 版本号（展示自我模块的独立配置）。
@@ -59,7 +58,7 @@ pub fn normalize_avatar_style(style: &str) -> String {
 const BUNDLED_DSH: &str =
     "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     Pi,
@@ -72,20 +71,40 @@ pub enum Provider {
     Qwen,
     Kimi,
     OpenCode,
-    Aider,
-    Cursor,
-    Copilot,
-    Goose,
-    Crush,
-    Amp,
-    Continue,
+    Lac,
     /// Declarative user-defined CLI loaded from custom_clis.json.
     Custom,
+    /// Removed legacy CLI kept only so old bots.json entries still load safely.
+    Legacy,
+}
+
+impl<'de> Deserialize<'de> for Provider {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
+            "pi" => Provider::Pi,
+            "dsh" => Provider::Dsh,
+            "qoder" => Provider::Qoder,
+            "claude" => Provider::Claude,
+            "workbuddy" => Provider::WorkBuddy,
+            "codex" => Provider::Codex,
+            "gemini" => Provider::Gemini,
+            "qwen" => Provider::Qwen,
+            "kimi" => Provider::Kimi,
+            "opencode" => Provider::OpenCode,
+            "lac" => Provider::Lac,
+            "custom" => Provider::Custom,
+            _ => Provider::Legacy,
+        })
+    }
 }
 
 impl Provider {
     /// CLI providers selectable on the create page.
-    pub const ALL: [Provider; 17] = [
+    pub const ALL: [Provider; 11] = [
         Provider::Pi,
         Provider::Dsh,
         Provider::Qoder,
@@ -96,14 +115,36 @@ impl Provider {
         Provider::Qwen,
         Provider::Kimi,
         Provider::OpenCode,
-        Provider::Aider,
-        Provider::Cursor,
-        Provider::Copilot,
-        Provider::Goose,
-        Provider::Crush,
-        Provider::Amp,
-        Provider::Continue,
+        Provider::Lac,
     ];
+
+    /// Removed CLI provider names from earlier versions, mapped to `Provider::Legacy` on load.
+    pub fn is_removed_legacy_name(raw: &str) -> bool {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "aider" | "cursor" | "copilot" | "goose" | "crush" | "amp" | "continue"
+        )
+    }
+
+    /// 返回该 Provider 的稳定配置键（与 serde 小写名称一致），用于持久化按 CLI 聚合的数据。
+    /// Returns the stable config key (matching the lowercase serde name) for per-CLI persisted data.
+    pub fn key(self) -> &'static str {
+        match self {
+            Provider::Pi => "pi",
+            Provider::Dsh => "dsh",
+            Provider::Qoder => "qoder",
+            Provider::Claude => "claude",
+            Provider::WorkBuddy => "workbuddy",
+            Provider::Codex => "codex",
+            Provider::Gemini => "gemini",
+            Provider::Qwen => "qwen",
+            Provider::Kimi => "kimi",
+            Provider::OpenCode => "opencode",
+            Provider::Lac => "lac",
+            Provider::Custom => "custom",
+            Provider::Legacy => "legacy",
+        }
+    }
 
     /// 返回该 CLI Provider 的显示名称。
     /// Display name of this CLI provider.
@@ -119,14 +160,9 @@ impl Provider {
             Provider::Qwen => "Qwen Code",
             Provider::Kimi => "Kimi Code",
             Provider::OpenCode => "OpenCode",
-            Provider::Aider => "Aider",
-            Provider::Cursor => "Cursor CLI",
-            Provider::Copilot => "Copilot CLI",
-            Provider::Goose => "Goose CLI",
-            Provider::Crush => "Crush CLI",
-            Provider::Amp => "Amp CLI",
-            Provider::Continue => "Continue CLI",
+            Provider::Lac => "Lac CLI",
             Provider::Custom => "自定义 CLI",
+            Provider::Legacy => "已移除的 CLI",
         }
     }
 
@@ -144,14 +180,9 @@ impl Provider {
             Provider::Qwen => "Qwen 助手",
             Provider::Kimi => "Kimi 助手",
             Provider::OpenCode => "OpenCode 助手",
-            Provider::Aider => "Aider 助手",
-            Provider::Cursor => "Cursor 助手",
-            Provider::Copilot => "Copilot 助手",
-            Provider::Goose => "Goose 助手",
-            Provider::Crush => "Crush 助手",
-            Provider::Amp => "Amp 助手",
-            Provider::Continue => "Continue 助手",
+            Provider::Lac => "Lac 助手",
             Provider::Custom => "自定义助手",
+            Provider::Legacy => "旧版机器人",
         }
     }
 
@@ -169,14 +200,9 @@ impl Provider {
             Provider::Qwen => "W",
             Provider::Kimi => "K",
             Provider::OpenCode => "O",
-            Provider::Aider => "A",
-            Provider::Cursor => "Cu",
-            Provider::Copilot => "Co",
-            Provider::Goose => "Ge",
-            Provider::Crush => "Cr",
-            Provider::Amp => "Am",
-            Provider::Continue => "Cn",
+            Provider::Lac => "L",
             Provider::Custom => "自",
+            Provider::Legacy => "旧",
         }
     }
 
@@ -194,14 +220,9 @@ impl Provider {
             Provider::Qwen => 2,
             Provider::Kimi => 0,
             Provider::OpenCode => 3,
-            Provider::Aider => 4,
-            Provider::Cursor => 1,
-            Provider::Copilot => 5,
-            Provider::Goose => 0,
-            Provider::Crush => 3,
-            Provider::Amp => 1,
-            Provider::Continue => 2,
+            Provider::Lac => 5,
             Provider::Custom => 5,
+            Provider::Legacy => 5,
         }
     }
 
@@ -225,14 +246,9 @@ impl Provider {
             Provider::Qwen => "qwen".to_string(),
             Provider::Kimi => "kimi".to_string(),
             Provider::OpenCode => "opencode".to_string(),
-            Provider::Aider => "aider".to_string(),
-            Provider::Cursor => "cursor-agent".to_string(),
-            Provider::Copilot => "copilot".to_string(),
-            Provider::Goose => "goose".to_string(),
-            Provider::Crush => "crush".to_string(),
-            Provider::Amp => "amp".to_string(),
-            Provider::Continue => "cn".to_string(),
+            Provider::Lac => "lac".to_string(),
             Provider::Custom => String::new(),
+            Provider::Legacy => String::new(),
         }
     }
 
@@ -250,16 +266,9 @@ impl Provider {
             Provider::Qwen => "npm install -g @qwen-code/qwen-code",
             Provider::Kimi => "",
             Provider::OpenCode => "npm install -g @opencode/cli",
-            Provider::Aider => "python3 -m pip install aider-chat",
-            Provider::Cursor => "curl https://cursor.com/install -fsS | bash",
-            Provider::Copilot => "npm install -g @github/copilot",
-            Provider::Goose => {
-                "curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | bash"
-            }
-            Provider::Crush => "npm install -g @charmland/crush",
-            Provider::Amp => "npm install -g @sourcegraph/amp",
-            Provider::Continue => "npm install -g @continuedev/cli",
+            Provider::Lac => "",
             Provider::Custom => "",
+            Provider::Legacy => "",
         }
     }
 
@@ -297,29 +306,14 @@ impl Provider {
             Provider::OpenCode => {
                 "使用 npm 安装 @opencode/cli 或运行官方安装脚本；命令名为 opencode，首次使用可通过 opencode auth 配置模型服务商。"
             }
-            Provider::Aider => {
-                "使用 pip 安装 aider-chat（推荐在独立虚拟环境或 pipx 中安装）；命令名为 aider，需配置对应模型的 API Key。"
-            }
-            Provider::Cursor => {
-                "运行 Cursor 官方安装脚本后命令通常为 cursor-agent（部分环境也提供 agent）；需要 Cursor 账号登录或 CURSOR_API_KEY。"
-            }
-            Provider::Copilot => {
-                "使用 npm 安装 @github/copilot；命令名为 copilot，首次使用需执行 copilot 登录或设置 GH_TOKEN / GITHUB_TOKEN。"
-            }
-            Provider::Goose => {
-                "运行 Goose 官方 CLI 安装脚本或使用 Homebrew；命令名为 goose，首次使用需在配置中设置模型提供商与 API Key。"
-            }
-            Provider::Crush => {
-                "使用 Homebrew 安装 charmbracelet/tap/crush 或 npm 安装 @charmland/crush；命令名为 crush，可在项目或全局 crush.json 中配置模型。"
-            }
-            Provider::Amp => {
-                "使用 npm 安装 @sourcegraph/amp 或运行 Amp 官方安装脚本；命令名为 amp，首次使用需登录 Amp 账号。"
-            }
-            Provider::Continue => {
-                "使用 npm 安装 @continuedev/cli；命令名为 cn，需在 Continue 配置中设置模型。"
+            Provider::Lac => {
+                "本地 lac CLI（Rust 终端编码代理）：确保 lac 已安装并在 PATH（例如 ~/.local/bin/lac），也可在“设置”里把命令改为可执行文件的绝对路径；运行 lac doctor 可做环境自检。"
             }
             Provider::Custom => {
-                "自定义 CLI 由用户在创建页声明命令与参数模板后使用；请自行安装该 CLI 并确保可执行。"
+                "兼容已有自定义 CLI 声明（custom_clis.json）；请自行安装该 CLI 并确保可执行。"
+            }
+            Provider::Legacy => {
+                "该 CLI 已从支持列表移除；旧机器人仍保留在配置中，可在设置里修改命令或删除后重新创建受支持的机器人。"
             }
         }
     }
@@ -340,16 +334,9 @@ impl Provider {
                 "https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-command.html"
             }
             Provider::OpenCode => "https://opencode.ai/zh/docs/cli/commands",
-            Provider::Aider => "https://aider.chat/docs/scripting.html",
-            Provider::Cursor => "https://cursor.com/docs/cli/headless",
-            Provider::Copilot => {
-                "https://docs.github.com/zh/copilot/reference/copilot-cli-reference/cli-programmatic-reference"
-            }
-            Provider::Goose => "https://block.github.io/goose/docs/guides/goose-cli-commands",
-            Provider::Crush => "https://github.com/charmbracelet/crush",
-            Provider::Amp => "https://ampcode.com/docs/cli/execute-mode",
-            Provider::Continue => "https://docs.continue.dev",
+            Provider::Lac => "",
             Provider::Custom => "",
+            Provider::Legacy => "",
         }
     }
 
@@ -367,14 +354,11 @@ impl Provider {
             Provider::Qwen => "非交互调用：qwen -p <任务> --output-format stream-json",
             Provider::Kimi => "非交互调用：kimi -p --stdin，读取最终文本答复",
             Provider::OpenCode => "非交互调用：opencode run --model <模型> <任务>",
-            Provider::Aider => "非交互调用：aider --message <任务> --yes-always",
-            Provider::Cursor => "非交互调用：cursor-agent -p --trust <任务>",
-            Provider::Copilot => "非交互调用：copilot -p <任务> -s --no-ask-user",
-            Provider::Goose => "非交互调用：goose run -q -t <任务>",
-            Provider::Crush => "非交互调用：crush run -q <任务>",
-            Provider::Amp => "非交互调用：amp --execute --stream-json <任务>",
-            Provider::Continue => "非交互调用：cn -p <任务>",
+            Provider::Lac => {
+                "非交互调用：lac --ui inline --approval <策略> [--model <模型>] <任务>"
+            }
             Provider::Custom => "按自定义参数模板调用非交互 CLI（{prompt} 或 stdin 传任务）",
+            Provider::Legacy => "已移除的 CLI；仅保留旧配置以便查看与清理，不再支持执行",
         }
     }
 
@@ -385,7 +369,6 @@ impl Provider {
             Provider::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
             Provider::Qoder => &["low", "medium", "high", "xhigh", "max"],
             Provider::Claude => &["low", "medium", "high", "max"],
-            Provider::Copilot => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
             _ => &[],
         }
     }
@@ -415,8 +398,7 @@ impl Provider {
             Provider::Codex => &["read-only", "workspace-write", "danger-full-access"],
             Provider::Gemini => &["default", "auto_edit", "plan", "yolo"],
             Provider::Qwen => &["plan", "default", "auto-edit", "auto", "yolo"],
-            Provider::Cursor => &["plan", "ask", "force"],
-            Provider::Copilot => &["allow_all_tools", "assisted_approval"],
+            Provider::Lac => &["auto", "prompt", "strict"],
             _ => &[],
         }
     }
@@ -455,7 +437,6 @@ impl Provider {
                 | Provider::Claude
                 | Provider::WorkBuddy
                 | Provider::Qwen
-                | Provider::Goose
                 | Provider::Custom
         )
     }
@@ -469,7 +450,7 @@ impl Provider {
                 | Provider::Claude
                 | Provider::WorkBuddy
                 | Provider::Qwen
-                | Provider::Goose
+                | Provider::Lac
                 | Provider::Custom
         )
     }
@@ -598,6 +579,7 @@ impl BotConfig {
             thinking: String::new(),
             permission_mode: match provider {
                 Provider::Qoder => "accept_edits".to_string(),
+                Provider::Lac => "auto".to_string(),
                 _ => String::new(),
             },
             approve_project: false,
@@ -1238,10 +1220,6 @@ pub struct GlobalFile {
     /// Lean context: inject only a Skills manifest and memory excerpts instead of full text.
     #[serde(default)]
     pub lean_context: bool,
-    /// 单请求预估输入 token 上限；0 表示不限制。
-    /// Per-request estimated input token cap; zero means unlimited.
-    #[serde(default)]
-    pub max_request_input_tokens: u64,
     /// 每日总 token 预算，仅拦截定时/通知等自动触发；0 表示不限制。
     /// Daily total token budget for automatic triggers only; zero means unlimited.
     #[serde(default)]
@@ -1294,7 +1272,6 @@ impl Default for GlobalFile {
             merge_compact_skills: Vec::new(),
             auto_cli_update_check: default_auto_cli_update_check(),
             lean_context: false,
-            max_request_input_tokens: 0,
             daily_budget_tokens: 0,
             internal_bot_id: String::new(),
             dedupe_requests: false,
@@ -2090,77 +2067,6 @@ pub fn save_histories(dir: &Path, file: &HistoriesFile) -> Result<(), String> {
     write_private_json(dir, "histories.json", &data)
 }
 
-/// One persisted entry of the thinking-process panel in `thinking.json`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StoredThinkEntry {
-    #[serde(default)]
-    pub id: Option<String>,
-    /// `run` | `thought` | `tool` | `notice` | `error`
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub text: String,
-    /// `running` | `done` | `failed` | empty
-    #[serde(default)]
-    pub status: String,
-}
-
-/// Persisted thinking-process log of one bot.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
-pub struct StoredThinkLog {
-    #[serde(default)]
-    pub entries: Vec<StoredThinkEntry>,
-    #[serde(default)]
-    pub phase: String,
-    #[serde(default)]
-    pub duration_ms: Option<u64>,
-}
-
-/// Per-bot thinking-process logs keyed by `BotConfig::id`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ThinkingFile {
-    pub version: u32,
-    #[serde(default)]
-    pub bots: BTreeMap<String, StoredThinkLog>,
-}
-
-impl Default for ThinkingFile {
-    /// 默认空思考记录文件。
-    /// Default empty thinking log file.
-    fn default() -> Self {
-        ThinkingFile {
-            version: THINKING_VERSION,
-            bots: BTreeMap::new(),
-        }
-    }
-}
-
-/// 读取 `thinking.json`，缺失或损坏时回退空。
-/// Loads `thinking.json` from `dir`, falling back to empty when missing or corrupt.
-pub fn load_thinking(dir: &Path) -> Result<ThinkingFile, String> {
-    let path = dir.join("thinking.json");
-    match fs::read_to_string(&path) {
-        Ok(text) => {
-            let mut parsed: ThinkingFile = serde_json::from_str(&text)
-                .map_err(|e| format!("解析 {} 失败：{e}", shorten_home(&path)))?;
-            parsed.version = THINKING_VERSION;
-            Ok(parsed)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ThinkingFile::default()),
-        Err(e) => Err(format!("读取 {} 失败：{e}", shorten_home(&path))),
-    }
-}
-
-/// 保存 `thinking.json`。
-/// Saves `thinking.json` into `dir`.
-pub fn save_thinking(dir: &Path, file: &ThinkingFile) -> Result<(), String> {
-    let data =
-        serde_json::to_string_pretty(file).map_err(|e| format!("序列化思考记录失败：{e}"))?;
-    write_private_json(dir, "thinking.json", &data)
-}
-
 /// 返回群聊记录目录（`~/.isme/chat`，`ISME_CHAT_DIR` 可覆盖）。
 /// Default directory for group chat transcripts (`~/.isme/chat`); `ISME_CHAT_DIR` overrides it for testing.
 pub fn chat_dir() -> Result<PathBuf, String> {
@@ -2481,14 +2387,8 @@ pub fn configured_models_in(provider: Provider, home: &Path, cwd: Option<&Path>)
         Provider::Gemini => collect_gemini_models(&mut out, home, cwd),
         Provider::Qwen => collect_qwen_models(&mut out, home, cwd),
         Provider::Kimi => collect_kimi_models(&mut out, home),
-        Provider::Aider => collect_aider_models(&mut out, home, cwd),
-        Provider::Cursor => collect_cursor_models(&mut out, home, cwd),
-        Provider::Copilot => collect_copilot_models(&mut out, home),
-        Provider::Goose => collect_goose_models(&mut out, home),
-        Provider::Crush => collect_crush_models(&mut out, home, cwd),
-        Provider::Amp => collect_amp_models(&mut out, home),
-        Provider::Continue => collect_continue_models(&mut out, home),
-        Provider::Dsh | Provider::Custom => {}
+        Provider::Lac => collect_lac_models(&mut out, home, cwd),
+        Provider::Dsh | Provider::Custom | Provider::Legacy => {}
     }
     out.models
 }
@@ -2958,6 +2858,86 @@ fn collect_qwen_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Path>
     }
 }
 
+/// 从 lac CLI 本地配置收集模型（全局配置与项目级 `.lac/config.toml` 的根级 `model`）。
+/// Collects models configured for the lac CLI (root `model` of the global config and project `.lac/config.toml`).
+fn collect_lac_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Path>) {
+    let mut paths = vec![
+        home.join(".lac/config/config.toml"),
+        home.join("Library/Application Support/lac/config.toml"),
+        home.join(".config/lac/config.toml"),
+    ];
+    if let Some(dir) = cwd {
+        paths.push(dir.join(".lac/config.toml"));
+    }
+    for path in paths {
+        if let Some(text) = read_config_text(&path, MODEL_CONFIG_MAX_BYTES)
+            && let Some(model) = parse_toml_root_string(&text, "model")
+        {
+            out.push(&model);
+        }
+    }
+}
+
+/// 返回 lac 可能写入运行日志的目录（按优先级排序）。
+/// Returns candidate directories where lac writes its run logs, in priority order.
+///
+/// 优先级与 lac 一致：`LAC_LOG_DIR` 环境变量 > 项目 `.lac/config.toml` 的根级 `log_dir`
+/// > 全局配置的 `log_dir` > 默认 `~/.lac/log`（附带旧版 `~/Library/Application Support/lac/log`）。
+pub fn lac_log_dirs(home: &Path, cwd: Option<&Path>, env_dir: Option<&str>) -> Vec<PathBuf> {
+    let expand = |raw: &str| -> PathBuf {
+        let trimmed = raw.trim();
+        if trimmed == "~" {
+            return home.to_path_buf();
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            return home.join(rest);
+        }
+        PathBuf::from(trimmed)
+    };
+    if let Some(raw) = env_dir.map(str::trim).filter(|raw| !raw.is_empty()) {
+        return vec![expand(raw)];
+    }
+    let mut configs = Vec::new();
+    if let Some(dir) = cwd {
+        configs.push(dir.join(".lac/config.toml"));
+    }
+    configs.push(home.join(".lac/config/config.toml"));
+    configs.push(home.join(".config/lac/config.toml"));
+    configs.push(home.join("Library/Application Support/lac/config.toml"));
+    for path in configs {
+        if let Some(text) = read_config_text(&path, MODEL_CONFIG_MAX_BYTES)
+            && let Some(dir) = parse_toml_root_string(&text, "log_dir")
+        {
+            return vec![expand(&dir)];
+        }
+    }
+    vec![
+        home.join(".lac/log"),
+        home.join("Library/Application Support/lac/log"),
+    ]
+}
+
+/// 读取 TOML 根级（首个 `[section]` 之前）字符串键的值；忽略注释行。
+/// Reads a root-level (before the first `[section]`) TOML string key, ignoring comments.
+fn parse_toml_root_string(text: &str, key: &str) -> Option<String> {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        if name.trim() == key {
+            return parse_toml_string(value);
+        }
+    }
+    None
+}
+
 /// 从 Kimi CLI 本地配置收集模型。
 /// Collects models configured for Kimi CLI.
 fn collect_kimi_models(out: &mut ModelCollector, home: &Path) {
@@ -3059,393 +3039,6 @@ fn collect_kimi_toml(out: &mut ModelCollector, text: &str) {
             }
         }
     }
-}
-
-/// 从 Aider 本地配置收集模型。
-/// Collects models configured for Aider.
-fn collect_aider_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Path>) {
-    let mut dirs = vec![home.to_path_buf()];
-    if let Some(dir) = cwd {
-        dirs.push(dir.to_path_buf());
-    }
-    for dir in &dirs {
-        for name in [".aider.conf.yml", ".aider.conf.yaml"] {
-            if let Some(text) = read_config_text(&dir.join(name), MODEL_CONFIG_MAX_BYTES) {
-                for raw in text.lines() {
-                    let line = raw.trim();
-                    if line.is_empty() || line.starts_with('#') {
-                        continue;
-                    }
-                    let Some((key, value)) = line.split_once(':') else {
-                        continue;
-                    };
-                    if !matches!(key.trim(), "model" | "weak-model" | "editor-model") {
-                        continue;
-                    }
-                    let value = yaml_scalar(value);
-                    if !value.is_empty() {
-                        out.push(&value);
-                    }
-                }
-            }
-        }
-        if let Some(text) = read_config_text(
-            &dir.join(".aider.model.settings.yml"),
-            MODEL_CONFIG_MAX_BYTES,
-        ) {
-            for raw in text.lines() {
-                let Some(rest) = raw.trim_start().strip_prefix("- ") else {
-                    continue;
-                };
-                let Some((key, value)) = rest.trim_start().split_once(':') else {
-                    continue;
-                };
-                if key.trim() != "name" {
-                    continue;
-                }
-                let value = yaml_scalar(value);
-                if !value.is_empty() && value != "aider/extra_params" {
-                    out.push(&value);
-                }
-            }
-        }
-        if let Some(value) = read_json_file(&dir.join(".aider.model.metadata.json"), false)
-            && let Some(map) = value.as_object()
-        {
-            for key in map.keys() {
-                out.push(key);
-            }
-        }
-    }
-}
-
-/// 从 Cursor CLI 本地配置收集模型。
-/// Collects models configured for Cursor CLI.
-fn collect_cursor_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Path>) {
-    let mut paths = vec![home.join(".cursor/cli-config.json")];
-    if let Some(dir) = cwd {
-        paths.push(dir.join(".cursor/cli.json"));
-        paths.push(dir.join(".cursor/cli-config.json"));
-    }
-    for path in paths {
-        if let Some(value) = read_json_file(&path, false) {
-            collect_model_fields(out, &value);
-        }
-    }
-}
-
-/// 递归地从 JSON 的 `model` / `models` 字段收集模型名。
-/// Recursively collects model names from `model` / `models` JSON fields.
-fn collect_model_fields(out: &mut ModelCollector, value: &serde_json::Value) {
-    if let Some(model) = value.get("model") {
-        match model {
-            serde_json::Value::String(name) => out.push(name),
-            serde_json::Value::Object(map) => {
-                let name = map
-                    .get("model")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| map.get("id").and_then(|v| v.as_str()))
-                    .or_else(|| map.get("name").and_then(|v| v.as_str()));
-                if let Some(name) = name {
-                    out.push(name);
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(models) = value.get("models").and_then(|v| v.as_array()) {
-        for item in models {
-            match item {
-                serde_json::Value::String(name) => out.push(name),
-                _ => collect_model_fields(out, item),
-            }
-        }
-    }
-}
-
-/// 从 GitHub Copilot CLI 本地配置收集模型。
-/// Collects models configured for GitHub Copilot CLI.
-fn collect_copilot_models(out: &mut ModelCollector, home: &Path) {
-    for name in ["config.json", "config"] {
-        if let Some(value) = read_json_file(&home.join(".copilot").join(name), false) {
-            collect_model_fields(out, &value);
-        }
-    }
-}
-
-/// 从 Goose 本地配置收集模型。
-/// Collects models configured for Goose.
-fn collect_goose_models(out: &mut ModelCollector, home: &Path) {
-    let dir = home.join(".config/goose");
-    for name in ["config.yaml", "config.yml", "profiles.yaml", "profiles.yml"] {
-        let Some(text) = read_config_text(&dir.join(name), MODEL_CONFIG_MAX_BYTES) else {
-            continue;
-        };
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some((key, value)) = line.split_once(':') else {
-                continue;
-            };
-            let key = key.trim();
-            if key == "GOOSE_MODEL" || (key.starts_with("GOOSE_") && key.ends_with("_MODEL")) {
-                let value = yaml_scalar(value);
-                if !value.is_empty() {
-                    out.push(&value);
-                }
-            }
-        }
-    }
-    if let Ok(entries) = fs::read_dir(dir.join("custom_providers")) {
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
-            .collect();
-        paths.sort();
-        for path in paths {
-            let Some(value) = read_json_file(&path, false) else {
-                continue;
-            };
-            if let Some(models) = value.get("models").and_then(|v| v.as_array()) {
-                for item in models {
-                    let name = item
-                        .as_str()
-                        .or_else(|| item.get("name").and_then(|v| v.as_str()));
-                    if let Some(name) = name {
-                        out.push(name);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// 从 Crush 本地配置收集模型。
-/// Collects models configured for Crush.
-fn collect_crush_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Path>) {
-    let mut paths = vec![
-        home.join(".config/crush/crush.jsonc"),
-        home.join(".config/crush/crush.json"),
-    ];
-    if let Some(dir) = cwd {
-        paths.push(dir.join(".crush.json"));
-        paths.push(dir.join("crush.json"));
-    }
-    for path in paths {
-        let jsonc = path.extension().and_then(|e| e.to_str()) == Some("jsonc");
-        let Some(value) = read_json_file(&path, jsonc) else {
-            continue;
-        };
-        if let Some(providers) = value.get("providers").and_then(|v| v.as_object()) {
-            for (provider_id, provider) in providers {
-                if let Some(model) = provider.get("model").and_then(|v| v.as_str()) {
-                    out.push_qualified(provider_id, model);
-                }
-                if let Some(models) = provider.get("models").and_then(|v| v.as_array()) {
-                    for item in models {
-                        let id = item
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .or_else(|| item.get("name").and_then(|v| v.as_str()))
-                            .or_else(|| item.as_str());
-                        if let Some(id) = id {
-                            out.push_qualified(provider_id, id);
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(models) = value.get("models").and_then(|v| v.as_object()) {
-            for model in models.values() {
-                match model {
-                    serde_json::Value::String(name) => out.push(name),
-                    serde_json::Value::Object(map) => {
-                        let provider = map.get("provider").and_then(|v| v.as_str()).unwrap_or("");
-                        let Some(name) = map.get("model").and_then(|v| v.as_str()) else {
-                            continue;
-                        };
-                        if provider.is_empty() {
-                            out.push(name);
-                        } else {
-                            out.push_qualified(provider, name);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-}
-
-/// 从 Amp 本地配置收集模型。
-/// Collects models configured for Amp.
-fn collect_amp_models(out: &mut ModelCollector, home: &Path) {
-    for name in ["settings.json", "settings.jsonc"] {
-        let path = home.join(".config/amp").join(name);
-        let jsonc = path.extension().and_then(|e| e.to_str()) == Some("jsonc");
-        let Some(value) = read_json_file(&path, jsonc) else {
-            continue;
-        };
-        if let Some(map) = value.as_object() {
-            for (key, item) in map {
-                if (key == "model" || key.ends_with(".model"))
-                    && item.is_string()
-                    && let Some(model) = item.as_str()
-                {
-                    out.push(model);
-                }
-            }
-        }
-    }
-}
-
-/// 从 Continue 本地配置收集模型。
-/// Collects models configured for Continue.
-fn collect_continue_models(out: &mut ModelCollector, home: &Path) {
-    let dir = home.join(".continue");
-    for name in ["config.yaml", "config.yml"] {
-        if let Some(text) = read_config_text(&dir.join(name), MODEL_CONFIG_MAX_BYTES) {
-            collect_continue_yaml(out, &text);
-        }
-    }
-    if let Some(value) = read_json_file(&dir.join("config.json"), false) {
-        if let Some(models) = value.get("models").and_then(|v| v.as_array()) {
-            for item in models {
-                continue_model_from_parts(
-                    out,
-                    item.get("provider").and_then(|v| v.as_str()),
-                    item.get("model").and_then(|v| v.as_str()),
-                    item.get("uses").and_then(|v| v.as_str()),
-                );
-            }
-        }
-        for key in ["tabAutocompleteModel", "embeddingsProvider", "reranker"] {
-            if let Some(item) = value.get(key) {
-                let Some(model) = item.get("model").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let provider = item.get("provider").and_then(|v| v.as_str());
-                continue_model_from_parts(out, provider, Some(model), None);
-            }
-        }
-    }
-}
-
-/// 根据 provider / model / uses 组合记录一个 Continue 模型。
-/// Records a Continue model from its provider / model / uses parts.
-fn continue_model_from_parts(
-    out: &mut ModelCollector,
-    provider: Option<&str>,
-    model: Option<&str>,
-    uses: Option<&str>,
-) {
-    if let Some(uses) = uses.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push(uses);
-    }
-    let Some(model) = model
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "AUTODETECT")
-    else {
-        return;
-    };
-    match provider.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(provider) => out.push_qualified(provider, model),
-        None => out.push(model),
-    }
-}
-
-#[derive(Default)]
-struct ContinueItem {
-    provider: Option<String>,
-    model: Option<String>,
-    uses: Option<String>,
-}
-
-/// 把一行 `key: value` 写入正在解析的 Continue 条目。
-/// Applies one `key: value` line to the Continue item being parsed.
-fn apply_continue_field(item: &mut ContinueItem, content: &str) {
-    let Some((key, value)) = content.split_once(':') else {
-        return;
-    };
-    let value = yaml_scalar(value);
-    if value.is_empty() {
-        return;
-    }
-    match key.trim() {
-        "provider" => item.provider = Some(value),
-        "model" => item.model = Some(value),
-        "uses" => item.uses = Some(value),
-        _ => {}
-    }
-}
-
-/// 结束当前 Continue 条目并收集其模型。
-/// Flushes the current Continue item into the model collector.
-fn flush_continue_item(out: &mut ModelCollector, item: &mut Option<ContinueItem>) {
-    if let Some(done) = item.take() {
-        continue_model_from_parts(
-            out,
-            done.provider.as_deref(),
-            done.model.as_deref(),
-            done.uses.as_deref(),
-        );
-    }
-}
-
-/// 解析 Continue 的 YAML 配置文本以收集模型。
-/// Parses models from a Continue YAML config text.
-fn collect_continue_yaml(out: &mut ModelCollector, text: &str) {
-    let mut in_models = false;
-    let mut item: Option<ContinueItem> = None;
-    let mut item_indent = 0usize;
-    for raw in text.lines() {
-        let line = raw.trim_end();
-        let trimmed = line.trim_start();
-        let indent = line.chars().count() - trimmed.chars().count();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if !in_models {
-            if indent == 0 && trimmed.starts_with("models:") {
-                in_models = true;
-            }
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("- ") {
-            if item.is_none() || indent <= item_indent {
-                flush_continue_item(out, &mut item);
-                item_indent = indent;
-                item = Some(ContinueItem::default());
-                if let Some(current) = item.as_mut() {
-                    apply_continue_field(current, rest.trim());
-                }
-            }
-            continue;
-        }
-        if trimmed == "-" {
-            if item.is_none() || indent <= item_indent {
-                flush_continue_item(out, &mut item);
-                item_indent = indent;
-                item = Some(ContinueItem::default());
-            }
-            continue;
-        }
-        if item.is_none() {
-            continue;
-        }
-        if indent <= item_indent {
-            flush_continue_item(out, &mut item);
-            in_models = false;
-            continue;
-        }
-        if let Some(current) = item.as_mut() {
-            apply_continue_field(current, trimmed);
-        }
-    }
-    flush_continue_item(out, &mut item);
 }
 
 /// 去掉一行中的 TOML 注释（尊重引号内的 `#`）。
@@ -3613,51 +3206,6 @@ fn parse_toml_string_list(text: &str) -> Vec<String> {
     out
 }
 
-/// 解析 YAML 标量：去引号并根据引号类型还原转义。
-/// Parses a YAML scalar: unquotes quoted forms and trims plain ones.
-fn yaml_scalar(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let first = trimmed.chars().next().unwrap_or('\0');
-    if first == '"' || first == '\'' {
-        let mut out = String::new();
-        let mut escaped = false;
-        for c in trimmed.chars().skip(1) {
-            if first == '"' {
-                if escaped {
-                    out.push(c);
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == '"' {
-                    break;
-                } else {
-                    out.push(c);
-                }
-            } else if c == '\'' {
-                break;
-            } else {
-                out.push(c);
-            }
-        }
-        return out.trim().to_string();
-    }
-    let mut end = trimmed.len();
-    for (index, c) in trimmed.char_indices() {
-        if c == '#' && index > 0 && trimmed.as_bytes()[index - 1] == b' ' {
-            end = index;
-            break;
-        }
-    }
-    trimmed[..end]
-        .trim()
-        .trim_end_matches(',')
-        .trim()
-        .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3739,52 +3287,6 @@ mod tests {
         };
         let normalized = normalize(file);
         assert_eq!(normalized.bots.len(), 1);
-    }
-
-    /// 验证思考记录保存 / 读取往返并保留全文。
-    /// Checks that thinking logs round-trip and keep their full text.
-    #[test]
-    fn thinking_logs_round_trip_and_keep_full_text() {
-        let dir = std::env::temp_dir().join(format!("isme-thinking-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let long = "思".repeat(5000);
-        let mut file = ThinkingFile::default();
-        file.bots.insert(
-            "bot-1".to_string(),
-            StoredThinkLog {
-                entries: vec![
-                    StoredThinkEntry {
-                        id: None,
-                        kind: "run".to_string(),
-                        title: "第 1 次运行 · 10:00:00".to_string(),
-                        text: String::new(),
-                        status: String::new(),
-                    },
-                    StoredThinkEntry {
-                        id: None,
-                        kind: "thought".to_string(),
-                        title: "思考".to_string(),
-                        text: long.clone(),
-                        status: String::new(),
-                    },
-                    StoredThinkEntry {
-                        id: Some("tool-1".to_string()),
-                        kind: "tool".to_string(),
-                        title: "read_file".to_string(),
-                        text: "src/main.rs".to_string(),
-                        status: "done".to_string(),
-                    },
-                ],
-                phase: "完成".to_string(),
-                duration_ms: Some(1200),
-            },
-        );
-        save_thinking(&dir, &file).unwrap();
-        let loaded = load_thinking(&dir).unwrap();
-        assert_eq!(loaded.bots["bot-1"].entries.len(), 3);
-        assert_eq!(loaded.bots["bot-1"].entries[1].text.len(), long.len());
-        assert_eq!(loaded.bots["bot-1"].duration_ms, Some(1200));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 验证缺少 SSH 字段的旧配置默认按本地处理。
@@ -3928,7 +3430,6 @@ mod tests {
             merge_compact_skills: vec!["s2".to_string()],
             auto_cli_update_check: false,
             lean_context: true,
-            max_request_input_tokens: 12_000,
             daily_budget_tokens: 100_000,
             internal_bot_id: "  bot-1  ".to_string(),
             dedupe_requests: true,
@@ -3949,7 +3450,6 @@ mod tests {
         assert_eq!(loaded.merge_compact_skills, vec!["s2".to_string()]);
         assert!(!loaded.auto_cli_update_check);
         assert!(loaded.lean_context);
-        assert_eq!(loaded.max_request_input_tokens, 12_000);
         assert_eq!(loaded.daily_budget_tokens, 100_000);
         assert_eq!(loaded.internal_bot_id, "bot-1");
         assert!(loaded.dedupe_requests);
@@ -3984,7 +3484,7 @@ mod tests {
         };
         let c = BotConfig {
             name: "丙".to_string(),
-            ..BotConfig::default_for(Provider::Goose)
+            ..BotConfig::default_for(Provider::Qwen)
         };
         let file = BotsFile {
             version: 6,

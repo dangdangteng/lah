@@ -122,15 +122,6 @@ pub struct MemorySkill {
     pub content: String,
 }
 
-/// One entry of the run's thinking / tool-call process.
-#[derive(Clone, Debug, Default)]
-pub struct MemoryStep {
-    pub kind: String,
-    pub title: String,
-    pub text: String,
-    pub status: String,
-}
-
 /// One changed file detected against the workspace baseline.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryChange {
@@ -174,7 +165,6 @@ pub struct MemoryRecord {
     pub extra_args: String,
     pub result: String,
     pub stderr_tail: String,
-    pub steps: Vec<MemoryStep>,
     pub changes: Vec<MemoryChange>,
     pub changes_note: String,
 }
@@ -260,7 +250,7 @@ pub fn render_markdown(record: &MemoryRecord) -> String {
         record.started_at.trim()
     ));
     out.push_str(
-        "> IsMe「思维沉淀」自动生成：完整记录本轮任务使用的机器人配置、任务输入、执行结果、思考与工具调用过程以及改动文件。阅读本文件即可复现本轮内容。\n\n",
+        "> IsMe「思维沉淀」自动生成：完整记录本轮任务使用的机器人配置、任务输入、执行结果与改动文件。阅读本文件即可复现本轮内容。\n\n",
     );
 
     out.push_str("## 一、任务概览\n");
@@ -385,37 +375,7 @@ pub fn render_markdown(record: &MemoryRecord) -> String {
         out.push('\n');
     }
 
-    out.push_str("## 六、思考与工具调用过程\n\n");
-    if record.steps.is_empty() {
-        out.push_str("本轮未捕获到思考或工具调用记录。\n\n");
-    } else {
-        for (index, step) in record.steps.iter().enumerate() {
-            let kind = if step.kind.trim().is_empty() {
-                "过程"
-            } else {
-                step.kind.trim()
-            };
-            let title = step.title.trim();
-            let status = step.status.trim();
-            let mut heading = format!("### 过程 {} · {}", index + 1, kind);
-            if !title.is_empty() && title != kind {
-                heading.push_str(&format!("：{title}"));
-            }
-            if !status.is_empty() {
-                heading.push_str(&format!("（{status}）"));
-            }
-            out.push_str(&heading);
-            out.push_str("\n\n");
-            if step.text.trim().is_empty() {
-                out.push_str("（无文本明细）\n\n");
-            } else {
-                code_block(&mut out, "text", &step.text);
-                out.push('\n');
-            }
-        }
-    }
-
-    out.push_str("## 七、本轮改动文件\n\n");
+    out.push_str("## 六、本轮改动文件\n\n");
     if record.changes.is_empty() {
         let note = record.changes_note.trim();
         if note.is_empty() {
@@ -441,7 +401,7 @@ pub fn render_markdown(record: &MemoryRecord) -> String {
         out.push('\n');
     }
 
-    out.push_str("## 八、复现指引\n\n");
+    out.push_str("## 七、复现指引\n\n");
     out.push_str(&format!(
         "1. 准备机器人：在 IsMe 中新建或使用一个「{}」机器人，按上方「机器人配置」填写模型、角色、系统提示词、Skill 与权限/工具选项。\n",
         record.provider.trim()
@@ -462,9 +422,7 @@ pub fn render_markdown(record: &MemoryRecord) -> String {
     out.push_str(
         "3. 发送任务：把「用户原始输入」发送给该机器人；若「实际发给 CLI 的任务文本」与输入不同，请确保 CLI 收到的文本与它一致（或直接按上方 CLI 命令与参数执行，并按标注的方式传入任务文本）。\n",
     );
-    out.push_str(
-        "4. 核对结果：对照「本轮结果」「思考与工具调用过程」与「本轮改动文件」检查复现结果是否一致。\n",
-    );
+    out.push_str("4. 核对结果：对照「本轮结果」与「本轮改动文件」检查复现结果是否一致。\n");
     out
 }
 
@@ -985,10 +943,10 @@ impl MergeMode {
     fn instruction(self) -> &'static str {
         match self {
             MergeMode::Lossless => {
-                "无损合并：完整保留每份记忆的全部信息与细节——任务目标、用户输入、实际任务文本、机器人配置（CLI、模型、角色、系统提示词、Skill、权限与参数）、结果与报错、思考与工具调用过程、改动文件路径与行数、复现步骤。不得省略、概括或改写任何路径、命令、参数、数字、代码与报错文本；可以做的只有去掉重复的章节标题、按时间先后重新编排并统一标题层级。"
+                "无损合并：完整保留每份记忆的全部信息与细节——任务目标、用户输入、实际任务文本、机器人配置（CLI、模型、角色、系统提示词、Skill、权限与参数）、结果与报错、改动文件路径与行数、复现步骤。不得省略、概括或改写任何路径、命令、参数、数字、代码与报错文本；可以做的只有去掉重复的章节标题、按时间先后重新编排并统一标题层级。"
             }
             MergeMode::Compact => {
-                "压缩合并：提炼出一份精简但仍可复现的记忆——保留每份记忆的任务目标、关键决策与原因、实际执行的命令与参数、最终结果、改动文件、未解决的问题与失败原因；删除重复内容、冗长的思考与过程细节、无关输出。整体篇幅尽量压缩到原始内容的三分之一以内；路径、命令、代码与报错保持原文。"
+                "压缩合并：提炼出一份精简但仍可复现的记忆——保留每份记忆的任务目标、关键决策与原因、实际执行的命令与参数、最终结果、改动文件、未解决的问题与失败原因；删除重复内容与无关输出。整体篇幅尽量压缩到原始内容的三分之一以内；路径、命令、代码与报错保持原文。"
             }
         }
     }
@@ -1182,12 +1140,6 @@ mod tests {
                 content: "只输出严重问题".to_string(),
             }],
             result: "已修复并补充测试".to_string(),
-            steps: vec![MemoryStep {
-                kind: "工具".to_string(),
-                title: "Bash".to_string(),
-                text: "cargo test".to_string(),
-                status: "完成".to_string(),
-            }],
             changes: vec![MemoryChange {
                 badge: "M".to_string(),
                 path: "src/login.rs".to_string(),
@@ -1251,7 +1203,7 @@ mod tests {
         assert!(text.contains("只输出严重问题"));
         assert!(text.contains("包含 ``` 围栏的输出"));
         assert!(text.contains("- `M` `src/login.rs`（+12 -3）"));
-        assert!(text.contains("## 八、复现指引"));
+        assert!(text.contains("## 七、复现指引"));
         assert!(text.contains("喂给 AI 了 1 份记忆"));
         assert!(text.contains("`研发助手/20261225/研发助手_2026-12-25_15-05-12.md`"));
         // Longer fence keeps embedded triple backticks intact.

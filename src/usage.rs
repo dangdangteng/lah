@@ -6,6 +6,8 @@ use crate::config;
 use crate::trigger;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Current schema version of usage.json.
@@ -344,6 +346,217 @@ impl UsageScanner {
         let rest = std::mem::take(&mut self.pending);
         parse_usage_line(&rest)
     }
+}
+
+/// 从 lac 的 JSONL 运行日志中读取指定进程本次运行的真实 token 用量。
+/// Reads the real token usage of one lac process from its JSONL run logs.
+///
+/// lac inline 只打印总 token 统计，输入/输出拆分记录在 `~/.lac/log/lac-YYYY-MM-DD.jsonl`
+/// （或 `log_dir` 指定目录）的 `llm.response` / `agent.run.end` 事件中。先按 `app.start`
+/// 的 pid 定位本次进程，再按会话时间戳前缀与工作目录匹配会话，最后汇总该会话的 token。
+pub fn lac_usage_from_logs(
+    log_dirs: &[PathBuf],
+    pid: u32,
+    since: SystemTime,
+) -> Option<UsageSample> {
+    let pid_needle = format!("\"pid\":{pid}");
+    let cutoff = since
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(since);
+    for dir in log_dirs {
+        if let Some(sample) = lac_usage_in_dir(dir, pid, &pid_needle, cutoff) {
+            return Some(sample);
+        }
+    }
+    None
+}
+
+/// 在单个日志目录中查找指定 lac 进程的用量；找不到时返回 None。
+/// Looks up one lac process's usage inside a single log directory; returns None when absent.
+fn lac_usage_in_dir(
+    dir: &Path,
+    pid: u32,
+    pid_needle: &str,
+    cutoff: SystemTime,
+) -> Option<UsageSample> {
+    let mut files: Vec<(SystemTime, PathBuf)> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("lac-") || !name.ends_with(".jsonl") {
+                return None;
+            }
+            let mtime = entry.metadata().ok()?.modified().ok()?;
+            // 只扫描本次运行前后仍在写入的日志文件，避免 pid 复用命中旧进程。
+            if mtime < cutoff {
+                return None;
+            }
+            Some((mtime, entry.path()))
+        })
+        .collect();
+    // 按修改时间升序：同日轮转出的 `.1.jsonl` 早于当前 `.jsonl`，与写入顺序一致。
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if files.is_empty() {
+        return None;
+    }
+
+    // 第一遍：定位本次进程的 app.start 记录（取最后一条匹配，避免 pid 复用命中旧记录）。
+    let mut start: Option<(usize, usize, String, Option<String>)> = None;
+    for (file_index, (_, path)) in files.iter().enumerate() {
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        for (line_index, line) in text.lines().enumerate() {
+            if !line.contains("\"app.start\"") || !line.contains(pid_needle) {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if value.get("event").and_then(|v| v.as_str()) != Some("app.start") {
+                continue;
+            }
+            let data = value.get("data");
+            if data.and_then(|d| d.get("pid")).and_then(|v| v.as_u64()) != Some(u64::from(pid)) {
+                continue;
+            }
+            let ts = value
+                .get("ts")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let workdir = data
+                .and_then(|d| d.get("workdir"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            start = Some((file_index, line_index, ts, workdir));
+        }
+    }
+    let (start_file, start_line, start_ts, start_workdir) = start?;
+    let prefix = lac_session_prefix(&start_ts);
+
+    // 第二遍：扫描 app.start 之后的记录，按会话汇总真实 token。
+    let mut sessions: Vec<(String, Option<String>)> = Vec::new();
+    let mut llm_tokens: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut run_tokens: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for (file_index, (_, path)) in files.iter().enumerate().skip(start_file) {
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        let skip = if file_index == start_file {
+            start_line + 1
+        } else {
+            0
+        };
+        for line in text.lines().skip(skip) {
+            let interesting = line.contains("\"session.create\"")
+                || line.contains("\"llm.response\"")
+                || line.contains("\"agent.run.end\"")
+                || line.contains("\"agent.run.interrupted\"");
+            if !interesting {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let event = value.get("event").and_then(|v| v.as_str()).unwrap_or("");
+            let data = value.get("data");
+            let token_pair = || {
+                let prompt = data
+                    .and_then(|d| d.get("prompt_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let completion = data
+                    .and_then(|d| d.get("completion_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                (prompt, completion)
+            };
+            match event {
+                "session.create" => {
+                    let Some(session_id) = data
+                        .and_then(|d| d.get("session_id"))
+                        .and_then(|v| v.as_str())
+                    else {
+                        continue;
+                    };
+                    let workdir = data
+                        .and_then(|d| d.get("workdir"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    sessions.push((session_id.to_string(), workdir));
+                }
+                "llm.response" => {
+                    let Some(session) = value.get("session").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let (prompt, completion) = token_pair();
+                    let entry = llm_tokens.entry(session.to_string()).or_default();
+                    entry.0 = entry.0.saturating_add(prompt);
+                    entry.1 = entry.1.saturating_add(completion);
+                }
+                "agent.run.end" | "agent.run.interrupted" => {
+                    let Some(session) = value.get("session").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let (prompt, completion) = token_pair();
+                    let entry = run_tokens.entry(session.to_string()).or_default();
+                    entry.0 = entry.0.saturating_add(prompt);
+                    entry.1 = entry.1.saturating_add(completion);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let workdir_matches = |workdir: &Option<String>| match (&start_workdir, workdir) {
+        (Some(expected), Some(actual)) => expected == actual,
+        _ => false,
+    };
+    let prefix_matches =
+        |session_id: &str| prefix.as_deref().is_some_and(|p| session_id.starts_with(p));
+    let session = sessions
+        .iter()
+        .find(|(id, workdir)| prefix_matches(id) && workdir_matches(workdir))
+        .or_else(|| {
+            sessions
+                .iter()
+                .find(|(_, workdir)| workdir_matches(workdir))
+        })
+        .or_else(|| sessions.iter().find(|(id, _)| prefix_matches(id)))
+        .map(|(id, _)| id.clone())?;
+    let (input, output) = llm_tokens
+        .get(&session)
+        .copied()
+        .filter(|(prompt, completion)| prompt.saturating_add(*completion) > 0)
+        .or_else(|| {
+            run_tokens
+                .get(&session)
+                .copied()
+                .filter(|(prompt, completion)| prompt.saturating_add(*completion) > 0)
+        })?;
+    (input.saturating_add(output) > 0).then_some(UsageSample {
+        input_tokens: input,
+        output_tokens: output,
+        estimated: false,
+    })
+}
+
+/// 把 lac 日志时间戳 `2026-12-30 14:05:38.065` 转成会话 id 前缀 `20261230-140538`。
+/// Converts a lac log timestamp into the session-id prefix used by `session.create`.
+fn lac_session_prefix(ts: &str) -> Option<String> {
+    let (date, time) = ts.split_once(' ')?;
+    let time = time.split('.').next()?;
+    if date.len() != 10 || time.len() != 8 {
+        return None;
+    }
+    Some(format!(
+        "{}-{}",
+        date.replace('-', ""),
+        time.replace(':', "")
+    ))
 }
 
 /// 某个机器人某一天的 token 消耗汇总。
@@ -816,6 +1029,67 @@ mod tests {
             parse_usage_line(r#"{"tokensBefore":1000,"estimatedTokensAfter":1200}"#),
             None
         );
+    }
+
+    #[test]
+    fn lac_usage_reads_real_tokens_from_process_log() {
+        let dir = std::env::temp_dir().join(format!("isme-lac-usage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("lac-2026-12-30.jsonl");
+        fs::write(
+            &log,
+            [
+                // 同 pid 的旧进程记录：应被更晚的 app.start 覆盖。
+                r#"{"ts":"2026-12-30 13:00:00.000","level":"info","event":"app.start","data":{"pid":4242,"workdir":"/work"}}"#,
+                r#"{"ts":"2026-12-30 13:00:00.001","level":"info","event":"session.create","data":{"session_id":"20261230-130000-old1","workdir":"/work"}}"#,
+                r#"{"ts":"2026-12-30 13:00:01.000","level":"info","event":"llm.response","session":"20261230-130000-old1","data":{"prompt_tokens":1,"completion_tokens":1}}"#,
+                r#"{"ts":"2026-12-30 14:05:38.065","level":"info","event":"app.start","data":{"pid":4242,"workdir":"/private/tmp"}}"#,
+                r#"{"ts":"2026-12-30 14:05:38.067","level":"info","event":"session.create","data":{"session_id":"20261230-140538-77ec","workdir":"/private/tmp"}}"#,
+                r#"{"ts":"2026-12-30 14:05:39.000","level":"info","event":"llm.response","session":"20261230-140538-77ec","data":{"prompt_tokens":1554,"completion_tokens":2}}"#,
+                r#"{"ts":"2026-12-30 14:05:40.000","level":"info","event":"llm.response","session":"20261230-140538-77ec","data":{"prompt_tokens":1600,"completion_tokens":30}}"#,
+                r#"{"ts":"2026-12-30 14:05:40.001","level":"info","event":"agent.run.end","session":"20261230-140538-77ec","data":{"prompt_tokens":3154,"completion_tokens":32}}"#,
+                r#"{"ts":"2026-12-30 14:05:40.002","level":"info","event":"session.create","data":{"session_id":"20261230-140539-other","workdir":"/other"}}"#,
+                r#"{"ts":"2026-12-30 14:05:40.003","level":"info","event":"llm.response","session":"20261230-140539-other","data":{"prompt_tokens":9999,"completion_tokens":9999}}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let sample =
+            lac_usage_from_logs(std::slice::from_ref(&dir), 4242, SystemTime::now()).unwrap();
+        assert_eq!(
+            sample,
+            UsageSample {
+                input_tokens: 3154,
+                output_tokens: 32,
+                estimated: false,
+            }
+        );
+        assert_eq!(
+            lac_usage_from_logs(std::slice::from_ref(&dir), 9999, SystemTime::now()),
+            None
+        );
+
+        // 没有 llm.response 时回退到 agent.run.end 的汇总。
+        fs::write(
+            &log,
+            [
+                r#"{"ts":"2026-12-30 14:10:00.000","level":"info","event":"app.start","data":{"pid":5555,"workdir":"/w"}}"#,
+                r#"{"ts":"2026-12-30 14:10:00.001","level":"info","event":"session.create","data":{"session_id":"20261230-141000-aaaa","workdir":"/w"}}"#,
+                r#"{"ts":"2026-12-30 14:10:01.000","level":"info","event":"agent.run.end","session":"20261230-141000-aaaa","data":{"prompt_tokens":700,"completion_tokens":30}}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            lac_usage_from_logs(std::slice::from_ref(&dir), 5555, SystemTime::now()),
+            Some(UsageSample {
+                input_tokens: 700,
+                output_tokens: 30,
+                estimated: false,
+            })
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

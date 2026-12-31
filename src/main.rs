@@ -61,14 +61,12 @@ use gpui_platform::application;
 use cli_update::{UpdateStatus, UpdateTarget};
 use config::{
     AVATAR_COLORS, BotConfig, BotsFile, CARTOON_AVATARS, CONFIG_VERSION, Group, HISTORIES_VERSION,
-    HistoriesFile, MeRole, NotifyRule, Provider, StoredMessage, THINKING_VERSION, ThinkingFile,
-    normalize_avatar_style,
+    HistoriesFile, MeRole, NotifyRule, Provider, StoredMessage, normalize_avatar_style,
 };
 use input::{InputEvent, PastedMedia, TextInput};
 use report::Date;
 use runner::{CliDetection, RunControl, RunEvent};
 use skills::Skill;
-use stream::{Activity, ActivityKind, ActivityStatus};
 
 /// 校验 `Cargo.toml` 版本号是否合法：必须为三段式且每段都在 `0`–`25` 内（满 `25` 进位），否则编译期直接报错。
 /// Validates the `Cargo.toml` version at compile time: three dot-separated segments, each within `0`–`25` (base-26 carry), failing the build otherwise.
@@ -145,7 +143,6 @@ struct Palette {
     ok_soft: u32,
     ok_line: u32,
     avatar_text: u32,
-    thought_ink: u32,
     toggle_off: u32,
     knob: u32,
     shadow: u32,
@@ -191,7 +188,6 @@ const DAWN_PALETTE: Palette = Palette {
     ok_soft: 0xDDEFFA,
     ok_line: 0x88C0E8,
     avatar_text: 0xFFFFFF,
-    thought_ink: 0x465B6B,
     toggle_off: 0xCED8DE,
     knob: 0xFFFFFF,
     shadow: 0x5A4326,
@@ -235,7 +231,6 @@ const WARP_PALETTE: Palette = Palette {
     ok_soft: 0x123A3D,
     ok_line: 0x246A6C,
     avatar_text: 0xFFFFFF,
-    thought_ink: 0xB2CED4,
     toggle_off: 0x244050,
     knob: 0xE6F7F5,
     shadow: 0x01060C,
@@ -279,7 +274,6 @@ const RAINBOW_PALETTE: Palette = Palette {
     ok_soft: 0xDCF6E9,
     ok_line: 0x9CE0C3,
     avatar_text: 0xFFFFFF,
-    thought_ink: 0x4E4266,
     toggle_off: 0xD2C9E6,
     knob: 0xFFFFFF,
     shadow: 0x3E256E,
@@ -596,7 +590,7 @@ const DIRTY_STATUS: &str = "有未保存的修改，点击“保存配置”写�
 const HISTORY_MAX_MESSAGES: usize = 30;
 const HISTORY_MAX_BYTES: usize = 1024 * 1024;
 
-// Project progress pane and thinking panel limits.
+// Project progress pane limits.
 const TREE_ROW_H: f32 = 22.0;
 const CONTENT_ROW_H: f32 = 18.0;
 const SIDEBAR_W: f32 = 236.0;
@@ -608,18 +602,11 @@ const TREE_MIN_W: f32 = 160.0;
 const TREE_MAX_W: f32 = 560.0;
 /// Hit area of the draggable divider between resizable panels.
 const RESIZE_HANDLE: f32 = 6.0;
-/// Right-hand column (thinking + dialog + CLI output) takes one third of the window.
+/// Right-hand column (dialog + CLI output) takes one third of the window.
 const CHAT_SIDE_FRACTION: f32 = 1.0 / 3.0;
 const CHAT_SIDE_MIN_W: f32 = 360.0;
 const CHAT_SIDE_MIN_FRACTION: f32 = 0.18;
 const CHAT_SIDE_MAX_FRACTION: f32 = 0.6;
-/// Thinking panel height as a fraction of the window; the dialog below fills the rest.
-const THINK_DEFAULT_FRACTION: f32 = 0.45;
-const THINK_MIN_FRACTION: f32 = 0.2;
-const THINK_MAX_FRACTION: f32 = 0.75;
-/// The thinking panel starts collapsed; click its header to expand.
-const THINKING_OPEN_BY_DEFAULT: bool = false;
-/// Thinking entries are kept in full until the user clears them explicitly.
 const WORKSPACE_POLL_MS: u64 = 700;
 /// 群聊机器人就绪/执行状态（w/r）与「我」执行队列的轮询间隔。
 /// Poll interval for group bot w/r status counts and "Me" execution queues.
@@ -1132,316 +1119,6 @@ struct NotifyJob {
     chain_used: Vec<String>,
 }
 
-/// Kind of one thinking-panel entry.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ThinkKind {
-    /// Divider marking the start of one run.
-    Run,
-    Thought,
-    Tool,
-    Notice,
-    Error,
-}
-
-impl ThinkKind {
-    /// 返回思考条目类型的存储字符串。
-    /// Returns the stored string form of the kind.
-    fn as_str(self) -> &'static str {
-        match self {
-            ThinkKind::Run => "run",
-            ThinkKind::Thought => "thought",
-            ThinkKind::Tool => "tool",
-            ThinkKind::Notice => "notice",
-            ThinkKind::Error => "error",
-        }
-    }
-
-    /// 从存储字符串解析思考条目类型。
-    /// Parses a kind from its stored string, defaulting to text.
-    fn from_str(raw: &str) -> ThinkKind {
-        match raw {
-            "run" => ThinkKind::Run,
-            "tool" => ThinkKind::Tool,
-            "notice" => ThinkKind::Notice,
-            "error" => ThinkKind::Error,
-            _ => ThinkKind::Thought,
-        }
-    }
-}
-
-/// One line item in the thinking-process panel.
-#[derive(Clone)]
-struct ThinkEntry {
-    /// Upsert key for tool / notice / error entries; `None` for thought text.
-    id: Option<String>,
-    kind: ThinkKind,
-    title: String,
-    text: String,
-    status: Option<ActivityStatus>,
-}
-
-impl ThinkEntry {
-    /// 把思考条目转为持久化形式。
-    /// Converts the entry into its stored form.
-    fn to_stored(&self) -> config::StoredThinkEntry {
-        config::StoredThinkEntry {
-            id: self.id.clone(),
-            kind: self.kind.as_str().to_string(),
-            title: self.title.clone(),
-            text: self.text.clone(),
-            status: match self.status {
-                Some(ActivityStatus::Running) => "running",
-                Some(ActivityStatus::Done) => "done",
-                Some(ActivityStatus::Failed) => "failed",
-                None => "",
-            }
-            .to_string(),
-        }
-    }
-
-    /// 从持久化形式恢复思考条目。
-    /// Restores an entry from its stored form.
-    fn from_stored(stored: &config::StoredThinkEntry) -> Self {
-        ThinkEntry {
-            id: stored.id.clone(),
-            kind: ThinkKind::from_str(&stored.kind),
-            title: stored.title.clone(),
-            text: stored.text.clone(),
-            status: match stored.status.as_str() {
-                "running" => Some(ActivityStatus::Running),
-                "done" => Some(ActivityStatus::Done),
-                "failed" => Some(ActivityStatus::Failed),
-                _ => None,
-            },
-        }
-    }
-}
-
-/// 返回单条思考条目的纯文本（用于复制）。
-/// Plain-text form of one entry for the clipboard.
-fn think_entry_text(entry: &ThinkEntry) -> String {
-    match entry.kind {
-        ThinkKind::Run => {
-            if entry.title.is_empty() {
-                String::new()
-            } else {
-                format!("—— {} ——", entry.title)
-            }
-        }
-        ThinkKind::Thought => entry.text.clone(),
-        ThinkKind::Tool | ThinkKind::Notice | ThinkKind::Error => {
-            if entry.text.is_empty() {
-                entry.title.clone()
-            } else {
-                format!("{}\n{}", entry.title, entry.text)
-            }
-        }
-    }
-}
-
-/// 返回整段思考日志的纯文本（用于复制）。
-/// Plain-text form of the whole thinking log for the clipboard.
-fn thinking_export_text(entries: &[ThinkEntry]) -> String {
-    entries
-        .iter()
-        .map(think_entry_text)
-        .filter(|piece| !piece.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-/// Live reasoning / tool timeline of one bot, accumulated across runs until cleared.
-struct ThinkState {
-    entries: Vec<ThinkEntry>,
-    phase: String,
-    running: bool,
-    duration: Option<Duration>,
-    /// Whether new reasoning text continues the last thought entry.
-    open_thought: bool,
-}
-
-impl ThinkState {
-    /// 创建空的思考面板状态。
-    /// Creates an empty thinking-panel state.
-    fn new() -> Self {
-        ThinkState {
-            entries: Vec::new(),
-            phase: String::new(),
-            running: false,
-            duration: None,
-            open_thought: false,
-        }
-    }
-
-    /// 把思考状态转为持久化日志。
-    /// Converts the thinking state into its stored form.
-    fn to_stored(&self) -> config::StoredThinkLog {
-        config::StoredThinkLog {
-            entries: self.entries.iter().map(ThinkEntry::to_stored).collect(),
-            phase: self.phase.clone(),
-            duration_ms: self.duration.map(|d| d.as_millis() as u64),
-        }
-    }
-
-    /// 从持久化日志恢复思考状态。
-    /// Restores the thinking state from stored data.
-    fn from_stored(stored: &config::StoredThinkLog) -> Self {
-        ThinkState {
-            entries: stored.entries.iter().map(ThinkEntry::from_stored).collect(),
-            phase: stored.phase.clone(),
-            running: false,
-            duration: stored.duration_ms.map(Duration::from_millis),
-            open_thought: false,
-        }
-    }
-
-    /// 标记新一轮运行开始（保留此前记录）。
-    /// Marks the start of a new run, keeping all earlier records intact.
-    fn start_run(&mut self) {
-        self.open_thought = false;
-        self.phase = i18n::t("正在启动…").to_string();
-        self.running = true;
-        self.duration = None;
-        let seq = self
-            .entries
-            .iter()
-            .filter(|e| e.kind == ThinkKind::Run)
-            .count()
-            + 1;
-        self.entries.push(ThinkEntry {
-            id: None,
-            kind: ThinkKind::Run,
-            title: trf!("第 {} 次运行 · {}", seq, clock_hms()),
-            text: String::new(),
-            status: None,
-        });
-    }
-
-    /// 追加流式推理文本，延续当前思考块。
-    /// Appends streamed reasoning text, continuing the open thought block.
-    fn append_thought(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if self.open_thought
-            && let Some(last) = self.entries.last_mut()
-            && last.kind == ThinkKind::Thought
-            && last.id.is_none()
-        {
-            last.text.push_str(text);
-            return;
-        }
-        let raw = text.trim_start_matches('\n');
-        if raw.trim().is_empty() {
-            return;
-        }
-        self.entries.push(ThinkEntry {
-            id: None,
-            kind: ThinkKind::Thought,
-            title: i18n::t("思考").to_string(),
-            text: raw.to_string(),
-            status: None,
-        });
-        self.open_thought = true;
-    }
-
-    /// 结束当前思考块，使后续推理另起一块。
-    /// Closes the current thought block so the next reasoning text starts a new one.
-    fn close_thought(&mut self) {
-        self.open_thought = false;
-    }
-
-    /// 回退最近流式输出的思考字节（重试场景）。
-    /// Retracts the most recently streamed reasoning bytes after a retried attempt.
-    fn rollback_thought(&mut self, bytes: usize) {
-        let mut remaining = bytes;
-        while remaining > 0 {
-            let Some(last) = self.entries.last_mut() else {
-                break;
-            };
-            if last.kind != ThinkKind::Thought || last.id.is_some() {
-                break;
-            }
-            if last.text.len() <= remaining {
-                remaining -= last.text.len();
-                self.entries.pop();
-            } else {
-                let mut cut = last.text.len() - remaining;
-                while cut < last.text.len() && !last.text.is_char_boundary(cut) {
-                    cut += 1;
-                }
-                last.text.truncate(cut);
-                remaining = 0;
-            }
-        }
-    }
-
-    /// 按 id 插入或更新一条工具 / 提示活动。
-    /// Inserts or updates a tool / notice activity by id.
-    fn upsert_activity(&mut self, activity: Activity) {
-        let kind = match activity.kind {
-            ActivityKind::Tool => ThinkKind::Tool,
-            ActivityKind::Notice => ThinkKind::Notice,
-            ActivityKind::Error => ThinkKind::Error,
-        };
-        let text = activity.detail;
-        self.close_thought();
-        if let Some(existing) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.id.as_deref() == Some(activity.id.as_str()))
-        {
-            // Keep the concrete tool name when a bare "结果" update arrives.
-            if !(activity.title == "工具 · 结果" && existing.title != "工具 · 结果") {
-                existing.title = activity.title;
-            }
-            existing.text = text;
-            existing.status = Some(activity.status);
-            return;
-        }
-        self.entries.push(ThinkEntry {
-            id: Some(activity.id),
-            kind,
-            title: activity.title,
-            text,
-            status: Some(activity.status),
-        });
-    }
-
-    /// 结束本轮思考并记录耗时。
-    /// Closes the run and records its duration.
-    fn finish(&mut self, duration: Duration) {
-        self.running = false;
-        self.duration = Some(duration);
-        self.close_thought();
-    }
-
-    /// 本轮（最后一个分割条之后）是否产生了内容。
-    /// Whether the current run (entries after the last run divider) produced anything.
-    fn current_run_has_detail(&self) -> bool {
-        let count = self
-            .entries
-            .iter()
-            .rev()
-            .take_while(|entry| entry.kind != ThinkKind::Run)
-            .count();
-        count > 0
-    }
-
-    /// 追加一条运行失败原因的说明。
-    /// Adds an error entry explaining why the run failed without any output.
-    fn push_run_error(&mut self, text: String) {
-        self.close_thought();
-        self.entries.push(ThinkEntry {
-            id: None,
-            kind: ThinkKind::Error,
-            title: i18n::t("运行失败").to_string(),
-            text,
-            status: Some(ActivityStatus::Failed),
-        });
-    }
-}
-
 /// Project progress pane state for the selected bot's workspace.
 #[derive(Default)]
 struct WorkspaceState {
@@ -1510,13 +1187,23 @@ fn boss_preview_takes_wheel(before_y: f32, max_y: f32, delta_y: f32) -> bool {
     (delta_y < 0.0 && !at_bottom) || (delta_y > 0.0 && !at_top)
 }
 
+/// 工作台各滚动页（无固定底栏）在内容末尾预留的底部留白（像素）。
+/// 滚到最底部时最后一张卡片与窗口下沿之间保留可见空隙，避免贴边。
+/// Bottom gap (in px) reserved at the end of scrollable studio pages without a pinned footer,
+/// so the last card keeps a visible gap above the window bottom edge when fully scrolled.
+const PAGE_SCROLL_BOTTOM_PAD: f32 = 64.0;
+
 /// 展示自我「报告历史与预览」模块底边与应用底边之间的固定留白（像素）。
 /// Fixed gap (in px) between the bottom of the 报告历史与预览 module and the window bottom.
-const BOSS_REPORTS_BOTTOM_GAP: f32 = 20.0;
+const BOSS_REPORTS_BOTTOM_GAP: f32 = PAGE_SCROLL_BOTTOM_PAD;
 
-/// 工作台页头 + 页面顶部留白 + 报告卡片头部/说明/预览头部 + 卡片内边距 + 底部留白与安全余量。
-/// Fixed chrome above and below the two report panes inside the 展示自我 viewport.
+/// 报告卡片与工作台页头 / 卡片头部的固定占用（不含底部留白）。
+/// Fixed chrome above the two report panes (studio header, card header, paddings), excluding the bottom gap.
 const BOSS_REPORTS_CHROME_H: f32 = 280.0;
+
+/// 高度预算的安全余量：吸收字体度量与边框圆整误差，保证双栏底边与模块底边之间始终有空隙。
+/// Safety slack absorbing font-metric / rounding differences so the module never touches the viewport edge.
+const BOSS_REPORTS_SAFETY_H: f32 = 12.0;
 
 /// 状态横幅出现时额外占用的高度（横幅本身 + 卡片间距）。
 /// Extra height taken by the optional status banner and its gap.
@@ -1528,18 +1215,21 @@ const BOSS_REPORTS_MIN_PANE_H: f32 = 220.0;
 const BOSS_REPORTS_MAX_PANE_H: f32 = 620.0;
 
 /// 根据窗口高度计算「报告历史与预览」双栏（报告列表 / 文件预览）的公共高度。
-/// 预留工作台页头、页面留白、卡片头部、预览头部、状态横幅与底部间隙，
-/// 确保模块整体始终落在展示自我页面边界内，不会顶出窗口下沿。
-/// Shared height of the two report panes (list / preview) derived from the window height,
-/// reserving all surrounding chrome so the whole module stays within the page boundary.
+/// 预算里同时扣除页面底部留白与安全余量：卡片顶边滚到滚动视口顶端时，
+/// 模块整张卡片 + 底部留白都能完整露在窗口内，模块底边不会与窗口底边重合。
+/// Shared height of the two report panes (list / preview) derived from the window height.
+/// The reserved budget includes the bottom gap and safety slack, so when the card top reaches the
+/// scroll viewport top the whole card plus the gap fit inside the window and never touch its edge.
 fn boss_preview_pane_height(viewport_h: f32, has_status: bool) -> f32 {
-    let chrome = BOSS_REPORTS_CHROME_H
+    let reserved = BOSS_REPORTS_CHROME_H
+        + BOSS_REPORTS_BOTTOM_GAP
+        + BOSS_REPORTS_SAFETY_H
         + if has_status {
             BOSS_REPORTS_STATUS_EXTRA_H
         } else {
             0.0
         };
-    (viewport_h - chrome).clamp(BOSS_REPORTS_MIN_PANE_H, BOSS_REPORTS_MAX_PANE_H)
+    (viewport_h - reserved).clamp(BOSS_REPORTS_MIN_PANE_H, BOSS_REPORTS_MAX_PANE_H)
 }
 
 /// 计算侧栏窄条与「未加入群聊」分组要显示的机器人下标：只保留未加入群聊的机器人，
@@ -1621,7 +1311,6 @@ struct GlobalFields {
     global_env: Entity<TextInput>,
     merge_lossless_prompt: Entity<TextInput>,
     merge_compact_prompt: Entity<TextInput>,
-    max_request_input_tokens: Entity<TextInput>,
     daily_budget_tokens: Entity<TextInput>,
     input_price_per_million: Entity<TextInput>,
     output_price_per_million: Entity<TextInput>,
@@ -1632,13 +1321,12 @@ struct GlobalFields {
 impl GlobalFields {
     /// 返回设置表单的全部文本输入框。
     /// All text inputs in the global settings form.
-    fn all(&self) -> [&Entity<TextInput>; 10] {
+    fn all(&self) -> [&Entity<TextInput>; 9] {
         [
             &self.default_cwd,
             &self.global_env,
             &self.merge_lossless_prompt,
             &self.merge_compact_prompt,
-            &self.max_request_input_tokens,
             &self.daily_budget_tokens,
             &self.input_price_per_million,
             &self.output_price_per_million,
@@ -1656,7 +1344,6 @@ fn new_global_fields(cx: &mut Context<LightAgent>) -> GlobalFields {
         global_env: make_input(cx, "KEY=VALUE; OTHER=...", ""),
         merge_lossless_prompt: make_input(cx, "可选：无损合并提示词；留空使用内置无损合并要求", ""),
         merge_compact_prompt: make_input(cx, "可选：压缩合并提示词；留空使用内置压缩合并要求", ""),
-        max_request_input_tokens: make_input(cx, "0", ""),
         daily_budget_tokens: make_input(cx, "0", ""),
         input_price_per_million: make_input(cx, "例如：3.0", ""),
         output_price_per_million: make_input(cx, "例如：15.0", ""),
@@ -2034,7 +1721,7 @@ struct SettingsFields {
 }
 
 impl SettingsFields {
-    /// 返回机器人设置表单的全部 17 个输入框。
+    /// 返回机器人设置表单的全部输入框。
     /// All text inputs in the bot settings form.
     fn all(&self) -> [&Entity<TextInput>; 17] {
         [
@@ -2065,14 +1752,13 @@ enum ResizeTarget {
     Sidebar,
     Tree,
     ChatSide,
-    Thinking,
 }
 
 impl ResizeTarget {
-    /// 该分割条是否横向拖动调整宽度。
-    /// Whether this divider resizes width (the thinking divider resizes height).
+    /// 全部分割条均为横向拖动调整宽度。
+    /// Every divider resizes width.
     fn is_vertical(self) -> bool {
-        !matches!(self, ResizeTarget::Thinking)
+        true
     }
 
     /// 返回分割条用于持久化尺寸的 key。
@@ -2082,7 +1768,6 @@ impl ResizeTarget {
             ResizeTarget::Sidebar => "sidebar",
             ResizeTarget::Tree => "tree",
             ResizeTarget::ChatSide => "chat-side",
-            ResizeTarget::Thinking => "thinking",
         }
     }
 }
@@ -2092,7 +1777,6 @@ impl ResizeTarget {
 struct ResizeDrag {
     target: ResizeTarget,
     start_x: f32,
-    start_y: f32,
     start_value: f32,
 }
 
@@ -2163,8 +1847,6 @@ struct LightAgent {
     /// Per-bot transcript scroll handles keyed by bot id, so every bot's dialog
     /// keeps its own scroll position and no event can move another bot's view.
     transcript_scrolls: HashMap<String, ScrollHandle>,
-    /// Per-bot thinking-panel scroll handles keyed by bot id.
-    thinking_scrolls: HashMap<String, ScrollHandle>,
     /// Per-bot composer drafts keyed by bot id; the shared input widget only
     /// ever shows the selected bot's own text.
     composer_drafts: HashMap<String, String>,
@@ -2277,16 +1959,6 @@ struct LightAgent {
     checkpoint_armed: Option<String>,
     /// Checkpoint id awaiting a second click before deletion.
     checkpoint_delete_armed: Option<String>,
-    /// Declarative custom CLI specifications and creation form inputs.
-    custom_clis: custom_cli::CustomClisFile,
-    custom_name_input: Entity<TextInput>,
-    custom_command_input: Entity<TextInput>,
-    custom_template_input: Entity<TextInput>,
-    custom_model_flag_input: Entity<TextInput>,
-    custom_prompt_stdin: bool,
-    custom_supports_model: bool,
-    custom_supports_system_prompt: bool,
-    custom_supports_max_turns: bool,
     /// Receiver of local IPC requests from CLI subcommands.
     ipc_rx: Option<async_channel::Receiver<ipc::IpcEnvelope>>,
     /// Receiver of authenticated inbound webhook messages for "Me" identities.
@@ -2497,10 +2169,6 @@ struct LightAgent {
     /// Active tab of the combined studio window (memory only, preserved on return to chat).
     studio_tab: StudioTab,
     sidebar_collapsed: bool,
-    /// Thinking-process logs keyed by bot id; kept until cleared by the user.
-    thinking: BTreeMap<String, ThinkState>,
-    /// Which copy button last succeeded: `"all"` or an entry index.
-    thinking_copied: Option<String>,
     /// `(bot index, message index)` of the last user message copied to clipboard.
     user_copied: Option<(usize, usize)>,
     /// `(bot index, message index)` of the last assistant reply copied to clipboard.
@@ -2536,10 +2204,6 @@ struct LightAgent {
     tree_w: f32,
     /// Right-hand column width as a fraction of the window (draggable).
     chat_side_frac: f32,
-    /// Thinking panel height as a fraction of the window (draggable).
-    think_frac: f32,
-    /// Whether the thinking / tool history panel is expanded (collapsed by default).
-    thinking_open: bool,
     /// Divider currently being dragged, if any.
     resize_drag: Option<ResizeDrag>,
     _subs: Vec<Subscription>,
@@ -2775,7 +2439,6 @@ impl LightAgent {
 
         let mut histories: Vec<Vec<Message>> = vec![Vec::new(); bots.len()];
         let mut skills: Vec<Skill> = Vec::new();
-        let mut thinking: BTreeMap<String, ThinkState> = BTreeMap::new();
         if let Ok(dir) = &dir {
             match config::load_histories(dir) {
                 Ok(stored) => {
@@ -2799,21 +2462,6 @@ impl LightAgent {
                 }
                 Err(err) => append_warning(&mut config_warning, trf!("读取 Skill 失败：{}", err)),
             }
-            match config::load_thinking(dir) {
-                Ok(stored) => {
-                    for bot in &bots {
-                        if let Some(log) = stored.bots.get(&bot.id) {
-                            let state = ThinkState::from_stored(log);
-                            if !state.entries.is_empty() || !state.phase.is_empty() {
-                                thinking.insert(bot.id.clone(), state);
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    append_warning(&mut config_warning, trf!("读取思考记录失败：{}", err));
-                }
-            }
         }
 
         let prompt_input = make_input(cx, "输入任务，交给当前机器人执行；Enter 发送", "");
@@ -2836,14 +2484,6 @@ impl LightAgent {
         let schedule_cron_input = make_input(cx, "定时表达式，例如 0 9 * * * 或 every:60", "");
         let schedule_prompt_input =
             make_input(cx, "任务提示词（支持 {date} {yesterday} {time} {bot}）", "");
-        let custom_name_input = make_input(cx, "自定义 CLI 名称", "");
-        let custom_command_input = make_input(cx, "可执行命令或绝对路径", "");
-        let custom_template_input = make_input(
-            cx,
-            "参数模板，例如 -p --model {model}",
-            "-p --model {model}",
-        );
-        let custom_model_flag_input = make_input(cx, "模型参数标志（如 --model）", "--model");
         let workspace_parent_input = make_input(cx, "父目录（支持 ~/，需已存在）", "");
         let workspace_name_input = make_input(cx, "新工作空间名称", "");
         let fields = new_settings_fields(cx);
@@ -2886,10 +2526,6 @@ impl LightAgent {
             &schedule_name_input,
             &schedule_cron_input,
             &schedule_prompt_input,
-            &custom_name_input,
-            &custom_command_input,
-            &custom_template_input,
-            &custom_model_flag_input,
             &workspace_parent_input,
             &workspace_name_input,
         ] {
@@ -2908,10 +2544,6 @@ impl LightAgent {
             schedule_name_input.read(cx).focus_handle(),
             schedule_cron_input.read(cx).focus_handle(),
             schedule_prompt_input.read(cx).focus_handle(),
-            custom_name_input.read(cx).focus_handle(),
-            custom_command_input.read(cx).focus_handle(),
-            custom_template_input.read(cx).focus_handle(),
-            custom_model_flag_input.read(cx).focus_handle(),
             workspace_parent_input.read(cx).focus_handle(),
             workspace_name_input.read(cx).focus_handle(),
         ];
@@ -3003,10 +2635,6 @@ impl LightAgent {
             .as_ref()
             .map(|dir| checkpoint::load_checkpoints(dir))
             .unwrap_or_default();
-        let custom_clis = dir
-            .as_ref()
-            .map(|dir| custom_cli::load_custom_clis(dir))
-            .unwrap_or_default();
         let now_secs = tasks::unix_now();
         for schedule in &mut schedules.schedules {
             if schedule.last_fired == 0 {
@@ -3048,14 +2676,6 @@ impl LightAgent {
                 (bot.id.clone(), handle)
             })
             .collect();
-        let thinking_scrolls: HashMap<String, ScrollHandle> = bots
-            .iter()
-            .map(|bot| {
-                let handle = ScrollHandle::new();
-                handle.scroll_to_bottom();
-                (bot.id.clone(), handle)
-            })
-            .collect();
         let ipc_rx = match ipc::start_listener() {
             Ok(rx) => Some(rx),
             Err(err) => {
@@ -3086,7 +2706,6 @@ impl LightAgent {
             distill: (0..slot_count).map(|_| None).collect(),
             prompt_input,
             transcript_scrolls,
-            thinking_scrolls,
             composer_drafts: HashMap::new(),
             composer_attachments: HashMap::new(),
             settings_scroll: ScrollHandle::new(),
@@ -3146,15 +2765,6 @@ impl LightAgent {
             checkpoints,
             checkpoint_armed: None,
             checkpoint_delete_armed: None,
-            custom_clis,
-            custom_name_input,
-            custom_command_input,
-            custom_template_input,
-            custom_model_flag_input,
-            custom_prompt_stdin: false,
-            custom_supports_model: true,
-            custom_supports_system_prompt: false,
-            custom_supports_max_turns: false,
             ipc_rx,
             inbound_rx,
             skills,
@@ -3261,8 +2871,6 @@ impl LightAgent {
             boss_filter_menu: None,
             studio_tab: StudioTab::Skills,
             sidebar_collapsed: false,
-            thinking,
-            thinking_copied: None,
             user_copied: None,
             assistant_copied: None,
             assistant_log_copied: None,
@@ -3283,8 +2891,6 @@ impl LightAgent {
             sidebar_w: SIDEBAR_W,
             tree_w: TREE_COL_W,
             chat_side_frac: CHAT_SIDE_FRACTION,
-            think_frac: THINK_DEFAULT_FRACTION,
-            thinking_open: THINKING_OPEN_BY_DEFAULT,
             resize_drag: None,
             _subs: subs,
         };
@@ -3353,7 +2959,7 @@ impl LightAgent {
         cx.notify();
     }
 
-    // ---------- Workspace / thinking panel ----------
+    // ---------- Workspace panel ----------
 
     /// 重建项目树的可见行。
     /// Rebuilds the visible rows of the project tree.
@@ -3655,8 +3261,8 @@ impl LightAgent {
         }
     }
 
-    /// 把项目面板与思考面板指向选中机器人的工作区。
-    /// Points the project pane and thinking panel at the selected bot's workspace; without a baseline it only scans in the background.
+    /// 把项目面板指向选中机器人的工作区。
+    /// Points the project pane at the selected bot's workspace; without a baseline it only scans in the background.
     fn reset_workspace_for_selected(&mut self, cx: &mut Context<Self>) {
         self.workspace_generation = self.workspace_generation.wrapping_add(1);
         self.workspace_inflight = None;
@@ -3684,7 +3290,6 @@ impl LightAgent {
                 remote: Some(host),
                 ..Default::default()
             };
-            self.thinking_copied = None;
             self.tree_scroll = UniformListScrollHandle::new();
             self.diff_scroll = UniformListScrollHandle::new();
             self.content_x_scroll = ScrollHandle::new();
@@ -3705,7 +3310,6 @@ impl LightAgent {
             collapsed,
             ..Default::default()
         };
-        self.thinking_copied = None;
         self.tree_scroll = UniformListScrollHandle::new();
         self.diff_scroll = UniformListScrollHandle::new();
         self.content_x_scroll = ScrollHandle::new();
@@ -3985,27 +3589,6 @@ impl LightAgent {
         }
     }
 
-    /// 把所有机器人的思考日志写入 thinking.json。
-    /// Writes every bot's thinking log to thinking.json.
-    fn persist_thinking(&mut self) {
-        let Ok(dir) = config::config_dir() else {
-            return;
-        };
-        let bots: BTreeMap<String, config::StoredThinkLog> = self
-            .thinking
-            .iter()
-            .filter(|(_, state)| !state.entries.is_empty())
-            .map(|(id, state)| (id.clone(), state.to_stored()))
-            .collect();
-        let file = ThinkingFile {
-            version: THINKING_VERSION,
-            bots,
-        };
-        if let Err(err) = config::save_thinking(&dir, &file) {
-            append_warning(&mut self.config_warning, trf!("保存思考记录失败：{}", err));
-        }
-    }
-
     /// 把持久化任务队列写入 tasks.json。
     /// Persists the task queue to tasks.json.
     fn persist_tasks(&mut self) {
@@ -4125,7 +3708,7 @@ impl LightAgent {
             if self.bot_busy(index) {
                 continue;
             }
-            let estimate = self.estimate_run_budget(index, &prompt, &[]);
+            let estimate = self.estimate_run_text_budget(index, &prompt, &[]);
             if let Err(err) = budget::check_auto_budget(&self.global, &self.usage, estimate)
                 .and_then(|()| budget::check_auto_cost_budget(&self.global, &self.usage))
             {
@@ -4488,7 +4071,7 @@ impl LightAgent {
         let Some(index) = self.bots.iter().position(|bot| bot.id == bot_id) else {
             return;
         };
-        let estimate = self.estimate_run_budget(index, &prompt, &[]);
+        let estimate = self.estimate_run_text_budget(index, &prompt, &[]);
         if let Err(err) = budget::check_auto_budget(&self.global, &self.usage, estimate)
             .and_then(|()| budget::check_auto_cost_budget(&self.global, &self.usage))
         {
@@ -4736,59 +4319,6 @@ impl LightAgent {
         self.dispatch_schedule(&schedule.bot_id, prompt, cx);
     }
 
-    /// 点击标题栏展开或收起思考过程面板。
-    /// Toggles the thinking / tool history panel from its header.
-    fn toggle_thinking(&mut self, cx: &mut Context<Self>) {
-        self.thinking_open = !self.thinking_open;
-        self.user_action(if self.thinking_open {
-            "展开思考过程"
-        } else {
-            "收起思考过程"
-        });
-        cx.notify();
-    }
-
-    /// 复制当前机器人的全部思考日志到剪贴板。
-    /// Copies the whole thinking log of the selected bot to the clipboard.
-    fn copy_thinking(&mut self, cx: &mut Context<Self>) {
-        self.user_action("复制思考过程");
-        let Some(think) = self
-            .bots
-            .get(self.selected)
-            .and_then(|bot| self.thinking.get(&bot.id))
-        else {
-            return;
-        };
-        let text = thinking_export_text(&think.entries);
-        if text.trim().is_empty() {
-            return;
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.thinking_copied = Some("all".to_string());
-        cx.notify();
-    }
-
-    /// 复制一条思考面板条目到剪贴板。
-    /// Copies one thinking-panel entry to the clipboard.
-    fn copy_thinking_entry(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.user_action(format!("复制思考记录第 {} 条", index + 1));
-        let Some(text) = self
-            .bots
-            .get(self.selected)
-            .and_then(|bot| self.thinking.get(&bot.id))
-            .and_then(|think| think.entries.get(index))
-            .map(think_entry_text)
-        else {
-            return;
-        };
-        if text.trim().is_empty() {
-            return;
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.thinking_copied = Some(index.to_string());
-        cx.notify();
-    }
-
     /// 复制选中机器人的一条用户消息。
     /// Copies one user message of the selected bot to the clipboard.
     /// 把当前机器人的对话导出为 Markdown 文件（私有权限，不覆盖同名文件）。
@@ -5031,18 +4561,6 @@ impl LightAgent {
         }
     }
 
-    /// 把某个机器人的思考面板滚到底部。
-    /// Scrolls one bot's own thinking panel to the bottom; other bots are untouched.
-    fn scroll_thinking_for(&self, bot_index: usize) {
-        if let Some(handle) = self
-            .bots
-            .get(bot_index)
-            .and_then(|bot| self.thinking_scrolls.get(&bot.id))
-        {
-            handle.scroll_to_bottom();
-        }
-    }
-
     /// 判断指定机器人是否有任务正在运行。
     /// Whether the bot at bot_index currently has a running task.
     fn bot_running(&self, bot_index: usize) -> bool {
@@ -5102,31 +4620,6 @@ impl LightAgent {
             .iter()
             .enumerate()
             .any(|(index, bot)| bot.group_id == group_id && self.bot_busy(index))
-    }
-
-    /// 清空选中机器人的思考日志。
-    /// Clears the selected bot's thinking log.
-    fn clear_thinking(&mut self, cx: &mut Context<Self>) {
-        self.user_action("清空思考过程");
-        let Some(bot_id) = self.bots.get(self.selected).map(|bot| bot.id.clone()) else {
-            return;
-        };
-        let Some(think) = self.thinking.get_mut(&bot_id) else {
-            return;
-        };
-        think.entries.clear();
-        think.open_thought = false;
-        think.duration = None;
-        let running = think.running;
-        if !running {
-            think.phase.clear();
-        }
-        if !running {
-            self.thinking.remove(&bot_id);
-        }
-        self.thinking_copied = None;
-        self.persist_thinking();
-        cx.notify();
     }
 
     /// 提交输入框内容：群聊走抢单派活，单聊启动一次机器人运行。
@@ -5255,9 +4748,9 @@ impl LightAgent {
         }
     }
 
-    /// 估算某机器人一次请求的输入 token 拆分，供输入区提示与发送前闸门共用。
-    /// Estimates the input token breakdown for one bot run, shared by the composer hint and pre-flight gate.
-    fn estimate_run_budget(
+    /// 估算某机器人一次请求的输入拆分（角色、Skills、记忆、任务），供发送前预算闸门与自动触发检查共用。
+    /// Estimates the input breakdown for one bot run (persona, Skills, memory, task), shared by pre-flight gates.
+    fn estimate_run_text_budget(
         &self,
         bot_index: usize,
         prompt: &str,
@@ -5351,13 +4844,6 @@ impl LightAgent {
         if self.bot_busy(bot_index) {
             return Err(i18n::t("该机器人有任务正在运行，请先等待结束。").to_string());
         }
-        let estimated_input = if group_context.is_empty() {
-            prompt.clone()
-        } else {
-            format!("{group_context}\n\n---\n\n{prompt}")
-        };
-        let budget = self.estimate_run_budget(bot_index, &estimated_input, &memory_refs);
-        budget::check_manual_budget(&self.global, budget)?;
         let task_id = match task_id {
             Some(id) if self.tasks.tasks.iter().any(|task| task.id == id) => id,
             _ => {
@@ -5732,18 +5218,9 @@ impl LightAgent {
                 self.start_workspace_watch(bot_index, cx);
             }
         }
-        let bot_id = self.bots[bot_index].id.clone();
-        // Only this bot's own dialog / thinking view scrolls with its run; a
+        // Only this bot's own dialog view scrolls with its run; a
         // background run never moves the dialog the user is currently viewing.
         self.scroll_transcript_for(bot_index);
-        self.scroll_thinking_for(bot_index);
-        if follow_workspace {
-            self.thinking_copied = None;
-        }
-        self.thinking
-            .entry(bot_id)
-            .or_insert_with(ThinkState::new)
-            .start_run();
         self.persist_histories();
         cx.notify();
 
@@ -5773,7 +5250,6 @@ impl LightAgent {
                         for event in batch.drain(..) {
                             this.handle_run_event(bot_index, msg_idx, event, cx);
                         }
-                        this.scroll_thinking_for(bot_index);
                         this.scroll_transcript_for(bot_index);
                         cx.notify();
                     })
@@ -5810,8 +5286,8 @@ impl LightAgent {
         history.drain(..cut);
     }
 
-    /// 处理一条运行事件（文本、思考、工具、完成等）。
-    /// Handles one run event (text, thinking, activity, finished) for a bot.
+    /// 处理一条运行事件（文本、日志、完成等）。
+    /// Handles one run event (text, stderr, finished) for a bot.
     fn handle_run_event(
         &mut self,
         bot_index: usize,
@@ -5825,7 +5301,6 @@ impl LightAgent {
             .and_then(|slot| slot.as_ref())
             .filter(|active| active.msg_idx == msg_idx)
             .map(|active| active.started.elapsed());
-        let bot_id = self.bots.get(bot_index).map(|bot| bot.id.clone());
         let mut finished = false;
         let mut failure: Option<String> = None;
         {
@@ -5844,39 +5319,10 @@ impl LightAgent {
                         runner::STDOUT_CAP,
                         &mut message.truncated,
                     );
-                    if let Some(think) = bot_id.as_ref().and_then(|id| self.thinking.get_mut(id))
-                        && !text.trim().is_empty()
-                    {
-                        think.close_thought();
-                    }
                 }
-                RunEvent::Thinking(text) => {
-                    if let Some(think) = bot_id.as_ref().and_then(|id| self.thinking.get_mut(id)) {
-                        think.append_thought(&text);
-                    }
-                }
-                RunEvent::Rollback {
-                    text_bytes,
-                    thinking_bytes,
-                } => {
+                RunEvent::Rollback { text_bytes } => {
                     if text_bytes > 0 {
                         rollback_bytes(&mut message.content, text_bytes);
-                    }
-                    if thinking_bytes > 0
-                        && let Some(think) =
-                            bot_id.as_ref().and_then(|id| self.thinking.get_mut(id))
-                    {
-                        think.rollback_thought(thinking_bytes);
-                    }
-                }
-                RunEvent::Phase(phase) => {
-                    if let Some(think) = bot_id.as_ref().and_then(|id| self.thinking.get_mut(id)) {
-                        think.phase = phase;
-                    }
-                }
-                RunEvent::Activity(activity) => {
-                    if let Some(think) = bot_id.as_ref().and_then(|id| self.thinking.get_mut(id)) {
-                        think.upsert_activity(activity);
                     }
                 }
                 RunEvent::Stderr(text) => {
@@ -5983,14 +5429,6 @@ impl LightAgent {
                 .and_then(|slot| slot.as_ref())
                 .filter(|active| active.msg_idx == msg_idx)
                 .map(|active| active.memory.clone());
-            if let Some(think) = bot_id.as_ref().and_then(|id| self.thinking.get_mut(id)) {
-                think.finish(elapsed.unwrap_or_default());
-                if let Some(reason) = failure.clone()
-                    && !think.current_run_has_detail()
-                {
-                    think.push_run_error(reason);
-                }
-            }
             // 记录本次 CLI 的 token 消耗：优先真实 usage，缺失时按任务文本与答复估算。
             // Record this run's token usage: prefer real usage, fall back to text estimates.
             if let Some(active) = self
@@ -6126,7 +5564,6 @@ impl LightAgent {
                 self.enqueue_notify_for(bot_index, msg_idx, chain_used, cx);
             }
             self.persist_histories();
-            self.persist_thinking();
             self.pump_persisted_tasks(cx);
             // One last refresh so the pane settles on the final workspace state.
             if self.workspace.bot == bot_index && self.workspace.remote.is_none() {
@@ -6191,13 +5628,6 @@ impl LightAgent {
             );
             self.persist_tasks();
         }
-        let bot_id = self.bots.get(bot_index).map(|bot| bot.id.clone());
-        if let Some(think) = bot_id.as_ref().and_then(|id| self.thinking.get_mut(id))
-            && think.running
-        {
-            think.finish(elapsed);
-            think.phase = i18n::t("输出通道意外关闭").to_string();
-        }
         if let Some(speaker) = self.bots.get(bot_index).map(|bot| bot.name.clone()) {
             let answer = self
                 .histories
@@ -6237,11 +5667,9 @@ impl LightAgent {
             self.append_group_memory(&active_task_id, &markdown);
         }
         self.persist_histories();
-        self.persist_thinking();
         if self.workspace.bot == bot_index && self.workspace.remote.is_none() {
             let _ = self.spawn_workspace_refresh(bot_index, cx);
         }
-        self.scroll_thinking_for(bot_index);
         self.scroll_transcript_for(bot_index);
         self.pump_persisted_tasks(cx);
         self.pump_notify_queue(cx);
@@ -6577,41 +6005,6 @@ impl LightAgent {
             .and_then(|index| self.histories.get(bot_index)?.get(index))
             .map(|message| message.content.clone())
             .unwrap_or_default();
-        let steps: Vec<memory::MemoryStep> = self
-            .thinking
-            .get(&pending.bot.id)
-            .map(|think| {
-                // Only the entries of this run: everything after the last Run divider.
-                let start = think
-                    .entries
-                    .iter()
-                    .rposition(|entry| entry.kind == ThinkKind::Run)
-                    .map(|index| index + 1)
-                    .unwrap_or(0);
-                think.entries[start..]
-                    .iter()
-                    .map(|entry| memory::MemoryStep {
-                        kind: match entry.kind {
-                            ThinkKind::Thought => i18n::t("思考"),
-                            ThinkKind::Tool => i18n::t("工具"),
-                            ThinkKind::Notice => i18n::t("提示"),
-                            ThinkKind::Error => i18n::t("错误"),
-                            ThinkKind::Run => i18n::t("运行"),
-                        }
-                        .to_string(),
-                        title: entry.title.clone(),
-                        text: entry.text.clone(),
-                        status: match entry.status {
-                            Some(ActivityStatus::Running) => i18n::t("运行中"),
-                            Some(ActivityStatus::Done) => i18n::t("完成"),
-                            Some(ActivityStatus::Failed) => i18n::t("失败"),
-                            None => "",
-                        }
-                        .to_string(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         let is_remote = pending.bot.is_remote();
         let (changes, changes_note) =
             if !is_remote && self.workspace.bot == bot_index && self.workspace.baseline.is_some() {
@@ -6671,7 +6064,6 @@ impl LightAgent {
             extra_args: pending.bot.extra_args.clone(),
             result,
             stderr_tail,
-            steps,
             changes,
             changes_note,
         };
@@ -6842,7 +6234,6 @@ impl LightAgent {
             self.global_status.clear();
             self.global_error = false;
             self.delete_armed = None;
-            self.thinking_copied = None;
             self.user_copied = None;
             self.assistant_copied = None;
             self.assistant_log_copied = None;
@@ -6852,7 +6243,7 @@ impl LightAgent {
             if switched {
                 self.reset_workspace_for_selected(cx);
             }
-            // Each bot keeps its own transcript / thinking scroll handles, so
+            // Each bot keeps its own transcript scroll handle, so
             // switching restores that bot's own position instead of forcing a
             // shared offset on every dialog.
             cx.notify();
@@ -6902,7 +6293,7 @@ impl LightAgent {
             }
             Provider::Codex => temp.permission_mode = "read-only".to_string(),
             Provider::Gemini | Provider::Qwen => temp.permission_mode = "plan".to_string(),
-            Provider::Cursor => temp.permission_mode = "ask".to_string(),
+            Provider::Lac => temp.permission_mode = "strict".to_string(),
             _ => {}
         }
         runner::build_invocation_plain(&temp)
@@ -7012,10 +6403,7 @@ impl LightAgent {
                             ),
                             RunEvent::Stderr(_) => {}
                             RunEvent::Usage(sample) => usage_sample = Some(sample),
-                            RunEvent::Thinking(_)
-                            | RunEvent::Rollback { .. }
-                            | RunEvent::Phase(_)
-                            | RunEvent::Activity(_) => {}
+                            RunEvent::Rollback { .. } => {}
                             RunEvent::Finished {
                                 code, cancelled, ..
                             } => {
@@ -7517,21 +6905,14 @@ impl LightAgent {
     fn apply_recommended_budget(
         &mut self,
         _: &ClickEvent,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.user_action("应用省 Token 推荐配置");
         budget::apply_recommended(&mut self.global);
-        let max_input = self.global.max_request_input_tokens.to_string();
-        self.global_fields
-            .max_request_input_tokens
-            .update(cx, |input, cx| input.set_text(&max_input, window, cx));
         self.persist_global_toggle(
             "应用省 Token 推荐配置",
-            trf!(
-                "已开启精简上下文、重复提交去重，并将单请求输入预算设为 {} tokens。",
-                max_input
-            ),
+            i18n::t("已开启精简上下文与重复提交去重。").to_string(),
         );
         cx.notify();
     }
@@ -8263,7 +7644,7 @@ impl LightAgent {
             } else {
                 format!("{group_context_text}\n\n---\n\n{prompt}")
             };
-            let estimate = self.estimate_run_budget(bot_index, &estimated_input, &[]);
+            let estimate = self.estimate_run_text_budget(bot_index, &estimated_input, &[]);
             if let Err(err) = budget::check_auto_budget(&self.global, &self.usage, estimate)
                 .and_then(|()| budget::check_auto_cost_budget(&self.global, &self.usage))
             {
@@ -9991,37 +9372,9 @@ impl LightAgent {
     /// 为所选 CLI 创建机器人，立即保存并打开其设置页。
     /// Creates a new bot for the chosen CLI, persists it immediately and opens its settings page.
     fn create_bot(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
-        self.create_bot_with_spec(provider, None, window, cx);
-    }
-
-    /// 创建机器人；自定义 CLI 时绑定对应的声明 ID 与命令。
-    /// Creates a bot, binding the custom CLI id and command when applicable.
-    fn create_bot_with_spec(
-        &mut self,
-        provider: Provider,
-        custom_spec: Option<&custom_cli::CustomCliSpec>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         self.user_action(format!("创建机器人（{}）", provider.label()));
         let mut bot = BotConfig::default_for(provider);
-        if let Some(spec) = custom_spec {
-            bot.custom_cli_id = spec.id.clone();
-            bot.command = spec.command.clone();
-            let mut candidate = spec.name.clone();
-            let mut suffix = 2;
-            while self
-                .bots
-                .iter()
-                .any(|item| item.name.to_lowercase() == candidate.to_lowercase())
-            {
-                candidate = format!("{} {}", spec.name, suffix);
-                suffix += 1;
-            }
-            bot.name = candidate;
-        } else {
-            bot.name = config::unique_default_name(&self.bots, provider);
-        }
+        bot.name = config::unique_default_name(&self.bots, provider);
         bot.group_id = self.create_group_target.clone().unwrap_or_default();
         let index = self.bots.len();
         self.save_composer_draft(cx);
@@ -10038,9 +9391,6 @@ impl LightAgent {
         transcript_handle.scroll_to_bottom();
         self.transcript_scrolls
             .insert(bot_id.clone(), transcript_handle);
-        let thinking_handle = ScrollHandle::new();
-        thinking_handle.scroll_to_bottom();
-        self.thinking_scrolls.insert(bot_id, thinking_handle);
         self.selected = index;
         self.load_composer_draft(window, cx);
         self.banner_copied = false;
@@ -10070,101 +9420,6 @@ impl LightAgent {
         }
         self.refresh_statuses();
         cx.notify();
-    }
-
-    /// 把自定义 CLI 声明写入 custom_clis.json。
-    /// Persists custom CLI specifications to custom_clis.json.
-    fn persist_custom_clis(&mut self) {
-        let Ok(dir) = config::config_dir() else {
-            return;
-        };
-        if let Err(err) = custom_cli::save_custom_clis(&dir, &self.custom_clis) {
-            append_warning(
-                &mut self.config_warning,
-                trf!("保存自定义 CLI 失败：{}", err),
-            );
-        }
-    }
-
-    /// 从创建页表单新增一条自定义 CLI 声明。
-    /// Adds a custom CLI specification from the create page form.
-    fn add_custom_cli(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.custom_name_input.read(cx).text().trim().to_string();
-        let command = self.custom_command_input.read(cx).text().trim().to_string();
-        let template = self
-            .custom_template_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
-        let model_flag = self
-            .custom_model_flag_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
-        let spec = custom_cli::CustomCliSpec {
-            id: config::new_session_id(),
-            name,
-            command,
-            args_template: template,
-            prompt_mode: if self.custom_prompt_stdin {
-                custom_cli::PromptMode::Stdin
-            } else {
-                custom_cli::PromptMode::Arg
-            },
-            model_flag: if self.custom_supports_model {
-                model_flag
-            } else {
-                String::new()
-            },
-            system_prompt_flag: "--append-system-prompt".to_string(),
-            max_turns_flag: "--max-turns".to_string(),
-            supports_model: self.custom_supports_model,
-            supports_system_prompt: self.custom_supports_system_prompt,
-            supports_max_turns: self.custom_supports_max_turns,
-            created_at: tasks::unix_now(),
-        };
-        if let Err(err) = custom_cli::validate_spec(&spec) {
-            self.config_warning = Some(err);
-            cx.notify();
-            return;
-        }
-        if let Err(err) = runner::split_args(&spec.args_template) {
-            self.config_warning = Some(trf!("参数模板格式错误：{}", err));
-            cx.notify();
-            return;
-        }
-        self.custom_clis.specs.push(spec);
-        self.persist_custom_clis();
-        self.custom_name_input
-            .update(cx, |input, cx| input.set_text("", window, cx));
-        self.custom_command_input
-            .update(cx, |input, cx| input.set_text("", window, cx));
-        self.config_warning = None;
-        cx.notify();
-    }
-
-    /// 删除一条自定义 CLI 声明。
-    /// Removes one custom CLI specification.
-    fn remove_custom_cli(&mut self, id: &str) {
-        self.custom_clis.specs.retain(|spec| spec.id != id);
-        self.persist_custom_clis();
-    }
-
-    /// 基于一条自定义 CLI 声明创建机器人。
-    /// Creates a bot backed by a custom CLI specification.
-    fn create_custom_bot(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(spec) = self
-            .custom_clis
-            .specs
-            .iter()
-            .find(|item| item.id == id)
-            .cloned()
-        else {
-            return;
-        };
-        self.create_bot_with_spec(Provider::Custom, Some(&spec), window, cx);
     }
 
     /// 侧栏删除按钮：启动两步删除。
@@ -10240,7 +9495,7 @@ impl LightAgent {
     }
 
     /// 删除机器人及其历史、思考、通知规则、全部相关任务与检查点快照。
-    /// Removes the bot, its histories, thinking, notification rules, related tasks and checkpoints.
+    /// Removes the bot, its histories, notification rules, related tasks and checkpoints.
     fn delete_selected_bot(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.bots.is_empty() {
             return;
@@ -10296,12 +9551,9 @@ impl LightAgent {
         self.chat_memory_on.remove(&removed_id);
         self.chat_memory_checked.remove(&removed_id);
         self.chat_memory_open.remove(&removed_id);
-        self.thinking.remove(&removed_id);
         self.transcript_scrolls.remove(&removed_id);
-        self.thinking_scrolls.remove(&removed_id);
         self.composer_drafts.remove(&removed_id);
         self.composer_attachments.remove(&removed_id);
-        self.thinking_copied = None;
         self.user_copied = None;
         self.assistant_copied = None;
         self.assistant_log_copied = None;
@@ -10350,7 +9602,6 @@ impl LightAgent {
             );
         }
         self.persist_histories();
-        self.persist_thinking();
         self.refresh_statuses();
         if !self.bots.is_empty() {
             let handle = self.prompt_input.read(cx).focus_handle();
@@ -10985,7 +10236,6 @@ impl LightAgent {
         let global_env = self.global.global_env.clone();
         let lossless_prompt = self.global.merge_lossless_prompt.clone();
         let compact_prompt = self.global.merge_compact_prompt.clone();
-        let max_input = self.global.max_request_input_tokens.to_string();
         let daily_budget = self.global.daily_budget_tokens.to_string();
         let input_price = format_price_field(self.global.input_price_per_million);
         let output_price = format_price_field(self.global.output_price_per_million);
@@ -11003,9 +10253,6 @@ impl LightAgent {
         self.global_fields
             .merge_compact_prompt
             .update(cx, |input, cx| input.set_text(&compact_prompt, window, cx));
-        self.global_fields
-            .max_request_input_tokens
-            .update(cx, |input, cx| input.set_text(&max_input, window, cx));
         self.global_fields
             .daily_budget_tokens
             .update(cx, |input, cx| input.set_text(&daily_budget, window, cx));
@@ -11301,9 +10548,6 @@ impl LightAgent {
             .merge_compact_prompt
             .update(cx, |input, cx| input.set_text("", window, cx));
         self.global_fields
-            .max_request_input_tokens
-            .update(cx, |input, cx| input.set_text("0", window, cx));
-        self.global_fields
             .daily_budget_tokens
             .update(cx, |input, cx| input.set_text("0", window, cx));
         self.global_fields
@@ -11395,19 +10639,6 @@ impl LightAgent {
             merge_compact_skills: self.global_merge_compact_skills.iter().cloned().collect(),
             auto_cli_update_check: self.global.auto_cli_update_check,
             lean_context: self.global.lean_context,
-            max_request_input_tokens: match read_u64_field(
-                &self.global_fields.max_request_input_tokens,
-                cx,
-                "单请求输入预算",
-            ) {
-                Ok(value) => value,
-                Err(err) => {
-                    self.global_status = err;
-                    self.global_error = true;
-                    cx.notify();
-                    return;
-                }
-            },
             daily_budget_tokens: match read_u64_field(
                 &self.global_fields.daily_budget_tokens,
                 cx,
@@ -12469,10 +11700,7 @@ impl LightAgent {
                     ),
                     RunEvent::Stderr(_) => {}
                     RunEvent::Usage(sample) => usage_sample = Some(sample),
-                    RunEvent::Thinking(_)
-                    | RunEvent::Rollback { .. }
-                    | RunEvent::Phase(_)
-                    | RunEvent::Activity(_) => {}
+                    RunEvent::Rollback { .. } => {}
                     RunEvent::Finished {
                         code, cancelled, ..
                     } => {
@@ -13273,10 +12501,7 @@ impl LightAgent {
                     ),
                     RunEvent::Stderr(_) => {}
                     RunEvent::Usage(sample) => usage_sample = Some(sample),
-                    RunEvent::Thinking(_)
-                    | RunEvent::Rollback { .. }
-                    | RunEvent::Phase(_)
-                    | RunEvent::Activity(_) => {}
+                    RunEvent::Rollback { .. } => {}
                     RunEvent::Finished {
                         code, cancelled, ..
                     } => {
@@ -15500,188 +14725,6 @@ impl LightAgent {
             )
     }
 
-    /// 渲染声明式自定义 CLI 管理卡片。
-    /// Renders the declarative custom CLI management card.
-    fn render_custom_cli_card(&self, cx: &mut Context<Self>) -> Div {
-        let mut card = section_card(
-            "自定义 CLI（声明式接入）",
-            "无需改 Rust 代码即可接入任意非交互 CLI；{model} / {system} / {max_turns} / {extra_args} 在为空时自动省略，{prompt} 标记任务文本追加位置。",
-        );
-        card = card
-            .child(field_block(
-                "CLI 名称",
-                self.custom_name_input.clone(),
-                "例如：My Local CLI",
-            ))
-            .child(field_block(
-                "可执行命令",
-                self.custom_command_input.clone(),
-                "命令名或绝对路径（远程机器人按远端 PATH 解析）",
-            ))
-            .child(field_block(
-                "参数模板",
-                self.custom_template_input.clone(),
-                "例如 -p --model {model} {prompt}",
-            ))
-            .child(field_block(
-                "模型参数标志",
-                self.custom_model_flag_input.clone(),
-                "例如 --model 或 -m；留空则只插入模型值",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        btn_ghost(div().id("custom-toggle-stdin").child(
-                            if self.custom_prompt_stdin {
-                                "提示词：stdin（已选）"
-                            } else {
-                                "提示词：参数（点击切 stdin）"
-                            },
-                        ))
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _window, cx| {
-                                this.custom_prompt_stdin = !this.custom_prompt_stdin;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        btn_ghost(div().id("custom-toggle-model").child(
-                            if self.custom_supports_model {
-                                "模型：已启用"
-                            } else {
-                                "模型：未启用"
-                            },
-                        ))
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _window, cx| {
-                                this.custom_supports_model = !this.custom_supports_model;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        btn_ghost(div().id("custom-toggle-system").child(
-                            if self.custom_supports_system_prompt {
-                                "系统提示词：已启用"
-                            } else {
-                                "系统提示词：未启用"
-                            },
-                        ))
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _window, cx| {
-                                this.custom_supports_system_prompt =
-                                    !this.custom_supports_system_prompt;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        btn_ghost(div().id("custom-toggle-max-turns").child(
-                            if self.custom_supports_max_turns {
-                                "最大轮数：已启用"
-                            } else {
-                                "最大轮数：未启用"
-                            },
-                        ))
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _window, cx| {
-                                this.custom_supports_max_turns = !this.custom_supports_max_turns;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        btn_subtle(div().id("add-custom-cli").child(i18n::t("＋ 保存声明")))
-                            .on_click(cx.listener(Self::add_custom_cli)),
-                    ),
-            );
-
-        let mut rows = div().flex().flex_col().gap(px(6.0)).w_full();
-        if self.custom_clis.specs.is_empty() {
-            rows = rows.child(hint_para(i18n::t("尚未声明自定义 CLI。")));
-        }
-        for spec in &self.custom_clis.specs {
-            let create_id = spec.id.clone();
-            let remove_id = spec.id.clone();
-            let mode = match spec.prompt_mode {
-                custom_cli::PromptMode::Arg => "参数",
-                custom_cli::PromptMode::Stdin => "stdin",
-            };
-            rows = rows.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded_lg()
-                    .bg(rgb(pal().soft))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(pal().ink))
-                                    .child(spec.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(pal().muted))
-                                    .child(format!(
-                                        "{} · {} · {}",
-                                        spec.command, spec.args_template, mode
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                btn_subtle(
-                                    div()
-                                        .id(format!("create-custom-bot-{create_id}"))
-                                        .child(i18n::t("创建机器人")),
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, window, cx| {
-                                        this.create_custom_bot(&create_id, window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                btn_ghost(
-                                    div()
-                                        .id(format!("remove-custom-cli-{remove_id}"))
-                                        .child(i18n::t("删除声明")),
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, _window, cx| {
-                                        this.remove_custom_cli(&remove_id);
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    ),
-            );
-        }
-        card.child(rows)
-    }
-
     /// 渲染独立创建群聊页。
     /// Renders the standalone create-group page.
     fn render_create_group(&self, cx: &mut Context<Self>) -> Div {
@@ -15792,7 +14835,9 @@ impl LightAgent {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(24.0))
+                    .px(px(24.0))
+                    .pt(px(24.0))
+                    .pb(px(PAGE_SCROLL_BOTTOM_PAD))
                     .child(card),
             )
     }
@@ -15939,12 +14984,7 @@ impl LightAgent {
             .as_deref()
             .and_then(|id| self.group_for_id(id))
             .map(|group| trf!("归入「{}」", group.name));
-        let mut cards = div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .w_full()
-            .child(self.render_custom_cli_card(cx));
+        let mut cards = div().flex().flex_col().gap(px(12.0)).w_full();
         for (index, provider) in Provider::ALL.iter().enumerate() {
             let provider = *provider;
             let status = &self.create_statuses[index];
@@ -16172,7 +15212,8 @@ impl LightAgent {
                         .w_full()
                         .max_w(px(860.0))
                         .px(px(24.0))
-                        .py(px(20.0))
+                        .pt(px(20.0))
+                        .pb(px(PAGE_SCROLL_BOTTOM_PAD))
                         .child(body),
                 ),
             );
@@ -16211,12 +15252,10 @@ impl LightAgent {
             ResizeTarget::Sidebar => self.sidebar_w,
             ResizeTarget::Tree => self.tree_w,
             ResizeTarget::ChatSide => self.chat_side_frac,
-            ResizeTarget::Thinking => self.think_frac,
         };
         self.resize_drag = Some(ResizeDrag {
             target,
             start_x: f32::from(event.position.x),
-            start_y: f32::from(event.position.y),
             start_value,
         });
         cx.notify();
@@ -16230,9 +15269,7 @@ impl LightAgent {
         };
         let viewport = window.viewport_size();
         let win_w = f32::from(viewport.width).max(1.0);
-        let win_h = f32::from(viewport.height).max(1.0);
         let dx = f32::from(event.position.x) - drag.start_x;
-        let dy = f32::from(event.position.y) - drag.start_y;
         match drag.target {
             ResizeTarget::Sidebar => {
                 self.sidebar_w = (drag.start_value + dx).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
@@ -16245,11 +15282,6 @@ impl LightAgent {
                 let min_frac = (CHAT_SIDE_MIN_W / win_w).max(CHAT_SIDE_MIN_FRACTION);
                 let max_frac = CHAT_SIDE_MAX_FRACTION.max(min_frac);
                 self.chat_side_frac = (drag.start_value - dx / win_w).clamp(min_frac, max_frac);
-            }
-            ResizeTarget::Thinking => {
-                // The thinking panel sits above the dialog: dragging down makes it taller.
-                self.think_frac =
-                    (drag.start_value + dy / win_h).clamp(THINK_MIN_FRACTION, THINK_MAX_FRACTION);
             }
         }
         cx.notify();
@@ -16332,436 +15364,6 @@ impl LightAgent {
                 handle
             }
         }
-    }
-
-    /// 渲染右侧思考 / 工具历史面板。
-    /// Right-side panel: full reasoning / tool history of the selected bot.
-    fn render_thinking_panel(&self, cx: &mut Context<Self>) -> Div {
-        let think = self
-            .bots
-            .get(self.selected)
-            .and_then(|bot| self.thinking.get(&bot.id));
-        // Every bot's thinking panel has its own scroll handle.
-        let thinking_scroll = self
-            .bots
-            .get(self.selected)
-            .and_then(|bot| self.thinking_scrolls.get(&bot.id))
-            .cloned()
-            .unwrap_or_default();
-        let running = think.map(|think| think.running).unwrap_or(false);
-        let (dot, status_label) = if running {
-            (pal().amber, i18n::t("实时"))
-        } else if think.is_some() {
-            (pal().accent, i18n::t("已完成"))
-        } else {
-            (pal().faint, i18n::t("空闲"))
-        };
-        let has_entries = think
-            .map(|think| !think.entries.is_empty())
-            .unwrap_or(false);
-        let copied_all = self.thinking_copied.as_deref() == Some("all");
-        let phase = match think {
-            Some(think) if !think.phase.is_empty() => think.phase.clone(),
-            Some(_) => "—".to_string(),
-            None => i18n::t("等待任务…").to_string(),
-        };
-        let mut phase_row = div().flex().items_center().gap(px(6.0)).child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(10.5))
-                .text_color(rgb(pal().faint))
-                .truncate()
-                .child(phase),
-        );
-        if let Some(duration) = think.and_then(|think| think.duration) {
-            phase_row = phase_row.child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(10.0))
-                    .text_color(rgb(pal().faint))
-                    .child(trf!("耗时 {}", format_duration(duration))),
-            );
-        }
-        let open = self.thinking_open;
-        let mut header_actions = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .flex_shrink_0()
-            .child(div().size(px(6.0)).rounded_full().bg(rgb(dot)))
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(rgb(pal().muted))
-                    .child(status_label),
-            );
-        if has_entries && open {
-            header_actions =
-                header_actions
-                    .child(
-                        div()
-                            .id("thinking-copy")
-                            .flex_shrink_0()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(rgb(pal().line))
-                            .bg(rgb(pal().surface))
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(pal().muted))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(pal().soft)).text_color(rgb(pal().ink)))
-                            .child(if copied_all {
-                                i18n::t("已复制")
-                            } else {
-                                i18n::t("复制")
-                            })
-                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                this.copy_thinking(cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("thinking-clear")
-                            .flex_shrink_0()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(rgb(pal().line))
-                            .bg(rgb(pal().surface))
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(pal().muted))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(pal().soft)).text_color(rgb(pal().ink)))
-                            .child(i18n::t("清除"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                this.clear_thinking(cx)
-                            })),
-                    );
-        }
-        let toggle = div()
-            .id("thinking-toggle")
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(pal().soft)))
-            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.toggle_thinking(cx)))
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(rgb(pal().accent))
-                    .child(if open { "▾" } else { "▸" }),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(pal().ink))
-                    .child(i18n::t("思考过程")),
-            )
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(rgb(pal().faint))
-                    .child(if open {
-                        i18n::t("点击收起")
-                    } else {
-                        i18n::t("点击展开")
-                    }),
-            );
-        let header_row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(toggle)
-            .child(header_actions);
-        if !open {
-            return div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .flex_shrink_0()
-                .px(px(14.0))
-                .py(px(10.0))
-                .border_b_1()
-                .border_color(rgb(pal().line_soft))
-                .child(header_row);
-        }
-        let header = div()
-            .flex()
-            .flex_col()
-            .gap(px(5.0))
-            .flex_shrink_0()
-            .px(px(14.0))
-            .pt(px(13.0))
-            .pb(px(10.0))
-            .border_b_1()
-            .border_color(rgb(pal().line_soft))
-            .child(header_row)
-            .child(phase_row);
-
-        let placeholder = |title: &'static str, hint: &'static str| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .py(px(8.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(pal().muted))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .line_height(px(16.0))
-                        .text_color(rgb(pal().faint))
-                        .child(hint),
-                )
-        };
-
-        let mut inner = div().flex().flex_col().gap(px(8.0)).w_full();
-        match think {
-            None => {
-                inner = inner.child(placeholder(
-                    i18n::t("还没有运行记录"),
-                    i18n::t("发送任务后，这里会实时显示思考内容、工具调用与当前阶段。"),
-                ));
-            }
-            Some(think) if think.entries.is_empty() && think.running => {
-                inner = inner.child(placeholder(
-                    i18n::t("等待模型输出…"),
-                    i18n::t("已启动，正在等待 CLI 返回思考或工具事件。"),
-                ));
-            }
-            Some(think) if think.entries.is_empty() => {
-                inner = inner.child(placeholder(
-                    i18n::t("没有详细记录"),
-                    i18n::t("本次运行没有返回思考或工具事件，回答见右侧对话区。"),
-                ));
-            }
-            Some(think) => {
-                for (idx, entry) in think.entries.iter().enumerate() {
-                    let copied = self.thinking_copied.as_deref() == Some(idx.to_string().as_str());
-                    match entry.kind {
-                        ThinkKind::Run => {
-                            inner = inner.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .pt(px(2.0))
-                                    .child(div().flex_1().h(px(1.0)).bg(rgb(pal().line_soft)))
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(pal().faint))
-                                            .child(entry.title.clone()),
-                                    )
-                                    .child(div().flex_1().h(px(1.0)).bg(rgb(pal().line_soft))),
-                            );
-                        }
-                        ThinkKind::Thought => {
-                            inner = inner.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
-                                    .pl(px(8.0))
-                                    .border_l_2()
-                                    .border_color(rgb(pal().line))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .child(
-                                                div()
-                                                    .size(px(4.0))
-                                                    .rounded_full()
-                                                    .bg(rgb(pal().faint)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_size(px(10.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(pal().faint))
-                                                    .child(entry.title.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(format!("thinking-entry-copy-{idx}"))
-                                                    .flex_shrink_0()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .text_size(px(9.5))
-                                                    .text_color(rgb(pal().faint))
-                                                    .cursor_pointer()
-                                                    .hover(|style| {
-                                                        style
-                                                            .bg(rgb(pal().soft))
-                                                            .text_color(rgb(pal().ink))
-                                                    })
-                                                    .child(if copied {
-                                                        i18n::t("已复制")
-                                                    } else {
-                                                        i18n::t("复制")
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _: &ClickEvent, _window, cx| {
-                                                            this.copy_thinking_entry(idx, cx)
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .line_height(px(17.0))
-                                            .text_color(rgb(pal().thought_ink))
-                                            .child(entry.text.clone()),
-                                    ),
-                            );
-                        }
-                        ThinkKind::Tool | ThinkKind::Notice | ThinkKind::Error => {
-                            let (dot_color, border) = match entry.kind {
-                                ThinkKind::Error => (pal().danger, pal().danger_line),
-                                _ => match entry.status.unwrap_or(ActivityStatus::Done) {
-                                    ActivityStatus::Running => (pal().amber, pal().warn_line),
-                                    ActivityStatus::Done => (pal().accent, pal().line),
-                                    ActivityStatus::Failed => (pal().danger, pal().danger_line),
-                                },
-                            };
-                            let mut card = div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .px(px(9.0))
-                                .py(px(7.0))
-                                .rounded_lg()
-                                .bg(rgb(pal().surface))
-                                .border_1()
-                                .border_color(rgb(border))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div().size(px(6.0)).rounded_full().bg(rgb(dot_color)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(pal().ink))
-                                                .truncate()
-                                                .child(entry.title.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(format!("thinking-entry-copy-{idx}"))
-                                                .flex_shrink_0()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .text_size(px(9.5))
-                                                .text_color(rgb(pal().faint))
-                                                .cursor_pointer()
-                                                .hover(|style| {
-                                                    style
-                                                        .bg(rgb(pal().soft))
-                                                        .text_color(rgb(pal().ink))
-                                                })
-                                                .child(if copied {
-                                                    i18n::t("已复制")
-                                                } else {
-                                                    i18n::t("复制")
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _: &ClickEvent, _window, cx| {
-                                                        this.copy_thinking_entry(idx, cx)
-                                                    },
-                                                )),
-                                        ),
-                                );
-                            if !entry.text.is_empty() {
-                                card = card.child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .line_height(px(15.0))
-                                        .text_color(rgb(pal().muted))
-                                        .child(entry.text.clone()),
-                                );
-                            }
-                            inner = inner.child(card);
-                        }
-                    }
-                }
-                if !think.running && !think.current_run_has_detail() {
-                    inner = inner.child(
-                        div()
-                            .text_size(px(10.5))
-                            .line_height(px(15.0))
-                            .text_color(rgb(pal().faint))
-                            .child(i18n::t(
-                                "本次运行没有返回思考或工具记录，回答与错误日志见右侧对话区。",
-                            )),
-                    );
-                }
-            }
-        }
-
-        let body = div()
-            .id("thinking-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&thinking_scroll)
-            .px(px(12.0))
-            .py(px(10.0))
-            .child(inner);
-
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .h(relative(self.think_frac))
-            .flex_shrink_0()
-            .min_h_0()
-            .child(header)
-            .child(body)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(rgb(pal().line_soft))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .text_size(px(10.0))
-                    .line_height(px(14.0))
-                    .text_color(rgb(pal().faint))
-                    .child(i18n::t(
-                        "完整保留所有思考与工具记录，直到点击“清除”；支持一键复制。",
-                    )),
-            )
     }
 
     /// 仅把规范消息头 `## YYYY-MM-DD HH:MM:SS · 发言人` 视作新一轮发言。
@@ -17335,9 +15937,9 @@ impl LightAgent {
         }
         col = col.child(self.render_project_pane(cx));
 
-        // Right-hand column: collapsible thinking header on top, dialog + CLI output below,
-        // composer at the bottom; width defaults to one third, draggable.
-        let mut side = div()
+        // Right-hand column: dialog + CLI output above, composer at the bottom;
+        // width defaults to one third, draggable.
+        let side = div()
             .flex()
             .flex_col()
             .w(relative(self.chat_side_frac))
@@ -17345,11 +15947,6 @@ impl LightAgent {
             .h_full()
             .flex_shrink_0()
             .bg(rgb(pal().sidebar))
-            .child(self.render_thinking_panel(cx));
-        if self.thinking_open {
-            side = side.child(self.resize_handle(ResizeTarget::Thinking, cx));
-        }
-        side = side
             .child(self.render_transcript(bot, history, cx))
             .child(self.render_composer(bot, cx));
 
@@ -17441,7 +16038,7 @@ impl LightAgent {
                                 .text_color(rgb(pal().faint))
                                 .text_center()
                                 .child(
-                                    i18n::t("远程机器人不扫描本机工作区，因此这里不显示目录树、改动统计与文件内容；右侧仍会完整显示任务输出与思考过程。如需修改远程目录，请到“设置 → 运行环境 → 工作目录”。"),
+                                    i18n::t("远程机器人不扫描本机工作区，因此这里不显示目录树、改动统计与文件内容；右侧仍会完整显示任务输出。如需修改远程目录，请到“设置 → 运行环境 → 工作目录”。"),
                                 ),
                         ),
                 );
@@ -19246,31 +17843,6 @@ impl LightAgent {
                     .text_color(rgb(pal().muted))
                     .child(model_text),
             );
-        let budget_row = {
-            let refs: &[String] = if memory_on {
-                &selected_memory_refs
-            } else {
-                &[]
-            };
-            let estimate = self.estimate_run_budget(self.selected, &draft, refs);
-            let over = self.global.max_request_input_tokens > 0
-                && estimate.total() > self.global.max_request_input_tokens;
-            div().flex().items_center().gap(px(6.0)).w_full().child(
-                div()
-                    .id("composer-budget")
-                    .px(px(8.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .bg(rgb(if over {
-                        pal().danger_soft
-                    } else {
-                        pal().surface
-                    }))
-                    .text_size(px(10.5))
-                    .text_color(rgb(if over { pal().danger } else { pal().faint }))
-                    .child(estimate.summary()),
-            )
-        };
         let mut center = div()
             .w_full()
             .max_w(px(860.0))
@@ -19278,7 +17850,6 @@ impl LightAgent {
             .flex()
             .flex_col()
             .gap(px(8.0));
-        center = center.child(budget_row);
         if let Some(err) = &self.composer_error {
             center = center.child(
                 div()
@@ -21490,7 +20061,7 @@ impl LightAgent {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
             .bg(rgb(pal().paper))
             .child(scroll)
             .child(footer)
@@ -22079,7 +20650,6 @@ impl LightAgent {
             let thinking_subtitle = match provider {
                 Provider::Pi => i18n::t("点击循环切换 --thinking；为空时不传该参数。"),
                 Provider::Claude => i18n::t("点击循环切换 --effort；为空时不传该参数。"),
-                Provider::Copilot => i18n::t("点击循环切换 --reasoning-effort；为空时不传该参数。"),
                 _ => i18n::t("点击循环切换 --reasoning-effort；为空时不传该参数。"),
             };
             let current_model = self.draft.model.trim().to_string();
@@ -22299,6 +20869,9 @@ impl LightAgent {
                 ),
                 Provider::Dsh => i18n::t(
                     "DSH headless 通过 --permission-mode 与 --approval-policy 控制权限；不支持 --tools。",
+                ),
+                Provider::Lac => i18n::t(
+                    "lac 通过 --approval 控制审批策略（auto / prompt / strict），默认 auto 适合无人值守执行；不支持 --tools。",
                 ),
                 _ => i18n::t("对应所选 CLI 的权限、审批与工具参数；留空表示沿用 CLI 自身默认值。"),
             },
@@ -22658,10 +21231,7 @@ impl LightAgent {
         // ---- Role, system prompt, bound skills & limits ----
         {
             let prompt_hint = if provider.supports_system_prompt() {
-                match provider {
-                    Provider::Goose => i18n::t("传给 --system；直接填写文本，留空不传。"),
-                    _ => i18n::t("传给 --append-system-prompt；直接填写文本，留空不传。"),
-                }
+                i18n::t("传给 --append-system-prompt；直接填写文本，留空不传。")
             } else {
                 i18n::t(
                     "该 CLI 没有独立的系统提示词参数，这段内容会附加在每次任务文本前；留空不附加。",
@@ -23091,7 +21661,8 @@ impl LightAgent {
                         .w_full()
                         .max_w(px(860.0))
                         .px(px(24.0))
-                        .py(px(20.0))
+                        .pt(px(20.0))
+                        .pb(px(PAGE_SCROLL_BOTTOM_PAD))
                         .child(body),
                 ),
             )
@@ -23282,7 +21853,8 @@ impl LightAgent {
                         .w_full()
                         .max_w(px(860.0))
                         .px(px(24.0))
-                        .py(px(20.0))
+                        .pt(px(20.0))
+                        .pb(px(PAGE_SCROLL_BOTTOM_PAD))
                         .child(body),
                 ),
             )
@@ -24083,7 +22655,7 @@ impl LightAgent {
                                         .text_color(rgb(pal().muted))
                                         .text_center()
                                         .child(
-                                            i18n::t("每份记忆完整记录了该轮机器人的角色、系统提示词、Skill、工作目录、任务输入、结果、思考与工具调用过程以及改动文件，方便 AI 直接阅读并复现。"),
+                                            i18n::t("每份记忆完整记录了该轮机器人的角色、系统提示词、Skill、工作目录、任务输入、结果与改动文件，方便 AI 直接阅读并复现。"),
                                         ),
                                 ),
                         ),
@@ -24319,7 +22891,6 @@ impl LightAgent {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .h_full()
             .bg(rgb(pal().paper))
             .child(div().flex_shrink_0().px(px(24.0)).pt(px(8.0)).child(hint));
         if let Some(toolbar) = toolbar {
@@ -25390,7 +23961,7 @@ impl LightAgent {
                         .max_w(px(960.0))
                         .px(px(24.0))
                         .pt(px(20.0))
-                        // 「报告历史与预览」模块底边与应用底边保留固定留白（20px），
+                        // 「报告历史与预览」模块底边与应用底边保留固定留白，
                         // 滚到页面底部时模块底边不会贴住窗口下沿。
                         // Fixed bottom gap so the report module bottom sits cleanly above the window edge.
                         .pb(px(BOSS_REPORTS_BOTTOM_GAP))
@@ -25403,7 +23974,7 @@ impl LightAgent {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
             .bg(rgb(pal().paper))
             .child(scroll)
     }
@@ -25605,7 +24176,7 @@ impl LightAgent {
         body = body.child(
             section_card(
                 i18n::t("省 Token 策略"),
-                i18n::t("在请求发出前精简上下文、预估输入并拦截超额自动触发；所有开关默认关闭，不影响原有行为。"),
+                i18n::t("在请求发出前精简上下文并拦截超额自动触发；所有开关默认关闭，不影响原有行为。"),
             )
             .child(hint_para(trf!(
                 "今日已消耗 {} tokens（含内部任务 {}，含估算值）。",
@@ -25665,11 +24236,6 @@ impl LightAgent {
                 )
                 .on_click(cx.listener(Self::toggle_dedupe_requests)),
             )
-            .child(field_block(
-                i18n::t("单请求输入预算（tokens）"),
-                self.global_fields.max_request_input_tokens.clone(),
-                i18n::t("0 表示不限制；超过上限的请求会在发送前被拦截，输入区会显示预估拆分。"),
-            ))
             .child(field_block(
                 i18n::t("每日总预算（tokens）"),
                 self.global_fields.daily_budget_tokens.clone(),
@@ -26505,20 +25071,17 @@ fn permission_desc(provider: Provider, mode: &str) -> &'static str {
             "yolo" => i18n::t("yolo：自动批准所有操作（请谨慎使用）。"),
             _ => i18n::t("未指定 --approval-mode，由 Qwen Code 默认设置决定。"),
         },
-        Provider::Cursor => match mode {
-            "plan" => i18n::t("plan：只读规划模式（--mode plan）。"),
-            "ask" => i18n::t("ask：仅问答，不修改文件（--mode ask）。"),
-            "force" => i18n::t("force：自动应用文件修改并执行命令（--force，请谨慎使用）。"),
-            _ => i18n::t("未指定权限参数：print 模式默认只提议修改，不直接执行。"),
-        },
-        Provider::Copilot => match mode {
-            "allow_all_tools" => {
-                i18n::t("allow_all_tools：传入 --allow-all-tools，自动批准所有工具。")
+        Provider::Lac => match mode {
+            "auto" => {
+                i18n::t("auto：自动批准所有文件修改与命令执行，适合无人值守任务（请谨慎使用）。")
             }
-            "assisted_approval" => {
-                i18n::t("assisted_approval：传入 --assisted-approval，由安全评审自动批准安全操作。")
-            }
-            _ => i18n::t("未指定权限参数：非交互运行中需要批准的操作会被拒绝。"),
+            "prompt" => i18n::t(
+                "prompt：需要确认的操作会询问；IsMe 非交互运行时未获批准的操作会被直接拒绝。",
+            ),
+            "strict" => i18n::t("strict：仅允许只读操作与白名单命令，其余操作直接拒绝。"),
+            _ => i18n::t(
+                "未指定 --approval，沿用 lac 配置（默认 prompt；无人值守任务建议选择 auto）。",
+            ),
         },
         _ => "",
     }

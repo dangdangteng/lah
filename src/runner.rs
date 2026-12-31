@@ -6,20 +6,18 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_channel::{Receiver, Sender, unbounded};
 
 use crate::config::{self, BotConfig, Provider};
-use crate::stream::{Activity, StreamDecoder, StreamFormat, StreamItem};
+use crate::stream::{StreamDecoder, StreamFormat, StreamItem};
 
 /// Upper bound for stdout forwarded to the UI per run. Large enough for normal
 /// CLI answers, small enough that a runaway process cannot exhaust memory.
 pub const STDOUT_CAP: usize = 512 * 1024;
 /// Upper bound for stderr diagnostics kept per run.
 pub const STDERR_CAP: usize = 64 * 1024;
-/// Upper bound for reasoning text forwarded to the UI per run.
-pub const THINKING_CAP: usize = 128 * 1024;
 /// Raw structured stdout bytes read per run before parsing stops.
 pub const STRUCTURED_RAW_CAP: usize = 8 * 1024 * 1024;
 /// Diagnostic lines decoded from a structured stream are capped separately.
@@ -234,13 +232,6 @@ pub fn resolve_command(provider: Provider, command: &str) -> Result<PathBuf, Str
             names.push("qoderclicn".to_string());
         }
     }
-    if provider == Provider::Cursor {
-        if raw == "cursor-agent" {
-            names.push("agent".to_string());
-        } else if raw == "agent" {
-            names.push("cursor-agent".to_string());
-        }
-    }
     if provider == Provider::WorkBuddy {
         if raw == "codebuddy" {
             names.push("cbc".to_string());
@@ -440,6 +431,10 @@ pub fn validate_bot(bot: &BotConfig) -> Result<(), String> {
     }
     parse_env(&bot.env)?;
     split_args(&bot.extra_args)?;
+
+    if bot.provider == Provider::Legacy {
+        return Err("该 CLI 已从支持列表移除；请修改机器人命令或重新创建机器人".to_string());
+    }
 
     if bot.provider == Provider::Custom {
         let spec = crate::custom_cli::find_spec(&bot.custom_cli_id)
@@ -1011,108 +1006,29 @@ fn build_invocation_inner(bot: &BotConfig, structured: bool) -> Result<Invocatio
             args.extend(extra);
             prompt_arg = true;
         }
-        Provider::Aider => {
-            args.push("--yes-always".to_string());
-            args.push("--no-pretty".to_string());
+        Provider::Lac => {
+            // 始终显式指定 inline，避免无终端时误入 TUI。
+            args.push("--ui".to_string());
+            args.push("inline".to_string());
+            if !permission.is_empty() {
+                args.push("--approval".to_string());
+                args.push(permission.to_string());
+            }
             if !model.is_empty() {
                 args.push("--model".to_string());
                 args.push(model.to_string());
-            }
-            args.extend(extra);
-            args.push("--message".to_string());
-            prompt_arg = true;
-        }
-        Provider::Cursor => {
-            args.push("-p".to_string());
-            args.push("--trust".to_string());
-            if !model.is_empty() {
-                args.push("--model".to_string());
-                args.push(model.to_string());
-            }
-            match permission {
-                "plan" => {
-                    args.push("--mode".to_string());
-                    args.push("plan".to_string());
-                }
-                "ask" => {
-                    args.push("--mode".to_string());
-                    args.push("ask".to_string());
-                }
-                "force" => args.push("--force".to_string()),
-                _ => {}
-            }
-            args.extend(extra);
-            prompt_arg = true;
-        }
-        Provider::Copilot => {
-            args.push("-s".to_string());
-            args.push("--no-ask-user".to_string());
-            if !model.is_empty() {
-                args.push("--model".to_string());
-                args.push(model.to_string());
-            }
-            if !thinking.is_empty() {
-                args.push("--reasoning-effort".to_string());
-                args.push(thinking.to_string());
-            }
-            match permission {
-                "allow_all_tools" => args.push("--allow-all-tools".to_string()),
-                "assisted_approval" => args.push("--assisted-approval".to_string()),
-                _ => {}
-            }
-            args.extend(extra);
-            args.push("-p".to_string());
-            prompt_arg = true;
-        }
-        Provider::Goose => {
-            args.push("run".to_string());
-            args.push("-q".to_string());
-            if !model.is_empty() {
-                args.push("--model".to_string());
-                args.push(model.to_string());
-            }
-            if !system_prompt.is_empty() {
-                args.push("--system".to_string());
-                args.push(system_prompt.to_string());
             }
             if !max_turns.is_empty() {
                 args.push("--max-turns".to_string());
                 args.push(max_turns.to_string());
             }
             args.extend(extra);
-            args.push("-t".to_string());
+            // `--` 分隔提示词，避免任务以 help / update 等子命令词开头时被当成子命令。
+            args.push("--".to_string());
             prompt_arg = true;
         }
-        Provider::Crush => {
-            args.push("run".to_string());
-            args.push("-q".to_string());
-            if !model.is_empty() {
-                args.push("--model".to_string());
-                args.push(model.to_string());
-            }
-            args.extend(extra);
-            prompt_arg = true;
-        }
-        Provider::Amp => {
-            args.push("--execute".to_string());
-            if structured {
-                args.push("--stream-json".to_string());
-            }
-            if !model.is_empty() {
-                args.push("--model".to_string());
-                args.push(model.to_string());
-            }
-            args.extend(extra);
-            prompt_arg = true;
-        }
-        Provider::Continue => {
-            if !model.is_empty() {
-                args.push("--model".to_string());
-                args.push(model.to_string());
-            }
-            args.extend(extra);
-            args.push("-p".to_string());
-            prompt_arg = true;
+        Provider::Legacy => {
+            return Err("该 CLI 已从支持列表移除；请修改机器人命令或重新创建机器人".to_string());
         }
         Provider::Custom => {
             let spec = crate::custom_cli::find_spec(&bot.custom_cli_id)
@@ -1130,8 +1046,9 @@ fn build_invocation_inner(bot: &BotConfig, structured: bool) -> Result<Invocatio
             Provider::Pi => StreamFormat::Pi,
             Provider::Qoder => StreamFormat::Qoder,
             Provider::Dsh => StreamFormat::Dsh,
-            Provider::Claude | Provider::WorkBuddy | Provider::Amp => StreamFormat::Qoder,
+            Provider::Claude | Provider::WorkBuddy => StreamFormat::Qoder,
             Provider::Gemini | Provider::Qwen => StreamFormat::Gemini,
+            Provider::Lac => StreamFormat::Lac,
             _ => StreamFormat::Plain,
         }
     } else {
@@ -1367,17 +1284,10 @@ impl RunControl {
 #[derive(Debug)]
 pub enum RunEvent {
     Stdout(String),
-    /// Reasoning text for the thinking-process panel.
-    Thinking(String),
-    /// Retract the most recently streamed answer / reasoning bytes (retried attempt).
+    /// Retract the most recently streamed answer bytes (retried attempt).
     Rollback {
         text_bytes: usize,
-        thinking_bytes: usize,
     },
-    /// What the model or CLI is doing right now.
-    Phase(String),
-    /// Tool call or notice update for the thinking-process panel.
-    Activity(Activity),
     Stderr(String),
     /// Real token usage reported by the CLI output (not emitted for estimates).
     Usage(crate::usage::UsageSample),
@@ -1692,7 +1602,6 @@ fn spawn_pump<R: Read + Send + 'static>(
 /// Caps applied to decoded structured items before they reach the UI.
 struct StructuredState {
     text_sent: usize,
-    thinking_sent: usize,
     log_sent: usize,
     truncated: bool,
 }
@@ -1703,7 +1612,6 @@ impl StructuredState {
     fn new() -> Self {
         StructuredState {
             text_sent: 0,
-            thinking_sent: 0,
             log_sent: 0,
             truncated: false,
         }
@@ -1762,34 +1670,15 @@ impl StructuredState {
                         tx,
                     )
                 }
-                StreamItem::Thinking(text) => Self::push_capped(
-                    &mut self.thinking_sent,
-                    THINKING_CAP,
-                    text,
-                    None,
-                    RunEvent::Thinking,
-                    tx,
-                ),
-                StreamItem::Rollback {
-                    text_bytes,
-                    thinking_bytes,
-                } => {
+                StreamItem::Rollback { text_bytes } => {
                     let tb = text_bytes.min(self.text_sent);
-                    let kb = thinking_bytes.min(self.thinking_sent);
                     self.text_sent -= tb;
-                    self.thinking_sent -= kb;
-                    if tb == 0 && kb == 0 {
+                    if tb == 0 {
                         true
                     } else {
-                        tx.try_send(RunEvent::Rollback {
-                            text_bytes: tb,
-                            thinking_bytes: kb,
-                        })
-                        .is_ok()
+                        tx.try_send(RunEvent::Rollback { text_bytes: tb }).is_ok()
                     }
                 }
-                StreamItem::Phase(phase) => tx.try_send(RunEvent::Phase(phase)).is_ok(),
-                StreamItem::Activity(activity) => tx.try_send(RunEvent::Activity(activity)).is_ok(),
                 StreamItem::Log(text) => Self::push_capped(
                     &mut self.log_sent,
                     STRUCTURED_LOG_CAP,
@@ -1959,6 +1848,25 @@ pub fn spawn_run(
     let control = Arc::new(RunControl::new(pid));
     let (tx, rx) = unbounded::<RunEvent>();
 
+    // lac 的 inline 输出只带总 token 统计，真实输入/输出拆分写在其 JSONL 运行日志中；
+    // 本地运行结束后按 pid 读取日志，在 Finished 之前补发真实用量事件。
+    let lac_logs = if invocation.stream == StreamFormat::Lac && invocation.remote.is_none() {
+        let env_dir = invocation
+            .envs
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "LAC_LOG_DIR")
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var("LAC_LOG_DIR").ok());
+        let home = config::home_dir().unwrap_or_default();
+        Some((
+            config::lac_log_dirs(&home, Some(&invocation.cwd), env_dir.as_deref()),
+            SystemTime::now(),
+        ))
+    } else {
+        None
+    };
+
     let stdin_handle = if invocation.stdin_prompt {
         child.stdin.take().map(|mut stdin| {
             let mut data = prompt.as_bytes().to_vec();
@@ -2024,6 +1932,11 @@ pub fn spawn_run(
         let reason = control_finish.stop_reason.load(Ordering::SeqCst);
         let cancelled = reason == 1;
         let timed_out = reason == 2;
+        if let Some((dirs, since)) = lac_logs
+            && let Some(sample) = crate::usage::lac_usage_from_logs(&dirs, pid as u32, since)
+        {
+            let _ = tx_finish.try_send(RunEvent::Usage(sample));
+        }
         let _ = tx_finish.try_send(RunEvent::Finished {
             code,
             signal,

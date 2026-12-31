@@ -30,6 +30,8 @@ pub(crate) enum ParseMode {
     List,
     /// `--help` output: read the parenthesised "Currently supported: (...)" list.
     HelpSupported,
+    /// `lac doctor` output: read the effective model line (`✓ 模型 <model>`).
+    LacDoctor,
 }
 
 type ProbeStep = (&'static [&'static str], ParseMode);
@@ -50,20 +52,14 @@ fn probe_steps(provider: Provider) -> &'static [ProbeStep] {
             (&["models"], ParseMode::List),
             (&["--help"], ParseMode::HelpSupported),
         ],
+        Provider::Lac => &[(&["doctor"], ParseMode::LacDoctor)],
         Provider::WorkBuddy
         | Provider::Claude
         | Provider::Codex
         | Provider::Gemini
         | Provider::Qwen
-        | Provider::Kimi
-        | Provider::Aider
-        | Provider::Cursor
-        | Provider::Copilot
-        | Provider::Goose
-        | Provider::Crush
-        | Provider::Amp
-        | Provider::Continue => &[(&["--help"], ParseMode::HelpSupported)],
-        Provider::Dsh | Provider::Custom => &[],
+        | Provider::Kimi => &[(&["--help"], ParseMode::HelpSupported)],
+        Provider::Dsh | Provider::Custom | Provider::Legacy => &[],
     }
 }
 
@@ -95,7 +91,27 @@ pub(crate) fn parse_output(text: &str, mode: ParseMode) -> Vec<String> {
     match mode {
         ParseMode::List => parse_list(text),
         ParseMode::HelpSupported => parse_supported_list(text),
+        ParseMode::LacDoctor => parse_lac_doctor_model(text),
     }
+}
+
+/// 从 `lac doctor` 输出里读取当前生效的模型（`✓ 模型         group/freeauto`）。
+/// Extracts the effective model from `lac doctor` output.
+fn parse_lac_doctor_model(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("✓ 模型")
+            .or_else(|| trimmed.strip_prefix("· 模型"))
+        else {
+            continue;
+        };
+        if let Some(model) = rest.split_whitespace().next() {
+            push_model(&mut out, model);
+        }
+    }
+    out
 }
 
 /// 从 `--help` 的 `Currently supported: (a, b, c)` 中提取模型 ID。
@@ -307,6 +323,17 @@ mod tests {
         assert!(parse_supported_list("no model list here").is_empty());
         assert!(parse_list("Not logged in. Run `qoderclicn login`").is_empty());
         assert!(parse_output("Currently supported: (a b c)", ParseMode::HelpSupported).is_empty());
+    }
+
+    #[test]
+    fn parse_lac_doctor_reads_effective_model() {
+        let doctor = "模型\n  ✓ Provider     magpie\n  ✓ 模型         group/freeauto\n  · 端点 http://127.0.0.1:3425/v1\n";
+        assert_eq!(
+            parse_lac_doctor_model(doctor),
+            vec!["group/freeauto".to_string()]
+        );
+        assert!(parse_lac_doctor_model("  · 模型         未设置（按 provider 默认）").is_empty());
+        assert!(parse_lac_doctor_model("no model line").is_empty());
     }
 
     #[test]

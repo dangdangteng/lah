@@ -9,9 +9,6 @@ use crate::i18n;
 use crate::skills::{self, Skill, TranscriptMessage};
 use crate::usage::{self, UsageFile};
 
-/// 推荐配置里的单请求输入预算（tokens）。
-/// Suggested maximum input tokens per request in the recommended preset.
-pub const RECOMMENDED_MAX_INPUT_TOKENS: u64 = 60_000;
 /// 重复提交去重的时间窗口（秒）。
 /// Time window in seconds for duplicate submit suppression.
 pub const DEDUPE_WINDOW_SECS: u64 = 5;
@@ -57,21 +54,6 @@ impl PromptBudget {
             .saturating_add(self.skills)
             .saturating_add(self.memory)
             .saturating_add(self.task)
-    }
-
-    /// 格式化为输入区展示的一行摘要。
-    /// Formats a one-line summary shown near the composer.
-    pub fn summary(self) -> String {
-        i18n::format_tr(
-            "预估输入 ~{} tokens（固定 {} · Skills {} · 记忆 {} · 任务 {}）",
-            &[
-                self.total().to_string(),
-                self.fixed.to_string(),
-                self.skills.to_string(),
-                self.memory.to_string(),
-                self.task.to_string(),
-            ],
-        )
     }
 }
 
@@ -121,28 +103,13 @@ pub fn today_total(usage_file: &UsageFile) -> u64 {
         .unwrap_or(0)
 }
 
-/// 检查单请求输入预算；上限为 0 表示不限制。
-/// Checks the per-request input budget; zero means unlimited.
-pub fn check_manual_budget(global: &GlobalFile, budget: PromptBudget) -> Result<(), String> {
-    let total = budget.total();
-    let limit = global.max_request_input_tokens;
-    if limit > 0 && total > limit {
-        return Err(i18n::format_tr(
-            "本轮预估输入 {} tokens，超过单请求上限 {}；请精简 Skill/记忆或在设置中调整预算。",
-            &[total.to_string(), limit.to_string()],
-        ));
-    }
-    Ok(())
-}
-
-/// 检查自动触发（定时、任务队列、通知）的预算：单请求上限 + 每日总预算。
-/// Checks automatic triggers (schedules, queue, notifications) against both budgets.
+/// 检查自动触发（定时、任务队列、通知）的每日总预算；0 表示不限制。
+/// Checks automatic triggers (schedules, queue, notifications) against the daily total budget.
 pub fn check_auto_budget(
     global: &GlobalFile,
     usage_file: &UsageFile,
     budget: PromptBudget,
 ) -> Result<(), String> {
-    check_manual_budget(global, budget)?;
     let daily = global.daily_budget_tokens;
     if daily > 0 {
         let used = today_total(usage_file);
@@ -182,7 +149,6 @@ pub fn check_auto_cost_budget(global: &GlobalFile, usage_file: &UsageFile) -> Re
 pub fn apply_recommended(global: &mut GlobalFile) {
     global.lean_context = true;
     global.dedupe_requests = true;
-    global.max_request_input_tokens = RECOMMENDED_MAX_INPUT_TOKENS;
 }
 
 /// 生成精简 Skills 清单：仅注入名称、一句话用途与缓存文件路径，正文按需读取。
@@ -385,13 +351,12 @@ mod tests {
         assert_eq!(b.fixed, 2);
         assert!(b.skills > 0 && b.memory > 0 && b.task > 0);
         assert_eq!(b.total(), b.fixed + b.skills + b.memory + b.task);
-        assert!(b.summary().contains("预估输入"));
     }
 
     #[test]
     fn budget_gates_manual_and_auto() {
         let mut g = GlobalFile {
-            max_request_input_tokens: 5,
+            daily_budget_tokens: 10,
             ..Default::default()
         };
         let budget = PromptBudget {
@@ -400,10 +365,6 @@ mod tests {
             memory: 2,
             task: 2,
         };
-        assert!(check_manual_budget(&g, budget).is_err());
-        g.max_request_input_tokens = 0;
-        assert!(check_manual_budget(&g, budget).is_ok());
-        g.daily_budget_tokens = 10;
         let mut usage_file = UsageFile::default();
         usage_file.record(
             &usage::today_key(),

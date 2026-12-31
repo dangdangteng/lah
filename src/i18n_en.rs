@@ -30,10 +30,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "0 表示不限制；超时后自动终止进程组并记为失败，可由任务队列重试。",
         "0 means unlimited; on timeout the process group is terminated and the run is marked failed, and can be retried from the task queue.",
     ),
-    (
-        "0 表示不限制；超过上限的请求会在发送前被拦截，输入区会显示预估拆分。",
-        "0 means unlimited; requests over the cap are blocked before sending, and the composer shows the estimate breakdown.",
-    ),
     ("1–1000", "1–1000"),
     ("1–2 个字符", "1–2 characters"),
     ("> stderr / 日志：\\n\\n```\\n", "> stderr / log:\n\n```\n"),
@@ -228,6 +224,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "auto: automatically approves most operations.",
     ),
     (
+        "auto：自动批准所有文件修改与命令执行，适合无人值守任务（请谨慎使用）。",
+        "auto: approves every file edit and command automatically; suits unattended tasks (use with care).",
+    ),
+    (
         "bots.json · 记录 ~/.isme/chat",
         "bots.json · records ~/.isme/chat",
     ),
@@ -275,6 +275,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "force：自动应用文件修改并执行命令（--force，请谨慎使用）。",
         "force: automatically applies file edits and executes commands (--force, use with caution).",
     ),
+    (
+        "lac 通过 --approval 控制审批策略（auto / prompt / strict），默认 auto 适合无人值守执行；不支持 --tools。",
+        "lac controls approval via --approval (auto / prompt / strict); the default auto suits unattended runs, and --tools is not supported.",
+    ),
     ("plan：只读规划模式。", "plan: read-only planning mode."),
     (
         "plan：只读规划模式（--mode plan）。",
@@ -290,6 +294,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("pong · IsMe 在线", "pong · IsMe online"),
     (
+        "prompt：需要确认的操作会询问；IsMe 非交互运行时未获批准的操作会被直接拒绝。",
+        "prompt: asks before actions that need confirmation; when IsMe runs non-interactively, unapproved actions are rejected.",
+    ),
+    (
         "read-only：只读模式，不允许修改文件。",
         "read-only: read-only mode, file changes are not allowed.",
     ),
@@ -304,6 +312,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     (
         "stdout 过长，仅保留前 512 KB。",
         "stdout is too long; only the first 512 KB is kept.",
+    ),
+    (
+        "strict：仅允许只读操作与白名单命令，其余操作直接拒绝。",
+        "strict: allows only read-only actions and allow-listed commands; everything else is rejected.",
     ),
     (
         "user@host 或 ~/.ssh/config 别名",
@@ -613,7 +625,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("保存定时任务失败：{}", "Failed to save schedules: {}"),
     ("保存对话记录失败：{}", "Failed to save chat history: {}"),
     ("保存展示自我设置", "Save Showcase Settings"),
-    ("保存思考记录失败：{}", "Failed to save thinking logs: {}"),
     (
         "保存新群聊失败：{}",
         "Failed to save the new group chat: {}",
@@ -962,11 +973,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "单击某天选单日；已选单日时再点之后的某天形成起止范围；再点之前的某天会从那天重新开始。时间精确到天、含首尾两天。",
         "Click a day to select a single day; with a single day selected, click a later day to form a range; click an earlier day to restart from that day. Day precision, inclusive of both ends.",
     ),
-    ("单请求输入预算", "Per-request input budget"),
-    (
-        "单请求输入预算（tokens）",
-        "Per-request input budget (tokens)",
-    ),
     ("卡通", "Cartoon"),
     ("压缩", "Compact"),
     ("压缩合并", "Compact Merge"),
@@ -981,10 +987,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("发送", "Send"),
     ("发送任务", "Send Task"),
-    (
-        "发送任务后，这里会实时显示思考内容、工具调用与当前阶段。",
-        "After sending a task, thinking content, tool calls and the current phase appear live here.",
-    ),
     ("发送消息（{} 字）：{}", "Send message ({} chars): {}"),
     ("取消", "Cancel"),
     ("取消全选", "Clear selection"),
@@ -1106,8 +1108,8 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("在访达打开目录：{}", "Open folder in Finder: {}"),
     (
-        "在请求发出前精简上下文、预估输入并拦截超额自动触发；所有开关默认关闭，不影响原有行为。",
-        "Trim context, estimate input and block over-budget automatic triggers before sending; all switches are off by default and do not change previous behavior.",
+        "在请求发出前精简上下文并拦截超额自动触发；所有开关默认关闭，不影响原有行为。",
+        "Trim context and block over-budget automatic triggers before sending; all switches are off by default and do not change previous behavior.",
     ),
     ("均衡", "Balanced"),
     ("基线已记录", "Baseline recorded"),
@@ -1135,8 +1137,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("复制全文", "Copy All"),
     ("复制命令", "Copy Command"),
     ("复制地址", "Copy URL"),
-    ("复制思考记录第 {} 条", "Copy thinking entry #{}"),
-    ("复制思考过程", "Copy thinking process"),
     ("复制技能内容：{id}", "Copy Skill content: {id}"),
     ("复制用户消息第 {} 条", "Copy user message #{}"),
     ("复制记忆预览内容", "Copy memory preview content"),
@@ -1169,10 +1169,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("完成", "Done"),
     ("完成 · {}", "Done · {}"),
     ("完成后通知（自我对话）", "Notify on Completion (Self-chat)"),
-    (
-        "完整保留所有思考与工具记录，直到点击“清除”；支持一键复制。",
-        "All thinking and tool records are kept until you click Clear; one-click copy is supported.",
-    ),
     ("官方文档：{}", "Official docs: {}"),
     (
         "定位群聊思维沉淀目录失败：{}",
@@ -1190,7 +1186,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Schedule expression, e.g. 0 9 * * * or every:60",
     ),
     ("定时触发", "Scheduled trigger"),
-    ("实时", "Live"),
     ("实时跟踪中", "Live tracking"),
     ("审批策略", "Approval Policy"),
     ("宽松", "Relaxed"),
@@ -1277,7 +1272,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("展开侧栏", "Expand sidebar"),
     ("展开候选文件列表", "Expand candidate file list"),
-    ("展开思考过程", "Expand thinking process"),
     ("展开新建工作空间表单", "Expand new workspace form"),
     ("展开模型菜单", "Expand model menu"),
     ("展示自我", "Showcase"),
@@ -1439,10 +1433,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "已同时清理 {} 个空文件夹：{}。",
         "Also cleaned up {} empty folders: {}.",
     ),
-    (
-        "已启动，正在等待 CLI 返回思考或工具事件。",
-        "Started, waiting for the CLI to return thinking or tool events.",
-    ),
     ("已启用", "Enabled"),
     (
         "已启用 Skill「{}」：可在机器人设置中绑定给具体机器人，也可在对话框的「对话 Skill」中临时选择。",
@@ -1513,8 +1503,8 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Enabled startup automatic check for CLI updates.",
     ),
     (
-        "已开启精简上下文、重复提交去重，并将单请求输入预算设为 {} tokens。",
-        "Enabled lean context and duplicate suppression, and set the per-request input budget to {} tokens.",
+        "已开启精简上下文与重复提交去重。",
+        "Enabled lean context and duplicate suppression.",
     ),
     (
         "已开启精简上下文：Skills 只注入清单与路径，记忆只注入摘要。",
@@ -1721,8 +1711,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "思维沉淀里还没有任何机器人的记忆文件；完成一轮任务后会自动生成。",
         "No bot has any memory files yet; one is generated automatically after a run finishes.",
     ),
-    ("思考", "Thinking"),
-    ("思考过程", "Thinking Process"),
     ("总", "G"),
     ("恢复", "Restore"),
     (
@@ -1867,7 +1855,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("收到", "Got it"),
     ("收起侧栏", "Collapse sidebar"),
     ("收起候选文件列表", "Collapse candidate file list"),
-    ("收起思考过程", "Collapse thinking process"),
     ("收起新建工作空间表单", "Collapse new workspace form"),
     ("收起模型菜单", "Collapse model menu"),
     ("收起记忆选择", "Collapse memory picker"),
@@ -2005,6 +1992,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "No --approval-mode specified; decided by Qwen Code's default settings.",
     ),
     (
+        "未指定 --approval，沿用 lac 配置（默认 prompt；无人值守任务建议选择 auto）。",
+        "No --approval specified; lac's own config applies (prompt by default; auto is recommended for unattended tasks).",
+    ),
+    (
         "未指定 --permission-mode，由 Claude Code 自身默认模式决定。",
         "No --permission-mode specified; decided by Claude Code's own default mode.",
     ),
@@ -2051,24 +2042,12 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "本次拦截关键词，例如：通过（多个用 | 分隔）",
         "Stop keywords for this run, e.g. passed (separate multiple with |)",
     ),
-    (
-        "本次运行没有返回思考或工具事件，回答见右侧对话区。",
-        "This run returned no thinking or tool events; see the chat area on the right for the answer.",
-    ),
-    (
-        "本次运行没有返回思考或工具记录，回答与错误日志见右侧对话区。",
-        "This run returned no thinking or tool records; see the chat area on the right for the answer and error log.",
-    ),
     ("本次通知已跳过：{}", "Notification skipped this time: {}"),
     (
         "本次通知未触发：{}",
         "Notification not triggered this time: {}",
     ),
     ("本群累计 {} / {} 轮", "{} / {} turns in this group"),
-    (
-        "本轮预估输入 {} tokens，超过单请求上限 {}；请精简 Skill/记忆或在设置中调整预算。",
-        "Estimated input for this run is {} tokens, exceeding the per-request cap of {}; trim Skills/memories or adjust the budget in settings.",
-    ),
     ("机器人", "Bots"),
     ("机器人 · {}", "Bots · {}"),
     (
@@ -2217,8 +2196,8 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Each group gets a 'Me' identity; chat logs go to ~/.isme/chat/<name>.md and memory appends to ~/.isme/memory/<name>/<name>.md. Add bots from the group member bar's '+' or pick the group on the create-bot page.",
     ),
     (
-        "每份记忆完整记录了该轮机器人的角色、系统提示词、Skill、工作目录、任务输入、结果、思考与工具调用过程以及改动文件，方便 AI 直接阅读并复现。",
-        "Each memory records the bot's role, system prompt, Skills, working directory, task input, result, thinking and tool calls, and changed files so the AI can read and reproduce the run.",
+        "每份记忆完整记录了该轮机器人的角色、系统提示词、Skill、工作目录、任务输入、结果与改动文件，方便 AI 直接阅读并复现。",
+        "Each memory records the bot's role, system prompt, Skills, working directory, task input, result, and changed files so the AI can read and reproduce the run.",
     ),
     ("每日总预算", "Daily total budget"),
     ("每日总预算（tokens）", "Daily total budget (tokens)"),
@@ -2248,7 +2227,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "没有可用的项目改动快照（后台运行或项目基线尚未刷新时会出现此情况）。",
         "No project change snapshot available (can occur while a background run is active or the project baseline has not refreshed).",
     ),
-    ("没有详细记录", "No detailed records"),
     ("沿用当前机器人", "Use current bot"),
     (
         "注入到所有机器人启动的 CLI 进程；机器人在自己设置里定义的同名变量优先。",
@@ -2266,7 +2244,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Clear chat (without generating Skill)",
     ),
     ("清空已结束记录", "Clear finished records"),
-    ("清空思考过程", "Clear thinking process"),
     ("清空记忆选择", "Clear memory selection"),
     (
         "清空这段对话前，是否生成 Skill？",
@@ -2278,7 +2255,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Clicking One-click Install executes the install command above automatically (no manual copy needed) and re-detects afterwards; you can also copy the command to a terminal.",
     ),
     ("点击切换", "Click to toggle"),
-    ("点击展开", "Click to expand"),
     (
         "点击循环切换 --approval-policy；为空时不传该参数。",
         "Click to cycle --approval-policy; the argument is omitted when empty.",
@@ -2303,7 +2279,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "点击循环切换；默认不传工具参数。",
         "Click to cycle; no tool argument is passed by default.",
     ),
-    ("点击收起", "Click to collapse"),
     (
         "点击机器人头像或「设」角标可再次进入完整设置页修改模块机器人配置。",
         "Click the bot avatar or the Settings badge to reopen the full settings page for the module bot.",
@@ -2417,8 +2392,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("空闲", "Idle"),
     ("立即执行", "Run Now"),
     ("第 {} 次运行 · {}", "Run #{} · {}"),
-    ("等待任务…", "Waiting for a task…"),
-    ("等待模型输出…", "Waiting for model output…"),
     ("等待版本信息…", "Waiting for version info…"),
     ("简体中文界面", "Simplified Chinese interface"),
     ("精炼中", "Refining"),
@@ -2477,7 +2450,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "No messages yet. Send one; @ a bot name to assign directly.",
     ),
     ("耗", "Usage"),
-    ("耗时 {}", "Took {}"),
     ("聊天文件打开", "Open Chat File"),
     (
         "自动销毁轮数必须是不小于 0 的整数（0 表示不自动销毁）。",
@@ -2640,7 +2612,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("读取 Skill 失败：{}", "Failed to read Skills: {}"),
     ("读取对话记录失败：{}", "Failed to read chat history: {}"),
-    ("读取思考记录失败：{}", "Failed to read thinking logs: {}"),
     ("读取群聊思维沉淀", "Read group memory file"),
     ("读取记忆「{}」失败：{}", "Failed to read memory “{}”: {}"),
     ("读取记忆目录失败", "Failed to read the memory directory"),
@@ -2705,7 +2676,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("还没有生成过报告。", "No reports generated yet."),
     ("还没有记忆记录", "No memory records yet"),
-    ("还没有运行记录", "No run records yet"),
     (
         "这个文件夹里还没有记忆文件",
         "No memory files in this folder yet",
@@ -2722,8 +2692,8 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("远程工作目录：{}", "Remote directory: {}"),
     ("远程执行", "Remote (SSH)"),
     (
-        "远程机器人不扫描本机工作区，因此这里不显示目录树、改动统计与文件内容；右侧仍会完整显示任务输出与思考过程。如需修改远程目录，请到“设置 → 运行环境 → 工作目录”。",
-        "Remote bots do not scan the local workspace, so the directory tree, change stats and file contents are hidden; task output and thinking are still shown in full on the right. To change the remote directory, go to Settings → Runtime → Working Directory.",
+        "远程机器人不扫描本机工作区，因此这里不显示目录树、改动统计与文件内容；右侧仍会完整显示任务输出。如需修改远程目录，请到“设置 → 运行环境 → 工作目录”。",
+        "Remote bots do not scan the local workspace, so the directory tree, change stats and file contents are hidden; task output is still shown in full on the right. To change the remote directory, go to Settings → Runtime → Working Directory.",
     ),
     (
         "远程模式下，命令、工作目录与环境变量都在远程主机上生效，本机无需安装该 CLI。请提前配置免密登录（密钥或 ssh-agent）；ssh 以非交互批处理方式连接，首次连接会自动记录主机指纹，连接超时 15 秒、每 30 秒发送保活。也可以在远程主机的 shell 配置里预先导出所需环境变量。",
@@ -2881,10 +2851,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "A persistent status-bar icon and drop-down menu. Hiding the Dock icon takes effect immediately and is saved to global.json; chat, studio and settings remain reachable from the menu bar.",
     ),
     ("项目进度", "Project Progress"),
-    (
-        "预估输入 ~{} tokens（固定 {} · Skills {} · 记忆 {} · 任务 {}）",
-        "Estimated input ~{} tokens (fixed {} · Skills {} · memory {} · task {})",
-    ),
     (
         "预览展示自我报告：{name}",
         "Preview Show Self report: {name}",

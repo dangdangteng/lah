@@ -8,9 +8,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_channel::Receiver;
 
+use crate::cli_models;
 use crate::cli_update::{
-    self, UpdateStatus, UpdateTarget, compare_versions, parse_check_output, parse_pip_versions,
-    parse_version, update_command, version_source,
+    self, UpdateStatus, UpdateTarget, compare_versions, parse_check_output, parse_version,
+    update_command, version_source,
 };
 use crate::config::{self, BotConfig, Provider, StoredMessage};
 use crate::group_context;
@@ -19,9 +20,7 @@ use crate::memory;
 use crate::project::{self, ChangeKind, DiffLineKind};
 use crate::runner::{self, Cleaner, Invocation, RunEvent, Utf8Decoder};
 use crate::skills::{self, TranscriptMessage};
-use crate::stream::{
-    Activity, ActivityKind, ActivityStatus, StreamDecoder, StreamFormat, StreamItem,
-};
+use crate::stream::{StreamDecoder, StreamFormat, StreamItem};
 use crate::usage::{self, UsageScanner, parse_usage_line};
 use crate::webhook;
 
@@ -134,8 +133,6 @@ pub fn run() -> i32 {
     test_group_context_and_names(&mut h);
     println!("== My Role identities & webhook forwarding ==");
     test_me_roles_and_forwarding(&mut h);
-    println!("== click-to-open thinking panel ==");
-    test_thinking_panel_toggle(&mut h);
     println!("== group transcript parsing ==");
     test_group_transcript_parsing(&mut h);
     println!("== Me name & webhook settings ==");
@@ -148,6 +145,8 @@ pub fn run() -> i32 {
     test_group_memory_periodic_read(&mut h);
     println!("== bot lifecycle & AGENTS.md refinement ==");
     test_bot_lifecycle_and_agents_md(&mut h);
+    println!("== removed CLI providers & legacy config compatibility ==");
+    test_removed_cli_compatibility(&mut h);
 
     let _ = fs::remove_dir_all(&root);
     println!();
@@ -276,6 +275,8 @@ fn test_config(h: &mut Harness) {
     fs::create_dir_all(models_home.join(".gemini")).unwrap();
     fs::create_dir_all(models_home.join(".qwen")).unwrap();
     fs::create_dir_all(models_cwd.join(".codex")).unwrap();
+    fs::create_dir_all(models_home.join("Library/Application Support/lac")).unwrap();
+    fs::create_dir_all(models_cwd.join(".lac")).unwrap();
     fs::write(
         models_home.join(".pi/agent/models.json"),
         r#"{"providers":{"freellmapi":{"models":[{"id":"auto"},{"id":"auto"},{"id":"fusion"}]},"local":{"models":[{"id":"qwen-local"}]}}}"#,
@@ -314,6 +315,16 @@ fn test_config(h: &mut Harness) {
     fs::write(
         models_home.join(".qwen/settings.json"),
         r#"{"modelProviders":{"openai":[{"id":"qwen3.5-plus"}],"gateway":[{"id":"local-model"}]},"providers":{"gw2":{"models":[{"model":"m3"}]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        models_home.join("Library/Application Support/lac/config.toml"),
+        "# model = \"commented-out\"\nprovider = \"magpie\"\nmodel = \"group/freeauto\" # inline comment\n[max_turns]\nmodel = \"section-ignored\"\n",
+    )
+    .unwrap();
+    fs::write(
+        models_cwd.join(".lac/config.toml"),
+        "model = 'group/project'\n",
     )
     .unwrap();
 
@@ -355,6 +366,15 @@ fn test_config(h: &mut Harness) {
             && qwen_models.contains(&"gateway/local-model".to_string())
             && qwen_models.contains(&"gw2/m3".to_string()),
         "gemini and qwen configured models are discovered",
+    );
+    let lac_models = config::configured_models_in(Provider::Lac, &models_home, Some(&models_cwd));
+    h.check(
+        lac_models.contains(&"group/freeauto".to_string())
+            && lac_models.contains(&"group/project".to_string())
+            && !lac_models.contains(&"commented-out".to_string())
+            && !lac_models.contains(&"section-ignored".to_string())
+            && !lac_models.contains(&"magpie".to_string()),
+        "lac global and project TOML configs are parsed for the root model key",
     );
     let per_provider_clean = Provider::ALL.iter().all(|p| {
         let models = config::configured_models_in(*p, &models_home, Some(&models_cwd));
@@ -685,8 +705,8 @@ fn test_config(h: &mut Harness) {
     );
 }
 
-/// 自检历史 / 思考持久化，以及 Skill 导入、精炼与缓存同步。
-/// Checks history / thinking persistence and skill import, distillation and cache sync.
+/// 自检历史持久化，以及 Skill 导入、精炼与缓存同步。
+/// Checks history persistence and skill import, distillation and cache sync.
 fn test_persistence_and_skills(h: &mut Harness) {
     // ---- v2 -> v3: ids are kept, generated, or repaired ----
     let first = BotConfig {
@@ -1719,6 +1739,80 @@ fn test_validation_and_invocation(h: &mut Harness) {
         "dsh never passes a session id",
     );
 
+    // ---- lac CLI ----
+    let mut lac = base_bot(
+        Provider::Lac,
+        &fake,
+        &dir,
+        &dir.join("unused.log"),
+        "normal",
+    );
+    lac.permission_mode = "auto".to_string();
+    lac.model = "group/freeauto".to_string();
+    lac.max_turns = "6".to_string();
+    lac.extra_args = "--workdir /tmp".to_string();
+    let inv = runner::build_invocation(&lac).expect("lac invocation");
+    h.check_eq(
+        inv.args,
+        vec![
+            "--ui",
+            "inline",
+            "--approval",
+            "auto",
+            "--model",
+            "group/freeauto",
+            "--max-turns",
+            "6",
+            "--workdir",
+            "/tmp",
+            "--",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>(),
+        "lac invocation args",
+    );
+    h.check(
+        inv.prompt_arg && !inv.stdin_prompt,
+        "lac passes the prompt as the last positional argument",
+    );
+    h.check(
+        inv.stream == StreamFormat::Lac,
+        "lac requests the plain-text stream with stats-line filtering",
+    );
+    let inv_plain = runner::build_invocation_plain(&lac).expect("lac plain invocation");
+    h.check(
+        inv_plain.stream == StreamFormat::Plain && inv_plain.args.last().is_some_and(|a| a == "--"),
+        "lac plain invocation keeps the prompt separator without filtering",
+    );
+    h.check_eq(
+        Provider::Lac.default_command().as_str(),
+        "lac",
+        "lac default command is lac",
+    );
+    h.check(
+        Provider::Lac.permission_modes() == ["auto", "prompt", "strict"].as_slice()
+            && BotConfig::default_for(Provider::Lac).permission_mode == "auto"
+            && Provider::Lac.supports_max_turns()
+            && Provider::Lac.supports_model()
+            && !Provider::Lac.supports_system_prompt()
+            && !Provider::Lac.supports_tools_preset()
+            && Provider::Lac.thinking_levels().is_empty()
+            && Provider::Lac.approval_policies().is_empty(),
+        "lac capabilities and default approval mode match the CLI",
+    );
+    let mut lac_bad = lac.clone();
+    lac_bad.permission_mode = "yolo".to_string();
+    h.check(
+        runner::validate_bot(&lac_bad).is_err(),
+        "lac rejects unsupported approval modes",
+    );
+    h.check(
+        serde_json::from_str::<Provider>("\"lac\"").ok() == Some(Provider::Lac)
+            && !Provider::is_removed_legacy_name("lac"),
+        "lac round-trips through serde and is not treated as a removed CLI",
+    );
+
     // ---- SSH remote invocation ----
     let mut remote_pi = BotConfig::default_for(Provider::Pi);
     remote_pi.ssh_host = "deploy@example.com".to_string();
@@ -1876,10 +1970,7 @@ fn test_cleaner() {
 
 struct Collected {
     stdout: String,
-    thinking: String,
-    phases: Vec<String>,
-    activities: Vec<crate::stream::Activity>,
-    rollbacks: Vec<(usize, usize)>,
+    rollbacks: Vec<usize>,
     stderr: String,
     code: Option<i32>,
     signal: Option<i32>,
@@ -1920,9 +2011,6 @@ fn collect_run(rx: mpsc::Receiver<RunEvent>, timeout: Duration) -> Collected {
     let deadline = Instant::now() + timeout;
     let mut result = Collected {
         stdout: String::new(),
-        thinking: String::new(),
-        phases: Vec::new(),
-        activities: Vec::new(),
         rollbacks: Vec::new(),
         stderr: String::new(),
         code: None,
@@ -1942,34 +2030,12 @@ fn collect_run(rx: mpsc::Receiver<RunEvent>, timeout: Duration) -> Collected {
                 }
                 result.stdout.push_str(&text);
             }
-            Ok(RunEvent::Thinking(text)) => {
-                if result.finished {
-                    result.finished_last = false;
-                }
-                result.thinking.push_str(&text);
-            }
-            Ok(RunEvent::Rollback {
-                text_bytes,
-                thinking_bytes,
-            }) => {
+            Ok(RunEvent::Rollback { text_bytes }) => {
                 if result.finished {
                     result.finished_last = false;
                 }
                 truncate_bytes(&mut result.stdout, text_bytes);
-                truncate_bytes(&mut result.thinking, thinking_bytes);
-                result.rollbacks.push((text_bytes, thinking_bytes));
-            }
-            Ok(RunEvent::Phase(phase)) => {
-                if result.finished {
-                    result.finished_last = false;
-                }
-                result.phases.push(phase);
-            }
-            Ok(RunEvent::Activity(activity)) => {
-                if result.finished {
-                    result.finished_last = false;
-                }
-                result.activities.push(activity);
+                result.rollbacks.push(text_bytes);
             }
             Ok(RunEvent::Stderr(text)) => {
                 if result.finished {
@@ -2307,15 +2373,12 @@ echo never
 
 struct Decoded {
     text: String,
-    thinking: String,
-    phases: Vec<String>,
-    activities: Vec<Activity>,
     logs: String,
-    rollbacks: Vec<(usize, usize)>,
+    rollbacks: Vec<usize>,
 }
 
-/// 把输入分小块喂给流解码器，并把回滚合并进可见文本 / 思考。
-/// Feeds `input` to `StreamDecoder` in small chunks and folds rollbacks into the visible text / thinking.
+/// 把输入分小块喂给流解码器，并把回滚合并进可见文本。
+/// Feeds `input` to `StreamDecoder` in small chunks and folds rollbacks into the visible text.
 fn decode_chunked(format: StreamFormat, input: &str, chunk_chars: usize) -> Decoded {
     let mut decoder = StreamDecoder::new(format);
     let mut out = Vec::new();
@@ -2327,26 +2390,16 @@ fn decode_chunked(format: StreamFormat, input: &str, chunk_chars: usize) -> Deco
     decoder.finish(&mut out);
     let mut decoded = Decoded {
         text: String::new(),
-        thinking: String::new(),
-        phases: Vec::new(),
-        activities: Vec::new(),
         logs: String::new(),
         rollbacks: Vec::new(),
     };
     for item in out {
         match item {
             StreamItem::Text(text) => decoded.text.push_str(&text),
-            StreamItem::Thinking(text) => decoded.thinking.push_str(&text),
-            StreamItem::Rollback {
-                text_bytes,
-                thinking_bytes,
-            } => {
+            StreamItem::Rollback { text_bytes } => {
                 truncate_bytes(&mut decoded.text, text_bytes);
-                truncate_bytes(&mut decoded.thinking, thinking_bytes);
-                decoded.rollbacks.push((text_bytes, thinking_bytes));
+                decoded.rollbacks.push(text_bytes);
             }
-            StreamItem::Phase(phase) => decoded.phases.push(phase),
-            StreamItem::Activity(activity) => decoded.activities.push(activity),
             StreamItem::Log(text) => decoded.logs.push_str(&text),
         }
     }
@@ -2363,9 +2416,34 @@ fn test_stream_decoders(h: &mut Harness) {
         "abc\ndef",
         "Plain format passes text through",
     );
-    h.check(
-        plain.thinking.is_empty() && plain.activities.is_empty(),
-        "Plain format emits no structured items",
+
+    let lac = decode_chunked(
+        StreamFormat::Lac,
+        "你好\n第二行\n[1 轮 · 0 次工具调用 · 1884 tokens]\n",
+        3,
+    );
+    h.check_eq(
+        lac.text.as_str(),
+        "你好\n第二行\n",
+        "Lac format drops the trailing stats line",
+    );
+    let lac_stream = decode_chunked(StreamFormat::Lac, "流式输出中", 2);
+    h.check_eq(
+        lac_stream.text.as_str(),
+        "流式输出中",
+        "Lac format streams partial text without waiting for a newline",
+    );
+    let lac_tail = decode_chunked(StreamFormat::Lac, "[2 轮 · 1 次工具调用 · 30 tokens]", 4);
+    h.check_eq(
+        lac_tail.text.as_str(),
+        "",
+        "Lac format drops a stats footer at EOF without a trailing newline",
+    );
+    let lac_citation = decode_chunked(StreamFormat::Lac, "[1] 引用\n结果\n", 2);
+    h.check_eq(
+        lac_citation.text.as_str(),
+        "[1] 引用\n结果\n",
+        "Lac format keeps bracket citation lines and later text",
     );
 
     let fallback = decode_chunked(StreamFormat::Pi, "你好，世界\n第二行\n", 3);
@@ -2373,10 +2451,6 @@ fn test_stream_decoders(h: &mut Harness) {
         fallback.text.as_str(),
         "你好，世界\n第二行\n",
         "non-json stdout falls back to plain text",
-    );
-    h.check(
-        fallback.thinking.is_empty() && fallback.phases.is_empty(),
-        "plain fallback emits no structured items",
     );
 
     let mixed = decode_chunked(
@@ -2400,19 +2474,13 @@ fn test_stream_decoders(h: &mut Harness) {
         "\n",
         r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#,
         "\n",
-        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}"#,
-        "\n",
-        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"先看"}}"#,
-        "\n",
-        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"目录"}}"#,
-        "\n",
         r#"{"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":1}}"#,
         "\n",
         r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"你好"}}"#,
         "\n",
         r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"！"}}"#,
         "\n",
-        r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"先看目录"},{"type":"text","text":"你好！"}],"stopReason":"stop"}}"#,
+        r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"你好！"}],"stopReason":"stop"}}"#,
         "\n",
         r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"read","args":{"path":"src/main.rs"}}"#,
         "\n",
@@ -2439,63 +2507,16 @@ fn test_stream_decoders(h: &mut Harness) {
         "你好！最终回答",
         "pi decodes streamed text without duplicating message_end",
     );
-    h.check_eq(
-        pi.thinking.as_str(),
-        "先看目录",
-        "pi decodes thinking deltas",
-    );
     h.check(pi.rollbacks.is_empty(), "pi clean run has no rollback");
-    h.check_eq(
-        pi.activities.len(),
-        4,
-        "pi emits start and end activity per tool",
-    );
-    h.check(
-        pi.activities[0].id == "c1"
-            && pi.activities[0].kind == ActivityKind::Tool
-            && pi.activities[0].title == "工具 · read"
-            && pi.activities[0].status == ActivityStatus::Running
-            && pi.activities[0].detail.contains("src/main.rs"),
-        "pi tool start activity carries name and args",
-    );
-    h.check(
-        pi.activities[1].id == "c1"
-            && pi.activities[1].title == "工具 · read"
-            && pi.activities[1].status == ActivityStatus::Done
-            && pi.activities[1].detail.contains("fn main()")
-            && pi.activities[1].detail.contains("1.2s"),
-        "pi tool end activity carries result summary and duration",
-    );
-    h.check(
-        pi.activities[3].id == "c2"
-            && pi.activities[3].status == ActivityStatus::Failed
-            && pi.activities[3].detail.contains("permission denied"),
-        "pi failed tool end is marked failed",
-    );
-    h.check(
-        pi.phases.iter().any(|p| p == "调用工具 read…"),
-        "pi tool phase label",
-    );
-    h.check(
-        pi.phases.iter().any(|p| p == "思考中…"),
-        "pi thinking phase label",
-    );
-    h.check(
-        pi.phases.iter().any(|p| p == "已完成"),
-        "pi settled phase label",
-    );
-
     // ---- Pi failed attempt is retracted before the retry ----
     let pi_retry = concat!(
         r#"{"type":"agent_start"}"#,
         "\n",
         r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#,
         "\n",
-        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"旧思考"}}"#,
-        "\n",
         r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"错的答案"}}"#,
         "\n",
-        r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"旧思考"},{"type":"text","text":"错的答案"}],"stopReason":"error","errorMessage":"overloaded"}}"#,
+        r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"错的答案"}],"stopReason":"error","errorMessage":"overloaded"}}"#,
         "\n",
         r#"{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":200,"errorMessage":"overloaded"}"#,
         "\n",
@@ -2517,51 +2538,14 @@ fn test_stream_decoders(h: &mut Harness) {
         "pi failed attempt text is rolled back before retry",
     );
     h.check_eq(
-        retry.thinking.as_str(),
-        "",
-        "pi failed attempt thinking is rolled back",
-    );
-    h.check_eq(
         retry.rollbacks,
-        vec![(12, 9)],
+        vec![12],
         "pi rollback reports streamed attempt bytes",
-    );
-    h.check(
-        retry.activities.iter().any(|a| {
-            a.kind == ActivityKind::Error
-                && a.title == "模型错误"
-                && a.status == ActivityStatus::Failed
-                && a.detail == "overloaded"
-        }),
-        "pi error message_end produces an error activity",
-    );
-    h.check(
-        retry.activities.iter().any(|a| {
-            a.kind == ActivityKind::Notice
-                && a.title == "自动重试"
-                && a.status == ActivityStatus::Running
-                && a.detail.contains("1/3")
-                && a.detail.contains("overloaded")
-        }),
-        "pi auto retry start notice",
-    );
-    h.check(
-        retry.activities.iter().any(|a| {
-            a.kind == ActivityKind::Notice
-                && a.detail == "重试成功"
-                && a.status == ActivityStatus::Done
-        }),
-        "pi auto retry success notice",
     );
     h.check(
         retry.logs.contains("模型错误：overloaded"),
         "pi error is logged for stderr diagnostics",
     );
-    h.check(
-        retry.phases.iter().any(|p| p == "等待自动重试…"),
-        "pi retry phase label",
-    );
-
     // ---- DSH stream ----
     let dsh_input = concat!(
         r#"{"type":"session","sessionId":"s-1","cwd":"/tmp/w"}"#,
@@ -2569,8 +2553,6 @@ fn test_stream_decoders(h: &mut Harness) {
         r#"{"type":"status","phase":"turn_start","turn":1}"#,
         "\n",
         r#"{"type":"status","phase":"step_start","turn":1,"step":1}"#,
-        "\n",
-        r#"{"type":"thinking","text":"分析需求"}"#,
         "\n",
         r#"{"type":"text","text":"先看代码"}"#,
         "\n",
@@ -2593,82 +2575,17 @@ fn test_stream_decoders(h: &mut Harness) {
         "先看代码\n完成修改",
         "dsh joins text blocks and final does not duplicate them",
     );
-    h.check_eq(
-        dsh.thinking.as_str(),
-        "分析需求\n",
-        "dsh thinking block gets a trailing newline",
-    );
     h.check(dsh.rollbacks.is_empty(), "dsh emits only committed content");
-    h.check_eq(
-        dsh.activities.len(),
-        2,
-        "dsh tool call and result become activities",
-    );
-    h.check(
-        dsh.activities[0].id == "c1"
-            && dsh.activities[0].title == "工具 · read"
-            && dsh.activities[0].status == ActivityStatus::Running
-            && dsh.activities[0].detail.contains("a.rs"),
-        "dsh tool_call activity",
-    );
-    h.check(
-        dsh.activities[1].id == "c1"
-            && dsh.activities[1].title == "工具 · read"
-            && dsh.activities[1].status == ActivityStatus::Failed
-            && dsh.activities[1].detail.contains("EACCES"),
-        "dsh failed tool_result keeps tool name and error detail",
-    );
-    h.check(
-        dsh.phases.iter().any(|p| p == "第 1 轮 · 开始"),
-        "dsh turn start phase",
-    );
-    h.check(
-        dsh.phases.iter().any(|p| p == "调用工具 read…"),
-        "dsh tool phase",
-    );
-    h.check(
-        dsh.phases.iter().any(|p| p == "回合完成"),
-        "dsh turn end phase",
-    );
-    h.check(dsh.phases.iter().any(|p| p == "已完成"), "dsh final phase");
-
-    let dsh_err = concat!(
-        r#"{"type":"status","phase":"turn_end","turn":2,"reason":{"kind":"error","error":{"code":"E_RATE","message":"rate limited"}}}"#,
-        "\n",
-        r#"{"type":"final","sessionId":"s-1","reason":{"kind":"error","error":{"code":"E_RATE","message":"rate limited"}},"text":""}"#,
-        "\n",
-    );
-    let de = decode_chunked(StreamFormat::Dsh, dsh_err, 5);
-    h.check(
-        de.activities.iter().any(|a| {
-            a.kind == ActivityKind::Error
-                && a.detail.contains("E_RATE")
-                && a.detail.contains("rate limited")
-        }),
-        "dsh turn error activity carries code and message",
-    );
-    h.check(
-        de.phases.iter().any(|p| p == "回合失败"),
-        "dsh turn error phase",
-    );
-    h.check(
-        !de.activities.iter().any(|a| a.id == "error-final"),
-        "dsh error final does not duplicate the turn error",
-    );
-
-    // ---- Qoder stream-json ----
     let qoder_input = concat!(
         r#"{"type":"system","subtype":"init","model":"qwen3"}"#,
         "\n",
         r#"{"type":"stream_event","event":{"type":"message_start"}}"#,
         "\n",
-        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"想一下"}}}"#,
-        "\n",
         r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}}"#,
         "\n",
         r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"世界"}}}"#,
         "\n",
-        r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"想一下"},{"type":"text","text":"你好世界"},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"a.txt"}}]}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"你好世界"},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"a.txt"}}]}}"#,
         "\n",
         r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-1","content":"body text","is_error":false}]}}"#,
         "\n",
@@ -2683,43 +2600,10 @@ fn test_stream_decoders(h: &mut Harness) {
         "你好世界\n最终结果",
         "qoder merges streamed deltas with committed blocks",
     );
-    h.check_eq(
-        qoder.thinking.as_str(),
-        "想一下",
-        "qoder thinking delta is not duplicated by the envelope",
-    );
     h.check(
         qoder.rollbacks.is_empty(),
         "qoder committed stream needs no rollback",
     );
-    h.check_eq(
-        qoder.activities.len(),
-        2,
-        "qoder tool use and result become activities",
-    );
-    h.check(
-        qoder.activities[0].id == "tu-1"
-            && qoder.activities[0].title == "工具 · Read"
-            && qoder.activities[0].status == ActivityStatus::Running
-            && qoder.activities[0].detail.contains("a.txt"),
-        "qoder tool_use activity",
-    );
-    h.check(
-        qoder.activities[1].id == "tu-1"
-            && qoder.activities[1].title == "工具 · Read"
-            && qoder.activities[1].status == ActivityStatus::Done
-            && qoder.activities[1].detail == "body text",
-        "qoder tool_result keeps the tool name by id",
-    );
-    h.check(
-        qoder.phases.iter().any(|p| p == "会话已初始化 · qwen3"),
-        "qoder init phase carries the model",
-    );
-    h.check(
-        qoder.phases.iter().any(|p| p == "已完成"),
-        "qoder result phase",
-    );
-
     let qoder_rollback = concat!(
         r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"草稿"}}}"#,
         "\n",
@@ -2734,21 +2618,8 @@ fn test_stream_decoders(h: &mut Harness) {
     );
     h.check_eq(
         qr.rollbacks,
-        vec![(6, 0)],
+        vec![6],
         "qoder rollback reports streamed text bytes",
-    );
-
-    let orphan = decode_chunked(
-        StreamFormat::Qoder,
-        r#"{"type":"tool_result","is_error":true,"content":"boom"}"#,
-        100,
-    );
-    h.check(
-        orphan.activities.len() == 1
-            && orphan.activities[0].id == "result-1"
-            && orphan.activities[0].status == ActivityStatus::Failed
-            && orphan.activities[0].detail == "boom",
-        "qoder orphan tool_result is kept as its own entry",
     );
 
     // ---- Overlong JSONL line is skipped with a diagnostic note ----
@@ -3356,10 +3227,8 @@ cat <<'JSON'
 {"type":"agent_start"}
 {"type":"turn_start"}
 {"type":"message_start","message":{"role":"assistant","content":[]}}
-{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"先读文件，"}}
-{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"再回答"}}
 {"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"第一版"}}
-{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"先读文件，再回答"},{"type":"text","text":"第一版"}],"stopReason":"error","errorMessage":"overloaded"}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"第一版"}],"stopReason":"error","errorMessage":"overloaded"}}
 {"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":100,"errorMessage":"overloaded"}
 {"type":"message_start","message":{"role":"assistant","content":[]}}
 {"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"最终"}}
@@ -3393,44 +3262,14 @@ JSON
         "pi json answer retracts the failed attempt",
     );
     h.check_eq(
-        collected.thinking.as_str(),
-        "",
-        "pi json thinking retracts the failed attempt",
-    );
-    h.check_eq(
         collected.rollbacks,
-        vec![(9, 24)],
+        vec![9],
         "pi json rollback carries streamed byte counts",
     );
     h.check(
         collected.stderr.contains("模型错误：overloaded"),
         "pi json error log is routed to stderr",
     );
-    h.check_eq(
-        collected.activities.len(),
-        5,
-        "pi json forwards tool and retry activities",
-    );
-    h.check(
-        collected
-            .activities
-            .iter()
-            .any(|a| a.kind == ActivityKind::Error && a.detail == "overloaded"),
-        "pi json model error activity",
-    );
-    h.check(
-        collected.activities.iter().any(|a| {
-            a.kind == ActivityKind::Tool
-                && a.status == ActivityStatus::Done
-                && a.detail.contains("1.2s")
-        }),
-        "pi json tool result activity",
-    );
-    h.check(
-        collected.phases.iter().any(|p| p == "等待自动重试…"),
-        "pi json retry phase forwarded",
-    );
-
     let dsh_script = write_executable(
         &dir,
         "fake-dsh-json",
@@ -3440,7 +3279,6 @@ cat <<'JSON'
 {"type":"session","sessionId":"s-1","cwd":"/tmp/w"}
 {"type":"status","phase":"turn_start","turn":1}
 {"type":"status","phase":"step_start","turn":1,"step":1}
-{"type":"thinking","text":"分析需求"}
 {"type":"text","text":"先看代码"}
 {"type":"tool_call","callId":"c1","tool":"read","input":{"path":"a.rs"}}
 {"type":"tool_result","callId":"c1","status":"completed","result":"file body"}
@@ -3465,24 +3303,6 @@ JSON
         "先看代码\n完成修改",
         "dsh json streams committed text only",
     );
-    h.check_eq(
-        collected.thinking.as_str(),
-        "分析需求\n",
-        "dsh json forwards thinking",
-    );
-    h.check(collected.rollbacks.is_empty(), "dsh json never rolls back");
-    h.check_eq(collected.activities.len(), 2, "dsh json activities");
-    h.check(
-        collected.activities[1].title == "工具 · read"
-            && collected.activities[1].status == ActivityStatus::Done
-            && collected.activities[1].detail == "file body",
-        "dsh json tool result completes by call id",
-    );
-    h.check(
-        collected.phases.iter().any(|p| p == "回合完成"),
-        "dsh json turn phase forwarded",
-    );
-
     let qoder_script = write_executable(
         &dir,
         "fake-qoder-json",
@@ -3490,10 +3310,9 @@ JSON
 cat <<'JSON'
 {"type":"system","subtype":"init","model":"qwen3"}
 {"type":"stream_event","event":{"type":"message_start"}}
-{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"想一下"}}}
 {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}}
 {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"世界"}}}
-{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"想一下"},{"type":"text","text":"你好世界"},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"a.txt"}}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"你好世界"},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"a.txt"}}]}}
 {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-1","content":"body text","is_error":false}]}}
 {"type":"assistant","message":{"content":[{"type":"text","text":"最终结果"}]}}
 {"type":"result","subtype":"success","is_error":false,"result":"最终结果"}
@@ -3513,22 +3332,6 @@ JSON
         collected.stdout.as_str(),
         "你好世界\n最终结果",
         "qoder json merges deltas and final result",
-    );
-    h.check_eq(
-        collected.thinking.as_str(),
-        "想一下",
-        "qoder json forwards thinking",
-    );
-    h.check_eq(collected.activities.len(), 2, "qoder json activities");
-    h.check(
-        collected.activities.iter().any(|a| {
-            a.title == "工具 · Read" && a.status == ActivityStatus::Done && a.detail == "body text"
-        }),
-        "qoder json tool result completes by id",
-    );
-    h.check(
-        collected.phases.iter().any(|p| p == "会话已初始化 · qwen3"),
-        "qoder json init phase forwarded",
     );
 }
 
@@ -3810,7 +3613,7 @@ fn test_global_settings(h: &mut Harness) {
     from_bot.name = "甲".to_string();
     let mut to_bot = BotConfig::default_for(Provider::Claude);
     to_bot.name = "乙".to_string();
-    let mut third_bot = BotConfig::default_for(Provider::Goose);
+    let mut third_bot = BotConfig::default_for(Provider::Qwen);
     third_bot.name = "丙".to_string();
     let raw_rules = config::BotsFile {
         version: 6,
@@ -4203,12 +4006,6 @@ fn test_memory(h: &mut Harness) {
             content: "只输出严重问题".to_string(),
         }],
         result: "已修复并补充测试".to_string(),
-        steps: vec![memory::MemoryStep {
-            kind: "工具".to_string(),
-            title: "Bash".to_string(),
-            text: "cargo test".to_string(),
-            status: "完成".to_string(),
-        }],
         changes: vec![memory::MemoryChange {
             badge: "M".to_string(),
             path: "src/login.rs".to_string(),
@@ -4229,17 +4026,16 @@ fn test_memory(h: &mut Harness) {
     h.check(
         markdown.starts_with("# 记忆 · 研发助手 · 2026-12-25 15:05:12")
             && markdown.contains("## 二、用户原始输入")
-            && markdown.contains("## 六、思考与工具调用过程")
-            && markdown.contains("## 八、复现指引"),
+            && markdown.contains("## 六、本轮改动文件")
+            && markdown.contains("## 七、复现指引"),
         "memory record contains the full reproducible context",
     );
     h.check(
         markdown.contains("资深 Rust 工程师")
             && markdown.contains("只报严重问题")
             && markdown.contains("代码审查")
-            && markdown.contains("cargo test")
             && markdown.contains("`M` `src/login.rs`（+12 -3）"),
-        "memory record captures role, prompt, skill, steps and changed files",
+        "memory record captures role, prompt, skill and changed files",
     );
     let second = memory::write_record(&root, &record, "2026-12-25_15-05-12").unwrap();
     h.check(
@@ -4509,6 +4305,55 @@ fn test_usage_tracking(h: &mut Harness) {
             && tail.is_none(),
         "streaming usage scanner emits real samples only once per parsed line",
     );
+    // lac 的真实用量来自其 JSONL 运行日志（按 pid + 会话汇总 prompt/completion），而非文本估算。
+    let lac_dir = std::env::temp_dir().join(format!("isme-lac-usage-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&lac_dir);
+    let _ = fs::create_dir_all(&lac_dir);
+    let _ = fs::write(
+        lac_dir.join("lac-2026-12-30.jsonl"),
+        [
+            r#"{"ts":"2026-12-30 14:05:38.065","level":"info","event":"app.start","data":{"pid":4242,"workdir":"/private/tmp"}}"#,
+            r#"{"ts":"2026-12-30 14:05:38.067","level":"info","event":"session.create","data":{"session_id":"20261230-140538-77ec","workdir":"/private/tmp"}}"#,
+            r#"{"ts":"2026-12-30 14:05:39.000","level":"info","event":"llm.response","session":"20261230-140538-77ec","data":{"prompt_tokens":1554,"completion_tokens":2}}"#,
+            r#"{"ts":"2026-12-30 14:05:40.000","level":"info","event":"llm.response","session":"20261230-140538-77ec","data":{"prompt_tokens":1600,"completion_tokens":30}}"#,
+            r#"{"ts":"2026-12-30 14:05:40.001","level":"info","event":"agent.run.end","session":"20261230-140538-77ec","data":{"prompt_tokens":3154,"completion_tokens":32}}"#,
+            r#"{"ts":"2026-12-30 14:05:40.002","level":"info","event":"session.create","data":{"session_id":"20261230-140539-other","workdir":"/other"}}"#,
+            r#"{"ts":"2026-12-30 14:05:40.003","level":"info","event":"llm.response","session":"20261230-140539-other","data":{"prompt_tokens":9999,"completion_tokens":9999}}"#,
+        ]
+        .join("\n"),
+    );
+    let lac_sample =
+        usage::lac_usage_from_logs(std::slice::from_ref(&lac_dir), 4242, SystemTime::now());
+    h.check(
+        lac_sample
+            == Some(UsageSample {
+                input_tokens: 3154,
+                output_tokens: 32,
+                estimated: false,
+            })
+            && usage::lac_usage_from_logs(std::slice::from_ref(&lac_dir), 9999, SystemTime::now())
+                .is_none(),
+        "lac real usage is read from its process log by pid and session",
+    );
+    let lac_home = lac_dir.join("home");
+    let lac_cwd = lac_dir.join("proj");
+    let _ = fs::create_dir_all(lac_cwd.join(".lac"));
+    let _ = fs::write(
+        lac_cwd.join(".lac/config.toml"),
+        "log_dir = \"~/custom-log\"\n",
+    );
+    h.check(
+        config::lac_log_dirs(&lac_home, Some(&lac_cwd), None) == vec![lac_home.join("custom-log")]
+            && config::lac_log_dirs(&lac_home, Some(&lac_cwd), Some("/tmp/env-log"))
+                == vec![PathBuf::from("/tmp/env-log")]
+            && config::lac_log_dirs(&lac_home, None, None)
+                == vec![
+                    lac_home.join(".lac/log"),
+                    lac_home.join("Library/Application Support/lac/log"),
+                ],
+        "lac log dir honors env override, project log_dir and ~/.lac/log default",
+    );
+    let _ = fs::remove_dir_all(&lac_dir);
     let estimate = UsageSample::estimate("你好abcd", "ok");
     h.check(
         estimate.estimated && estimate.input_tokens == 3 && estimate.output_tokens == 1,
@@ -4690,16 +4535,13 @@ fn test_cli_updates(h: &mut Harness) {
         "CLI self-check output extracts the latest version",
     );
     h.check(
-        parse_pip_versions("Available versions: 0.80.1, 0.80.0") == Some("0.80.1".into()),
-        "pip index output extracts the first available version",
-    );
-    h.check(
         version_source(Provider::Pi)
             == cli_update::VersionSource::Npm("@earendil-works/pi-coding-agent")
             && version_source(Provider::Qoder)
                 == cli_update::VersionSource::CheckArgs("update --check")
-            && version_source(Provider::Aider) == cli_update::VersionSource::Pip("aider-chat")
-            && version_source(Provider::Custom) == cli_update::VersionSource::None,
+            && version_source(Provider::Dsh) == cli_update::VersionSource::None
+            && version_source(Provider::Custom) == cli_update::VersionSource::None
+            && version_source(Provider::Legacy) == cli_update::VersionSource::None,
         "version sources map providers to official registries or self-checks",
     );
     h.check(
@@ -5347,31 +5189,21 @@ fn test_token_saving(h: &mut Harness) {
         estimate.fixed + estimate.skills + estimate.memory + estimate.task,
         "budget total equals sum of parts",
     );
+    // Provider keys round-trip through deserialization.
     h.check(
-        estimate.summary().contains("预估输入"),
-        "budget summary is formatted for the composer",
+        Provider::ALL.iter().all(|provider| {
+            serde_json::from_str::<Provider>(&format!("\"{}\"", provider.key()))
+                .is_ok_and(|parsed| parsed == *provider)
+        }),
+        "provider config keys round-trip through deserialization",
     );
 
-    // Per-request and daily budget gates.
-    let mut global = config::GlobalFile {
-        max_request_input_tokens: 5,
-        ..Default::default()
-    };
-    h.check(
-        budget::check_manual_budget(&global, estimate).is_err(),
-        "manual gate blocks requests over the per-request cap",
-    );
-    global.max_request_input_tokens = 0;
-    h.check(
-        budget::check_manual_budget(&global, estimate).is_ok(),
-        "manual gate allows unlimited when cap is zero",
-    );
+    // Daily budget gate for automatic triggers and the recommended preset.
+    let mut global = config::GlobalFile::default();
     budget::apply_recommended(&mut global);
     h.check(
-        global.lean_context
-            && global.dedupe_requests
-            && global.max_request_input_tokens == budget::RECOMMENDED_MAX_INPUT_TOKENS,
-        "recommended preset enables lean context, dedupe and an input cap",
+        global.lean_context && global.dedupe_requests,
+        "recommended preset enables lean context and dedupe",
     );
     let mut usage_file = usage::UsageFile::default();
     usage_file.record(
@@ -5565,7 +5397,6 @@ fn test_token_saving(h: &mut Harness) {
     let mut saved = config::GlobalFile {
         lean_context: true,
         dedupe_requests: true,
-        max_request_input_tokens: 42_000,
         daily_budget_tokens: 120_000,
         internal_bot_id: "  bot-1  ".to_string(),
         ..Default::default()
@@ -5575,7 +5406,6 @@ fn test_token_saving(h: &mut Harness) {
     h.check(
         loaded.lean_context
             && loaded.dedupe_requests
-            && loaded.max_request_input_tokens == 42_000
             && loaded.daily_budget_tokens == 120_000
             && loaded.internal_bot_id == "bot-1",
         "global settings persist token-saving policies",
@@ -7056,25 +6886,6 @@ fn test_me_roles_and_forwarding(h: &mut Harness) {
     );
 }
 
-/// 校验思考过程面板默认收起、点击展开 / 收起文案已本地化。
-/// Checks that the thinking panel starts collapsed and its toggle strings are localized.
-fn test_thinking_panel_toggle(h: &mut Harness) {
-    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
-    h.check(
-        !crate::THINKING_OPEN_BY_DEFAULT
-            && [
-                "思考过程",
-                "点击展开",
-                "点击收起",
-                "展开思考过程",
-                "收起思考过程",
-            ]
-            .iter()
-            .all(|key| keys.contains(key)),
-        "thinking panel is collapsed by default and toggle strings are localized",
-    );
-}
-
 /// 校验群聊记录只按规范时间戳头切分，转发内容里的 Markdown 标题不会拆成他人答复。
 /// Checks that group transcript parsing only splits on canonical timestamped headers.
 fn test_group_transcript_parsing(h: &mut Harness) {
@@ -7191,12 +7002,19 @@ fn test_group_transcript_parsing(h: &mut Harness) {
     );
     h.check(
         crate::boss_preview_pane_height(400.0, false) == crate::BOSS_REPORTS_MIN_PANE_H
-            && crate::boss_preview_pane_height(813.0, false) == 533.0
-            && crate::boss_preview_pane_height(813.0, true) == 481.0
-            && crate::boss_preview_pane_height(950.0, false) == crate::BOSS_REPORTS_MAX_PANE_H
+            && crate::boss_preview_pane_height(813.0, false) == 457.0
+            && crate::boss_preview_pane_height(813.0, true) == 405.0
+            && crate::boss_preview_pane_height(1000.0, false) == crate::BOSS_REPORTS_MAX_PANE_H
             && crate::boss_preview_pane_height(1200.0, true) == crate::BOSS_REPORTS_MAX_PANE_H
-            && crate::BOSS_REPORTS_BOTTOM_GAP == 20.0,
-        "report panes reserve all surrounding chrome so the module stays within the page boundary",
+            && crate::BOSS_REPORTS_BOTTOM_GAP == 64.0
+            && crate::PAGE_SCROLL_BOTTOM_PAD == 64.0
+            && crate::BOSS_REPORTS_BOTTOM_GAP == crate::PAGE_SCROLL_BOTTOM_PAD
+            && crate::BOSS_REPORTS_CHROME_H
+                + crate::BOSS_REPORTS_BOTTOM_GAP
+                + crate::BOSS_REPORTS_SAFETY_H
+                + 457.0
+                <= 813.0,
+        "report panes reserve chrome, bottom gap and safety slack so the module never touches the window bottom",
     );
     h.check(
         crate::attachment_notice_count(false, 3).is_none()
@@ -7940,6 +7758,71 @@ fn test_bot_lifecycle_and_agents_md(h: &mut Harness) {
         .iter()
         .all(|key| keys.contains(key)),
         "bot lifecycle and AGENTS.md strings are localized in English",
+    );
+}
+
+/// 校验已移除 CLI 不再出现在可选列表，且旧 bots.json 中的机器人能安全降级。
+/// Checks that removed CLIs leave the selectable list and legacy bots.json entries degrade safely.
+fn test_removed_cli_compatibility(h: &mut Harness) {
+    h.check_eq(
+        Provider::ALL.len(),
+        11,
+        "create page offers eleven CLI providers",
+    );
+    h.check(
+        Provider::ALL
+            .iter()
+            .all(|p| !matches!(p, Provider::Custom | Provider::Legacy))
+            && [
+                "aider", "cursor", "copilot", "goose", "crush", "amp", "continue",
+            ]
+            .iter()
+            .all(|name| Provider::is_removed_legacy_name(name)),
+        "removed CLI names are no longer selectable providers",
+    );
+
+    let mut legacy_bot = BotConfig::default_for(Provider::Pi);
+    legacy_bot.id = "old-aider".to_string();
+    legacy_bot.name = "旧 Aider".to_string();
+    legacy_bot.command = "aider".to_string();
+    legacy_bot.cwd = h.root.display().to_string();
+    legacy_bot.run_rounds = 3;
+    let legacy_file = config::BotsFile {
+        version: config::CONFIG_VERSION,
+        bots: vec![legacy_bot],
+        groups: Vec::new(),
+        me_roles: Vec::new(),
+        notify_rules: Vec::new(),
+        selected: 0,
+    };
+    let legacy_json = serde_json::to_string(&legacy_file)
+        .expect("serialize legacy bots file")
+        .replace("\"provider\":\"pi\"", "\"provider\":\"aider\"");
+    let parsed: config::BotsFile = serde_json::from_str(&legacy_json)
+        .expect("legacy bots.json with removed provider must still parse");
+    let normalized = config::normalize(parsed);
+    h.check_eq(
+        normalized.bots.len(),
+        1,
+        "legacy bot survives config normalization",
+    );
+    h.check(
+        normalized.bots[0].provider == Provider::Legacy
+            && normalized.bots[0].command == "aider"
+            && normalized.bots[0].run_rounds == 3,
+        "removed provider degrades to Legacy while preserving bot fields",
+    );
+    h.check(
+        serde_json::from_str::<Provider>("\"unknown-cli\"").ok() == Some(Provider::Legacy),
+        "unknown provider strings also degrade safely on load",
+    );
+    h.check(
+        runner::validate_bot(&normalized.bots[0])
+            .is_err_and(|err| err.contains("已从支持列表移除"))
+            && config::configured_models_in(Provider::Legacy, &h.root, None).is_empty()
+            && cli_models::probe(Provider::Legacy, "aider", None).is_empty()
+            && cli_update::version_source(Provider::Legacy) == cli_update::VersionSource::None,
+        "legacy bots fail with a clear error instead of crashing and are skipped by model/update probes",
     );
 }
 
