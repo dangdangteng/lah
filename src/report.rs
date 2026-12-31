@@ -1,4 +1,4 @@
-//! 展示自我报告：按天选择时间范围，收集该范围内的记忆与分组对话记录，
+//! 展示自我报告：按天选择时间范围，收集该范围内的记忆与群聊对话记录，
 //! 生成提示词并把报告保存到 `~/.isme/report/sb/boss/<时间范围>.md`。
 
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -186,10 +186,10 @@ pub fn calendar_cells(year: i32, month: u32) -> Vec<Option<Date>> {
 /// 解析报告根目录（默认 `~/.isme/report`，`ISME_REPORT_DIR` 可覆盖）。
 /// Resolves the report root (`~/.isme/report`); `ISME_REPORT_DIR` overrides it.
 pub fn report_root() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("ISME_REPORT_DIR") {
-        if !dir.is_empty() {
-            return Ok(PathBuf::from(dir));
-        }
+    if let Some(dir) = std::env::var_os("ISME_REPORT_DIR")
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir));
     }
     crate::config::home_dir()
         .map(|home| home.join(".isme").join("report"))
@@ -446,12 +446,18 @@ fn find_date_in_name(name: &str) -> Option<Date> {
     }
     for start in 0..=bytes.len() - 10 {
         let end = start + 10;
+        // 按字节扫描时起点 / 终点可能落在多字节字符（如中文「号」「助手」）中间；
+        // 只接受字符边界，避免切片 panic（release 下 panic=abort 会直接退出应用）。
+        if !name.is_char_boundary(start) || !name.is_char_boundary(end) {
+            continue;
+        }
         let prev_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
         let next_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
-        if prev_ok && next_ok {
-            if let Some(date) = Date::parse_dash(&name[start..end]) {
-                return Some(date);
-            }
+        if prev_ok
+            && next_ok
+            && let Some(date) = Date::parse_dash(&name[start..end])
+        {
+            return Some(date);
         }
     }
     None
@@ -471,18 +477,18 @@ fn read_material_file(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-/// 按月 / 日期筛选分组对话记录中的 `## YYYY-MM-DD HH:MM:SS · 发言者` 块，只保留范围内日期。
+/// 按月 / 日期筛选群聊对话记录中的 `## YYYY-MM-DD HH:MM:SS · 发言者` 块，只保留范围内日期。
 /// Filters `## YYYY-MM-DD HH:MM:SS · speaker` blocks of a group transcript to dates inside the range.
 pub fn filter_chat_entries_in_range(text: &str, start: Date, end: Date) -> String {
     let mut prefix = String::new();
     let mut kept = String::new();
     let mut current: Option<(Option<Date>, String)> = None;
     let flush = |current: &mut Option<(Option<Date>, String)>, kept: &mut String| {
-        if let Some((date, block)) = current.take() {
-            if date.is_some_and(|date| date >= start && date <= end) {
-                kept.push_str(&block);
-                kept.push('\n');
-            }
+        if let Some((date, block)) = current.take()
+            && date.is_some_and(|date| date >= start && date <= end)
+        {
+            kept.push_str(&block);
+            kept.push('\n');
         }
     };
     for line in text.lines() {
@@ -566,12 +572,11 @@ fn candidate_date(rel: &Path, path: &Path) -> Date {
     let modified = fs::symlink_metadata(path)
         .ok()
         .and_then(|meta| meta.modified().ok());
-    if let Some(time) = modified {
-        if let Ok(duration) = time.duration_since(std::time::UNIX_EPOCH) {
-            if let Some(date) = date_from_unix(duration.as_secs() as i64) {
-                return date;
-            }
-        }
+    if let Some(time) = modified
+        && let Ok(duration) = time.duration_since(std::time::UNIX_EPOCH)
+        && let Some(date) = date_from_unix(duration.as_secs() as i64)
+    {
+        return date;
     }
     Date::today()
 }
@@ -630,7 +635,7 @@ fn collect_memory_files_recursive(
 }
 
 /// 收集报告材料：被勾选（`selected` 为 `None` 时为全部）的思维沉淀文件原文直接作为材料，
-/// 不做任何合并或写回操作，再追加时间范围内的分组对话记录。
+/// 不做任何合并或写回操作，再追加时间范围内的群聊对话记录。
 /// Collects report materials: selected memory files are used as-is without merging or writing,
 /// followed by chat transcripts filtered to the selected range.
 pub fn collect_boss_materials(
@@ -673,7 +678,7 @@ pub fn collect_boss_materials(
                 continue;
             }
             let label = name.strip_suffix(".md").unwrap_or(&name);
-            materials.push((format!("分组对话 · {label}"), filtered));
+            materials.push((format!("群聊对话 · {label}"), filtered));
         }
     }
     materials.sort_by(|a, b| a.0.cmp(&b.0));
@@ -690,7 +695,7 @@ pub fn build_boss_prompt(
 ) -> Result<String, String> {
     if materials.is_empty() {
         return Err(format!(
-            "所选时间范围（{}）内没有找到记忆或分组对话记录，无法生成报告。",
+            "所选时间范围（{}）内没有找到记忆或群聊对话记录，无法生成报告。",
             start.range_label(end)
         ));
     }
@@ -732,7 +737,7 @@ pub fn build_boss_prompt(
         "2. 不要用代码围栏包裹整篇结果；只使用材料中已有的信息，不要编造数据、进度或结论。\n",
     );
     out.push_str("3. 面向老板汇报：结论先行，突出已完成成果、关键数据、风险与阻塞、下一步计划，语言简洁专业。\n");
-    out.push_str("4. 涉及不同日期的工作按时间顺序整理，并尽量标明来源机器人或分组。\n\n");
+    out.push_str("4. 涉及不同日期的工作按时间顺序整理，并尽量标明来源机器人或群聊。\n\n");
     for (order, (label, text)) in chosen.into_iter().enumerate() {
         out.push_str(&format!("## 材料 {}：{}\n\n", order + 1, label));
         let marker = crate::memory::fence_for(text);
@@ -892,7 +897,62 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// 校验分组对话按日期过滤与提示词预算跳过说明。
+    /// 校验多字节中文文件名（如「测试 1 号_2026-12-28_17-47-27.md」）不会因按字节切片越界 panic，
+    /// 并且仍能正确解析其中的日期。
+    /// Verifies multibyte Chinese file names such as 测试 1 号_2026-12-28_17-47-27.md
+    /// never panic on byte slicing and still yield the embedded date.
+    #[test]
+    fn find_date_in_multibyte_names() {
+        let date = Date::new(2026, 12, 28).unwrap();
+        assert_eq!(
+            find_date_in_name("测试 1 号_2026-12-28_17-47-27.md"),
+            Some(date)
+        );
+        assert_eq!(
+            find_date_in_name("小国_2026-12-29_11-44-25.md"),
+            Some(Date::new(2026, 12, 29).unwrap())
+        );
+        assert_eq!(
+            find_date_in_name("Pi 助手_2026-12-29_13-46-29.md"),
+            Some(Date::new(2026, 12, 29).unwrap())
+        );
+        assert_eq!(find_date_in_name("纯中文文件名没有日期.md"), None);
+        assert_eq!(find_date_in_name("号号号号号号号"), None);
+        assert_eq!(find_date_in_name("1234567890号"), None);
+        assert_eq!(find_date_in_name("a号2026-12-28号.md"), Some(date));
+    }
+
+    /// 校验包含多字节文件名的候选扫描不会 panic，且日期仍从路径中读取。
+    /// Verifies scanning candidates with multibyte names does not panic and still reads dates.
+    #[test]
+    fn candidates_with_multibyte_names_do_not_panic() {
+        let root =
+            std::env::temp_dir().join(format!("isme-report-multibyte-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("测试 1 号/20261228")).unwrap();
+        fs::create_dir_all(root.join("Pi 助手")).unwrap();
+        fs::write(
+            root.join("测试 1 号/20261228/测试 1 号_2026-12-28_17-47-27.md"),
+            "x",
+        )
+        .unwrap();
+        fs::write(root.join("Pi 助手/助手记录_2026-12-29.md"), "x").unwrap();
+        let list = collect_memory_candidates(&root);
+        assert_eq!(list.len(), 2);
+        let first = list
+            .iter()
+            .find(|item| item.key.contains("测试 1 号"))
+            .unwrap();
+        assert_eq!(first.date, Date::new(2026, 12, 28).unwrap());
+        let second = list
+            .iter()
+            .find(|item| item.key.contains("Pi 助手"))
+            .unwrap();
+        assert_eq!(second.date, Date::new(2026, 12, 29).unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 校验群聊对话按日期过滤与提示词预算跳过说明。
     /// Verifies chat-entry date filtering and the prompt budget notice.
     #[test]
     fn chat_filter_prompt_and_budget() {
@@ -910,7 +970,7 @@ mod tests {
             ),
         ];
         let prompt = build_boss_prompt("展示自我", start, end, &materials).unwrap();
-        assert!(prompt.contains("突出成果"));
+        assert!(prompt.contains("突出已完成成果"));
         assert!(prompt.contains("2026-12-20 ~ 2026-12-25"));
         assert!(prompt.contains("另有 1 份材料未附上"));
         let huge = vec![("超大".to_string(), "x".repeat(MAX_BOSS_INPUT_BYTES + 10))];

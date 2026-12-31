@@ -2252,12 +2252,15 @@ dependencies = [
 
 [[package]]
 name = "isme"
-version = "2.9.7"
+version = "2.12.20"
 dependencies = [
  "async-channel",
  "gpui",
  "gpui_platform",
  "libc",
+ "objc2 0.5.3",
+ "objc2-app-kit 0.2.2",
+ "objc2-foundation 0.2.2",
  "serde",
  "serde_json",
 ]

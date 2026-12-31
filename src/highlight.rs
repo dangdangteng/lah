@@ -4,6 +4,8 @@
 //! while giving readable colors for the languages most often seen in a coding
 //! agent's workspace.
 
+use std::sync::{Arc, Mutex};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
     Plain,
@@ -19,35 +21,46 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
-    /// 返回该词法类型在深色 / 浅色主题下对应的颜色值。
-    /// Returns the colour value for this token kind in either the dark or the light palette.
-    pub fn color(self, light: bool) -> u32 {
-        if light {
-            match self {
-                TokenKind::Plain => 0x2B302C,
-                TokenKind::Comment => 0x7C857E,
-                TokenKind::String => 0x2E7D4F,
-                TokenKind::Keyword => 0xA34B1F,
-                TokenKind::Number => 0xB4632A,
-                TokenKind::Type => 0x2F5F8A,
-                TokenKind::Function => 0x6B4B9A,
-                TokenKind::Macro => 0xB9432C,
-                TokenKind::Punctuation => 0x5F6760,
-                TokenKind::Heading => 0x1F7355,
-            }
-        } else {
-            match self {
-                TokenKind::Plain => 0xD9D6CC,
-                TokenKind::Comment => 0x6F7C71,
-                TokenKind::String => 0xA8C9A0,
-                TokenKind::Keyword => 0xD8A464,
-                TokenKind::Number => 0xE0A878,
-                TokenKind::Type => 0x8FB8D8,
-                TokenKind::Function => 0xC7B0DC,
-                TokenKind::Macro => 0xE08A74,
-                TokenKind::Punctuation => 0x9AA398,
-                TokenKind::Heading => 0x79B59A,
-            }
+    /// 返回该词法类型在黎明曙光 / 星空跃迁 / 彩虹国度主题下对应的颜色值。
+    /// Returns the colour value for this token kind in the active palette.
+    pub fn color(self, theme: crate::config::Theme) -> u32 {
+        match theme {
+            crate::config::Theme::Dawn => match self {
+                TokenKind::Plain => 0x1B2A3A,
+                TokenKind::Comment => 0x6C7E8C,
+                TokenKind::String => 0x0066A8,
+                TokenKind::Keyword => 0xC45600,
+                TokenKind::Number => 0xA86A00,
+                TokenKind::Type => 0x005189,
+                TokenKind::Function => 0x8A3F9C,
+                TokenKind::Macro => 0x9A6200,
+                TokenKind::Punctuation => 0x556777,
+                TokenKind::Heading => 0x6A3D9A,
+            },
+            crate::config::Theme::Warp => match self {
+                TokenKind::Plain => 0xE6F7F5,
+                TokenKind::Comment => 0x6D929F,
+                TokenKind::String => 0x8FE8C4,
+                TokenKind::Keyword => 0xC3A8FF,
+                TokenKind::Number => 0xF2BE73,
+                TokenKind::Type => 0x6CE3D8,
+                TokenKind::Function => 0xA9B8FF,
+                TokenKind::Macro => 0xFF9CB4,
+                TokenKind::Punctuation => 0x9AB8C4,
+                TokenKind::Heading => 0x9CF2E9,
+            },
+            crate::config::Theme::Rainbow => match self {
+                TokenKind::Plain => 0x1F1833,
+                TokenKind::Comment => 0x84789D,
+                TokenKind::String => 0x11866A,
+                TokenKind::Keyword => 0xC93D70,
+                TokenKind::Number => 0xC46A12,
+                TokenKind::Type => 0x2E63D6,
+                TokenKind::Function => 0x6A3FD6,
+                TokenKind::Macro => 0xB3389A,
+                TokenKind::Punctuation => 0x5F5478,
+                TokenKind::Heading => 0x8B3FD9,
+            },
         }
     }
 }
@@ -446,11 +459,11 @@ fn push(out: &mut Vec<Token>, text: &str, kind: TokenKind) {
     if text.is_empty() {
         return;
     }
-    if let Some(last) = out.last_mut() {
-        if last.kind == kind {
-            last.text.push_str(text);
-            return;
-        }
+    if let Some(last) = out.last_mut()
+        && last.kind == kind
+    {
+        last.text.push_str(text);
+        return;
     }
     out.push(Token {
         text: text.to_string(),
@@ -474,11 +487,14 @@ fn next_nonspace(line: &str, from: usize) -> Option<char> {
 /// Tokenises a single line, advancing `state` for multi-line constructs.
 pub fn tokenize_line(line: &str, lang: Language, state: &mut LexState) -> Vec<Token> {
     let mut out = Vec::new();
-    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    // Track a byte offset directly instead of collecting char_indices into a
+    // Vec on every line.
     let mut i = 0usize;
 
-    while i < chars.len() {
-        let (byte, ch) = chars[i];
+    while i < line.len() {
+        let byte = i;
+        let ch = line[byte..].chars().next().unwrap_or('\u{FFFD}');
+        let ch_len = ch.len_utf8();
 
         match state.block {
             Block::Comment(close) => {
@@ -488,15 +504,11 @@ pub fn tokenize_line(line: &str, lang: Language, state: &mut LexState) -> Vec<To
                         &line[byte..byte + close.len()],
                         TokenKind::Comment,
                     );
-                    i += close.chars().count();
+                    i += close.len();
                     state.block = Block::None;
                 } else {
-                    push(
-                        &mut out,
-                        &line[byte..byte + ch.len_utf8()],
-                        TokenKind::Comment,
-                    );
-                    i += 1;
+                    push(&mut out, &line[byte..byte + ch_len], TokenKind::Comment);
+                    i += ch_len;
                 }
                 continue;
             }
@@ -511,12 +523,8 @@ pub fn tokenize_line(line: &str, lang: Language, state: &mut LexState) -> Vec<To
                     i += 3;
                     state.block = Block::None;
                 } else {
-                    push(
-                        &mut out,
-                        &line[byte..byte + ch.len_utf8()],
-                        TokenKind::String,
-                    );
-                    i += 1;
+                    push(&mut out, &line[byte..byte + ch_len], TokenKind::String);
+                    i += ch_len;
                 }
                 continue;
             }
@@ -526,12 +534,8 @@ pub fn tokenize_line(line: &str, lang: Language, state: &mut LexState) -> Vec<To
                     i += 3;
                     state.block = Block::None;
                 } else {
-                    push(
-                        &mut out,
-                        &line[byte..byte + ch.len_utf8()],
-                        TokenKind::Comment,
-                    );
-                    i += 1;
+                    push(&mut out, &line[byte..byte + ch_len], TokenKind::Comment);
+                    i += ch_len;
                 }
                 continue;
             }
@@ -551,19 +555,19 @@ pub fn tokenize_line(line: &str, lang: Language, state: &mut LexState) -> Vec<To
             }
         }
 
-        if let Some(comment) = lang.line_comment() {
-            if line[byte..].starts_with(comment) {
-                push(&mut out, &line[byte..], TokenKind::Comment);
-                break;
-            }
+        if let Some(comment) = lang.line_comment()
+            && line[byte..].starts_with(comment)
+        {
+            push(&mut out, &line[byte..], TokenKind::Comment);
+            break;
         }
-        if let Some((open, close)) = lang.block_comment() {
-            if line[byte..].starts_with(open) {
-                push(&mut out, &line[byte..byte + open.len()], TokenKind::Comment);
-                state.block = Block::Comment(close);
-                i += open.chars().count();
-                continue;
-            }
+        if let Some((open, close)) = lang.block_comment()
+            && line[byte..].starts_with(open)
+        {
+            push(&mut out, &line[byte..byte + open.len()], TokenKind::Comment);
+            state.block = Block::Comment(close);
+            i += open.len();
+            continue;
         }
         if lang == Language::Python
             && (line[byte..].starts_with("\"\"\"") || line[byte..].starts_with("'''"))
@@ -598,14 +602,18 @@ pub fn tokenize_line(line: &str, lang: Language, state: &mut LexState) -> Vec<To
                 end += 1;
             }
             push(&mut out, &line[byte..end], TokenKind::String);
-            i = chars.partition_point(|&(pos, _)| pos < end);
+            i = end;
             continue;
         }
 
         if ch.is_ascii_digit()
-            || (ch == '.' && chars.get(i + 1).is_some_and(|(_, c)| c.is_ascii_digit()))
+            || (ch == '.'
+                && line[i + ch_len..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit()))
         {
-            let mut end = byte + ch.len_utf8();
+            let mut end = byte + ch_len;
             while end < line.len() {
                 let c = line[end..].chars().next().unwrap();
                 if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
@@ -615,12 +623,12 @@ pub fn tokenize_line(line: &str, lang: Language, state: &mut LexState) -> Vec<To
                 }
             }
             push(&mut out, &line[byte..end], TokenKind::Number);
-            i = chars.partition_point(|&(pos, _)| pos < end);
+            i = end;
             continue;
         }
 
         if is_word_char(ch) {
-            let mut end = byte + ch.len_utf8();
+            let mut end = byte + ch_len;
             while end < line.len() {
                 let c = line[end..].chars().next().unwrap();
                 if is_word_char(c) {
@@ -638,10 +646,9 @@ pub fn tokenize_line(line: &str, lang: Language, state: &mut LexState) -> Vec<To
                 TokenKind::Macro
             } else if lang.keywords().contains(&word) {
                 TokenKind::Keyword
-            } else if lang.types().contains(&word) {
-                TokenKind::Type
-            } else if matches!(lang, Language::Json | Language::Yaml | Language::Toml)
-                && matches!(next_nonspace(line, end), Some(':' | '='))
+            } else if lang.types().contains(&word)
+                || (matches!(lang, Language::Json | Language::Yaml | Language::Toml)
+                    && matches!(next_nonspace(line, end), Some(':' | '=')))
             {
                 TokenKind::Type
             } else if next_nonspace(line, end) == Some('(') {
@@ -652,7 +659,7 @@ pub fn tokenize_line(line: &str, lang: Language, state: &mut LexState) -> Vec<To
                 TokenKind::Plain
             };
             push(&mut out, word, kind);
-            i = chars.partition_point(|&(pos, _)| pos < end);
+            i = end;
             continue;
         }
 
@@ -663,13 +670,9 @@ pub fn tokenize_line(line: &str, lang: Language, state: &mut LexState) -> Vec<To
         } else if ch.is_ascii_punctuation() {
             push(&mut out, &line[byte..byte + 1], TokenKind::Punctuation);
         } else {
-            push(
-                &mut out,
-                &line[byte..byte + ch.len_utf8()],
-                TokenKind::Plain,
-            );
+            push(&mut out, &line[byte..byte + ch_len], TokenKind::Plain);
         }
-        i += 1;
+        i += ch_len;
     }
 
     out
@@ -683,4 +686,31 @@ pub fn highlight(path: &str, text: &str) -> Vec<Vec<Token>> {
     text.split('\n')
         .map(|line| tokenize_line(line.trim_end_matches('\r'), lang, &mut state))
         .collect()
+}
+
+/// Only cache the most recently highlighted file, bounded by size, so periodic
+/// workspace refreshes avoid re-tokenising unchanged content without growing
+/// memory without limit.
+type HighlightCache = (String, String, Arc<Vec<Vec<Token>>>);
+static HIGHLIGHT_CACHE: Mutex<Option<HighlightCache>> = Mutex::new(None);
+const MAX_CACHED_HIGHLIGHT_BYTES: usize = 512 * 1024;
+
+/// Highlights `text` with a one-entry content cache; returns a shared result.
+pub fn highlight_cached(path: &str, text: &str) -> Arc<Vec<Vec<Token>>> {
+    let cacheable = text.len() <= MAX_CACHED_HIGHLIGHT_BYTES;
+    if cacheable {
+        let guard = HIGHLIGHT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_path, cached_text, tokens)) = guard.as_ref()
+            && cached_path == path
+            && cached_text == text
+        {
+            return Arc::clone(tokens);
+        }
+    }
+    let tokens = Arc::new(highlight(path, text));
+    if cacheable {
+        let mut guard = HIGHLIGHT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((path.to_string(), text.to_string(), Arc::clone(&tokens)));
+    }
+    tokens
 }

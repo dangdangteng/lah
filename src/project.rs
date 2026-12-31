@@ -8,20 +8,16 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::highlight;
+use crate::{config, highlight};
 
 /// Maximum entries shown in the directory tree (files and folders together).
 /// Tree display is capped independently of file scanning, so a large tree never
 /// hides changed files from the task's file record.
 pub const MAX_TREE_NODES: usize = 2500;
-/// Maximum directory nesting shown in the tree below the root.
-pub const MAX_DEPTH: usize = 7;
-/// Safety cap on filesystem recursion depth; deeper paths are not scanned.
-/// Far above real-world macOS path lengths, kept to bound stack usage.
-pub const MAX_SCAN_DEPTH: usize = 64;
 /// Total baseline text bytes kept in memory for one run.
 pub const MAX_BASELINE_TEXT_BYTES: usize = 3 * 1024 * 1024;
 /// Per-file size limit for baseline / current text comparison.
@@ -158,7 +154,7 @@ pub struct Scan {
     pub files: Vec<(String, FileMeta)>,
     /// True when the displayed tree was capped (files are still scanned fully).
     pub truncated: bool,
-    /// True when recursion hit [`MAX_SCAN_DEPTH`] and some files were skipped.
+    /// True when the scan hit the entry or time budget and some files were skipped.
     pub scan_truncated: bool,
     pub error: Option<String>,
 }
@@ -243,8 +239,8 @@ pub struct DisplayDiff {
 pub struct FileContent {
     pub path: String,
     pub language: highlight::Language,
-    /// One vector of tokens per displayed line.
-    pub lines: Vec<Vec<highlight::Token>>,
+    /// One vector of tokens per displayed line (shared with the highlight cache).
+    pub lines: Arc<Vec<Vec<highlight::Token>>>,
     /// Total lines in the source file before truncation.
     pub total_lines: usize,
     pub note: Option<String>,
@@ -301,7 +297,7 @@ pub struct Refresh {
     pub error: Option<String>,
     /// All changed files, ranked by churn, kind, then path.
     pub changes: Vec<FileChange>,
-    /// True when recursion hit [`MAX_SCAN_DEPTH`] and some files were skipped.
+    /// True when the scan hit the entry or time budget and some files were skipped.
     pub scan_truncated: bool,
     /// Diff for the selected file if it still changed, otherwise for the top one.
     pub display: Option<DisplayDiff>,
@@ -396,7 +392,7 @@ impl WalkBudget {
             return true;
         }
         // Checking the clock is relatively costly; sample it periodically.
-        if self.visited % 64 == 0 && self.started.elapsed() >= MAX_SCAN_DURATION {
+        if self.visited.is_multiple_of(64) && self.started.elapsed() >= MAX_SCAN_DURATION {
             out.scan_truncated = true;
             return true;
         }
@@ -404,10 +400,10 @@ impl WalkBudget {
     }
 }
 
-/// 递归遍历目录树，并应用深度、数量与预算上限。
-/// Recursively walks the directory tree under `abs`, applying depth, count and budget caps.
+/// 递归遍历任意深度的目录树，仅应用条目数与耗时预算。
+/// Recursively walks the directory tree under `abs` at any depth, applying only entry/time budgets.
+/// Nesting is naturally bounded by the OS path length limit; symlinks are never followed.
 fn walk(
-    root: &Path,
     abs: &Path,
     rel: &str,
     depth: usize,
@@ -418,10 +414,6 @@ fn walk(
     // Tree display and file scanning are intentionally decoupled: cap the tree
     // for UI/memory reasons, but keep walking so every changed file is recorded.
     // Paths in `keep` (changed files and their ancestors) always stay visible.
-    if depth >= MAX_SCAN_DEPTH {
-        out.scan_truncated = true;
-        return;
-    }
     if out.scan_truncated {
         return;
     }
@@ -434,7 +426,9 @@ fn walk(
             return;
         }
     };
-    let mut entries: Vec<(String, bool)> = Vec::new();
+    // Precompute lowercase sort keys once per entry instead of allocating two
+    // Strings on every comparator call during sort.
+    let mut entries: Vec<(String, String, bool)> = Vec::new();
     for entry in read.flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -458,14 +452,14 @@ fn walk(
         } else if ignored_file(name) {
             continue;
         }
-        entries.push((name.to_string(), is_dir));
+        entries.push((name.to_string(), name.to_lowercase(), is_dir));
     }
     entries.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+        b.2.cmp(&a.2)
+            .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.0.cmp(&b.0))
     });
-    for (name, is_dir) in entries {
+    for (name, _, is_dir) in entries {
         if budget.tick(out) {
             return;
         }
@@ -474,8 +468,7 @@ fn walk(
         } else {
             format!("{rel}/{name}")
         };
-        let tree_open =
-            keep.contains(&child_rel) || (out.tree.len() < MAX_TREE_NODES && depth < MAX_DEPTH);
+        let tree_open = keep.contains(&child_rel) || out.tree.len() < MAX_TREE_NODES;
         if !tree_open {
             out.truncated = true;
         }
@@ -489,7 +482,7 @@ fn walk(
                     is_dir: true,
                 });
             }
-            walk(root, &child_abs, &child_rel, depth + 1, keep, budget, out);
+            walk(&child_abs, &child_rel, depth + 1, keep, budget, out);
         } else if let Some(meta) = meta_of(&child_abs) {
             if tree_open {
                 out.tree.push(TreeNode {
@@ -504,8 +497,8 @@ fn walk(
     }
 }
 
-/// 扫描工作区并返回上限内的扁平化目录树。
-/// Walks `root` and returns the flattened directory tree within the caps.
+/// 扫描工作区任意深度的目录并返回扁平化目录树。
+/// Walks `root` at any depth and returns the flattened directory tree within the node cap.
 pub fn scan(root: &Path) -> Scan {
     scan_with_keep(root, &HashSet::new())
 }
@@ -526,7 +519,7 @@ pub fn scan_with_keep(root: &Path, keep: &HashSet<String>) -> Scan {
         }
     }
     let mut budget = WalkBudget::new(root);
-    walk(root, root, "", 0, keep, &mut budget, &mut out);
+    walk(root, "", 0, keep, &mut budget, &mut out);
     out
 }
 
@@ -541,11 +534,11 @@ pub fn capture(root: &Path) -> Capture {
         if meta.size <= MAX_FILE_TEXT_BYTES as u64 {
             let abs = root.join(rel);
             let name = rel.rsplit('/').next().unwrap_or(rel);
-            if let Some(content) = read_text_capped(&abs, name) {
-                if used + content.len() <= MAX_BASELINE_TEXT_BYTES {
-                    used += content.len();
-                    text = Some(content);
-                }
+            if let Some(content) = read_text_capped(&abs, name)
+                && used + content.len() <= MAX_BASELINE_TEXT_BYTES
+            {
+                used += content.len();
+                text = Some(content);
             }
         }
         files.insert(rel.clone(), BaselineFile { meta: *meta, text });
@@ -660,6 +653,32 @@ fn lcs_ops(old: &[&str], new: &[&str]) -> Option<Vec<Op>> {
         j += 1;
     }
     Some(ops)
+}
+
+/// 只统计整份文本的增删行数，不构造展示行与 hunk；用于工作区刷新时的变更计数。
+/// Counts added/deleted lines without building display hunks or diff lines.
+pub fn diff_counts(old: &str, new: &str) -> (u32, u32) {
+    let old_lines = split_lines(old);
+    let new_lines = split_lines(new);
+    let mut prefix = 0usize;
+    let limit = old_lines.len().min(new_lines.len());
+    while prefix < limit && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    let ops = lcs_ops(old_mid, new_mid).unwrap_or_else(|| coarse_ops(old_mid.len(), new_mid.len()));
+    (
+        ops.iter().filter(|op| **op == Op::Insert).count() as u32,
+        ops.iter().filter(|op| **op == Op::Delete).count() as u32,
+    )
 }
 
 /// 生成 3 行上下文的统一 diff（合并 hunk）；`adds` / `dels` 始终统计整个文件，即使展示行被 `max_lines` 截断。
@@ -835,47 +854,6 @@ fn missing_text_note(kind: ChangeKind) -> String {
     }
 }
 
-/// 计算单条改动相对基线的 diff。
-/// Computes the diff of one change against the baseline.
-pub fn change_diff(root: &Path, baseline: &Baseline, change: &FileChange) -> FileDiff {
-    let abs = root.join(&change.path);
-    let name = change.path.rsplit('/').next().unwrap_or(&change.path);
-    match change.kind {
-        ChangeKind::Added => match read_text_capped(&abs, name) {
-            Some(new_text) => diff_texts("", &new_text, MAX_DIFF_LINES),
-            None => FileDiff {
-                note: Some(missing_text_note(ChangeKind::Added)),
-                ..Default::default()
-            },
-        },
-        ChangeKind::Deleted => match baseline
-            .files
-            .get(&change.path)
-            .and_then(|f| f.text.as_deref())
-        {
-            Some(old_text) => diff_texts(old_text, "", MAX_DIFF_LINES),
-            None => FileDiff {
-                note: Some(missing_text_note(ChangeKind::Deleted)),
-                ..Default::default()
-            },
-        },
-        ChangeKind::Modified => {
-            let old_text = baseline
-                .files
-                .get(&change.path)
-                .and_then(|f| f.text.as_deref());
-            let new_text = read_text_capped(&abs, name);
-            match (old_text, new_text) {
-                (Some(old_text), Some(new_text)) => diff_texts(old_text, &new_text, MAX_DIFF_LINES),
-                _ => FileDiff {
-                    note: Some(missing_text_note(ChangeKind::Modified)),
-                    ..Default::default()
-                },
-            }
-        }
-    }
-}
-
 /// 计算任意文件相对任务基线的视图；文件未变时 `kind` 为 `None`。
 /// Computes the current view of any file relative to the task baseline; `kind` is `None` when unchanged.
 pub fn file_view(root: &Path, baseline: &Baseline, path: &str) -> DisplayDiff {
@@ -950,7 +928,7 @@ pub fn read_file_content(root: &Path, path: &str) -> FileContent {
     let mut out = FileContent {
         path: path.to_string(),
         language,
-        lines: Vec::new(),
+        lines: Arc::new(Vec::new()),
         total_lines: 0,
         note: None,
     };
@@ -965,7 +943,7 @@ pub fn read_file_content(root: &Path, path: &str) -> FileContent {
     let all_lines: Vec<&str> = text.split('\n').collect();
     out.total_lines = all_lines.len();
     let shown = &all_lines[..all_lines.len().min(MAX_CONTENT_LINES)];
-    out.lines = highlight::highlight(path, &shown.join("\n"));
+    out.lines = highlight::highlight_cached(path, &shown.join("\n"));
     if all_lines.len() > MAX_CONTENT_LINES {
         out.note = Some(format!(
             "文件较长，仅显示前 {} 行（共 {} 行）",
@@ -1020,7 +998,7 @@ pub fn refresh(root: &Path, baseline: &Baseline, selected: Option<&str>) -> Refr
                 let dels = base
                     .text
                     .as_deref()
-                    .map(|old| diff_texts(old, "", 0).dels)
+                    .map(|old| diff_counts(old, "").1)
                     .unwrap_or(0);
                 all.push(FileChange {
                     path: path.clone(),
@@ -1041,13 +1019,13 @@ pub fn refresh(root: &Path, baseline: &Baseline, selected: Option<&str>) -> Refr
                 match (&base.text, new_text) {
                     (Some(old_text), Some(new_text)) => {
                         if old_text != &new_text {
-                            let diff = diff_texts(old_text, &new_text, 0);
-                            if diff.adds > 0 || diff.dels > 0 {
+                            let (adds, dels) = diff_counts(old_text, &new_text);
+                            if adds > 0 || dels > 0 {
                                 all.push(FileChange {
                                     path: path.clone(),
                                     kind: ChangeKind::Modified,
-                                    adds: diff.adds,
-                                    dels: diff.dels,
+                                    adds,
+                                    dels,
                                 });
                             }
                         }
@@ -1071,10 +1049,7 @@ pub fn refresh(root: &Path, baseline: &Baseline, selected: Option<&str>) -> Refr
         let name = path.rsplit('/').next().unwrap_or(path);
         let (adds, dels) = if meta.size <= MAX_FILE_TEXT_BYTES as u64 {
             match read_text_capped(&abs, name) {
-                Some(new_text) => {
-                    let diff = diff_texts("", &new_text, 0);
-                    (diff.adds, 0)
-                }
+                Some(new_text) => (diff_counts("", &new_text).0, 0),
                 None => (0, 0),
             }
         } else {
@@ -1125,4 +1100,46 @@ pub fn refresh(root: &Path, baseline: &Baseline, selected: Option<&str>) -> Refr
     }
     out.changes = all;
     out
+}
+
+/// Maximum character length of a newly created workspace directory name.
+/// 新建工作空间目录名的最大字符数。
+pub const MAX_WORKSPACE_NAME_CHARS: usize = 80;
+
+/// 校验名称并在指定父目录下创建一个空的工作空间目录。
+/// Validates the name and creates an empty workspace directory under the given parent.
+pub fn create_workspace_dir(parent: &str, name: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("请填写新工作空间名称".to_string());
+    }
+    if name.chars().count() > MAX_WORKSPACE_NAME_CHARS {
+        return Err(format!("名称不能超过 {} 个字符", MAX_WORKSPACE_NAME_CHARS));
+    }
+    if name.starts_with('.') {
+        return Err("名称不能以点号开头（隐藏目录）".to_string());
+    }
+    if name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '\0')) {
+        return Err("名称不能包含路径分隔符或冒号".to_string());
+    }
+    let raw_parent = parent.trim();
+    if raw_parent.is_empty() {
+        return Err("请填写父目录".to_string());
+    }
+    let parent_path = config::expand_tilde(raw_parent)?;
+    if !parent_path.is_absolute() {
+        return Err("父目录必须是绝对路径（可用 ~/ 开头）".to_string());
+    }
+    if !parent_path.is_dir() {
+        return Err(format!(
+            "父目录不存在或不是文件夹：{}",
+            parent_path.display()
+        ));
+    }
+    let target = parent_path.join(name);
+    if target.exists() || fs::symlink_metadata(&target).is_ok() {
+        return Err(format!("目录已存在：{}", target.display()));
+    }
+    fs::create_dir(&target).map_err(|err| format!("创建工作空间目录失败：{}", err))?;
+    Ok(target)
 }

@@ -1,15 +1,33 @@
+mod agents_md;
+mod backup;
+mod budget;
+mod checkpoint;
+mod cli_models;
+mod cli_update;
 mod config;
+mod custom_cli;
+mod group_context;
+mod group_task;
 mod highlight;
 mod i18n;
 mod i18n_en;
 mod input;
+mod ipc;
+mod markdown;
 mod memory;
+mod menubar;
+mod multiline;
 mod project;
 mod report;
 mod runner;
+mod search;
 mod selftest;
 mod skills;
 mod stream;
+mod tasks;
+mod trigger;
+mod usage;
+mod webhook;
 
 /// 本地化格式化宏：按当前语言把中文模板翻译成英文（中文界面原样），再按顺序填入 `{}` 占位符参数。
 /// Localised formatting macro: translates the Chinese template for the active language (unchanged in Chinese), then fills `{}` placeholders with the arguments in order.
@@ -24,31 +42,31 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Background, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, Div, Entity,
-    FocusHandle, FontWeight, Image, ImageFormat, IntoElement, KeyBinding, KeyDownEvent, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, QuitMode, Render,
-    ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
-    UniformListScrollHandle, Window, WindowAppearance, WindowBounds, WindowOptions, actions, div,
-    img, linear_color_stop, linear_gradient, point, px, relative, rgb, size, uniform_list,
+    ActivationPolicy, AnyWindowHandle, App, Background, Bounds, BoxShadow, ClickEvent,
+    ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, Image, ImageFormat, IntoElement,
+    KeyBinding, KeyDownEvent, Menu, MenuItem, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathPromptOptions, QuitMode, Render, ScrollEvent, ScrollHandle,
+    ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions, UniformListScrollHandle,
+    Window, WindowAppearance, WindowBounds, WindowOptions, actions, div, img, linear_color_stop,
+    linear_gradient, point, px, relative, rgb, rgba, size, uniform_list,
 };
 use gpui_platform::application;
 
+use cli_update::{UpdateStatus, UpdateTarget};
 use config::{
     AVATAR_COLORS, BotConfig, BotsFile, CARTOON_AVATARS, CONFIG_VERSION, Group, HISTORIES_VERSION,
-    HistoriesFile, NotifyRule, Provider, StoredMessage, THINKING_VERSION, ThinkingFile,
-    normalize_avatar_style,
+    HistoriesFile, MeRole, NotifyRule, Provider, StoredMessage, normalize_avatar_style,
 };
-use input::{InputEvent, TextInput};
+use input::{InputEvent, PastedMedia, TextInput};
 use report::Date;
 use runner::{CliDetection, RunControl, RunEvent};
 use skills::Skill;
-use stream::{Activity, ActivityKind, ActivityStatus};
 
 /// 校验 `Cargo.toml` 版本号是否合法：必须为三段式且每段都在 `0`–`25` 内（满 `25` 进位），否则编译期直接报错。
 /// Validates the `Cargo.toml` version at compile time: three dot-separated segments, each within `0`–`25` (base-26 carry), failing the build otherwise.
@@ -88,8 +106,9 @@ const _: () = assert!(
     "Cargo.toml 版本号非法：每段必须在 0–25 之间（满 25 需向高位进位，例如 2.8.25 -> 2.9.0）"
 );
 
-// Two runtime palettes: a bright white/gray theme and the original warm
-// low-glare charcoal dark theme. Access colours through `pal()`.
+// Three runtime palettes: a warm sunrise colour-blind-friendly theme, a deep
+// teal-indigo aurora starfield, and a pearl-lilac prism rainbow theme.
+// Access colours through `pal()`.
 #[derive(Clone, Copy)]
 struct Palette {
     paper: u32,
@@ -114,6 +133,7 @@ struct Palette {
     danger_hover: u32,
     accent_hover: u32,
     accent_soft: u32,
+    accent_ink: u32,
     user_bubble: u32,
     user_text: u32,
     code_bg: u32,
@@ -123,111 +143,192 @@ struct Palette {
     ok_soft: u32,
     ok_line: u32,
     avatar_text: u32,
-    thought_ink: u32,
     toggle_off: u32,
     knob: u32,
     shadow: u32,
-    light: bool,
+    dawn: bool,
+    warp: bool,
+    rainbow: bool,
 }
 
-/// Light "bright" theme: airy paper canvas, pure white surfaces, deep emerald accents and a soft green-tinted shadow.
-const LIGHT_PALETTE: Palette = Palette {
-    paper: 0xF6F7F5,
-    surface: 0xFFFFFF,
-    sidebar: 0xEEF1EE,
-    soft: 0xE5EAE6,
-    ink: 0x141A17,
-    ink_hover: 0x2A332D,
-    muted: 0x5B655E,
-    faint: 0x8A938C,
-    line: 0xDCE1DC,
-    line_soft: 0xEAEFEB,
-    accent: 0x14805E,
-    accent_hover: 0x0F6B4F,
-    accent_soft: 0xE3F4ED,
-    amber: 0xC07A1E,
-    amber_ink: 0x8A5A1F,
-    amber_soft: 0xFDF3E3,
-    warn_line: 0xEDD7B4,
-    warn_ink: 0x6B5735,
-    danger: 0xCC4B3C,
-    danger_line: 0xF0C4BC,
-    danger_soft: 0xFDEDEA,
-    danger_hover: 0xDB5B4B,
-    user_bubble: 0xE1F4EC,
-    user_text: 0x143327,
-    code_bg: 0xF2F5F2,
-    code_text: 0x1E2A24,
-    disabled_bg: 0xE4E9E5,
-    brand_bg: 0xDCF1E7,
-    ok_soft: 0xE6F6EF,
-    ok_line: 0xA9DEC8,
+/// 黎明曙光主题（色盲友好）：暖象牙晨曦底与 Okabe-Ito 深蓝 / 焦橙状态色，
+/// 以蓝/橙而非红/绿区分状态，高对比、低眩光，纯静态无额外动画开销。
+/// Dawn theme (colour-vision-deficiency friendly): warm ivory sunrise canvas with
+/// Okabe-Ito deep blue / burnt orange state colours, zero animation.
+const DAWN_PALETTE: Palette = Palette {
+    paper: 0xFFF8EE,
+    surface: 0xFFFEFA,
+    sidebar: 0xF7EBD9,
+    soft: 0xF2E4D0,
+    ink: 0x1B2A3A,
+    ink_hover: 0x2E4358,
+    muted: 0x556777,
+    faint: 0x8593A0,
+    line: 0xE7D5BC,
+    line_soft: 0xF3E7D5,
+    accent: 0x0066A8,
+    accent_hover: 0x005189,
+    accent_soft: 0xDDEFFA,
+    accent_ink: 0xFFFFFF,
+    amber: 0xA85C00,
+    amber_ink: 0x7A4400,
+    amber_soft: 0xFFF0D6,
+    warn_line: 0xEAC484,
+    warn_ink: 0x6B4200,
+    danger: 0xC45600,
+    danger_line: 0xEBAE88,
+    danger_soft: 0xFFE7D4,
+    danger_hover: 0xD96100,
+    user_bubble: 0xD9EDF8,
+    user_text: 0x0B3B5E,
+    code_bg: 0xF9F1E3,
+    code_text: 0x1E2E3E,
+    disabled_bg: 0xEDE2D2,
+    brand_bg: 0xE0EFFA,
+    ok_soft: 0xDDEFFA,
+    ok_line: 0x88C0E8,
     avatar_text: 0xFFFFFF,
-    thought_ink: 0x3D4A42,
-    toggle_off: 0xC9D0CA,
+    toggle_off: 0xCED8DE,
     knob: 0xFFFFFF,
-    shadow: 0x1B3A2E,
-    light: true,
+    shadow: 0x5A4326,
+    dawn: true,
+    warp: false,
+    rainbow: false,
 };
 
-/// Default dark theme: graphite surfaces with fresh mint accents and a neutral black shadow.
-const DARK_PALETTE: Palette = Palette {
-    paper: 0x101312,
-    surface: 0x181D1B,
-    sidebar: 0x0C0F0E,
-    soft: 0x232B27,
-    ink: 0xF0F4F1,
+/// 星空跃迁主题：深青靛空底、极光青与星云紫层次与跃迁光轨，纯静态无额外动画开销。
+/// Starfield warp theme: deep teal-indigo canvas, aurora aqua nebula layers and violet warp trails.
+const WARP_PALETTE: Palette = Palette {
+    paper: 0x050C18,
+    surface: 0x0B1626,
+    sidebar: 0x040A15,
+    soft: 0x12293D,
+    ink: 0xE6F7F5,
     ink_hover: 0xFFFFFF,
-    muted: 0x9BA8A0,
-    faint: 0x74817A,
-    line: 0x2A332E,
-    line_soft: 0x1F2723,
-    accent: 0x5FD8AB,
-    accent_hover: 0x7CE5BD,
-    accent_soft: 0x17362B,
-    amber: 0xE3B26B,
-    amber_ink: 0xE8C38B,
-    amber_soft: 0x2B251B,
-    warn_line: 0x4C4232,
-    warn_ink: 0xD8CEBB,
-    danger: 0xF08A75,
-    danger_line: 0x5E3B34,
-    danger_soft: 0x33211D,
-    danger_hover: 0xFF9E8A,
-    user_bubble: 0x1F3B31,
-    user_text: 0xEAFAF2,
-    code_bg: 0x0B0E0D,
-    code_text: 0xE8DCC6,
-    disabled_bg: 0x2A322E,
-    brand_bg: 0x1C3A2F,
-    ok_soft: 0x14332A,
-    ok_line: 0x2C5B49,
+    muted: 0x9AB8C4,
+    faint: 0x678795,
+    line: 0x1E3A4D,
+    line_soft: 0x132738,
+    accent: 0x6CE3D8,
+    accent_hover: 0x9CF2E9,
+    accent_soft: 0x123C41,
+    accent_ink: 0x03191A,
+    amber: 0xF2BE73,
+    amber_ink: 0xFFD9A0,
+    amber_soft: 0x2E251D,
+    warn_line: 0x524332,
+    warn_ink: 0xE8D0AA,
+    danger: 0xFF8296,
+    danger_line: 0x5C2E3E,
+    danger_soft: 0x361C28,
+    danger_hover: 0xFFA3B2,
+    user_bubble: 0x15394A,
+    user_text: 0xDCF8F5,
+    code_bg: 0x040C15,
+    code_text: 0xC9E6E4,
+    disabled_bg: 0x172B3A,
+    brand_bg: 0x123244,
+    ok_soft: 0x123A3D,
+    ok_line: 0x246A6C,
     avatar_text: 0xFFFFFF,
-    thought_ink: 0xC2CDC6,
-    toggle_off: 0x3A443E,
-    knob: 0xF5F8F6,
-    shadow: 0x000000,
-    light: false,
+    toggle_off: 0x244050,
+    knob: 0xE6F7F5,
+    shadow: 0x01060C,
+    dawn: false,
+    warp: true,
+    rainbow: false,
 };
 
-static USE_LIGHT_THEME: AtomicBool = AtomicBool::new(true);
+/// 彩虹国度主题：珠光淡紫底、鸢尾紫强调与宝石七彩柔光带，纯静态无额外动画开销。
+/// Rainbow realm theme: pearl-lilac canvas, iris-violet accents and jewel-tone static rainbow ribbons.
+const RAINBOW_PALETTE: Palette = Palette {
+    paper: 0xF7F6FF,
+    surface: 0xFFFFFF,
+    sidebar: 0xF0EDFC,
+    soft: 0xE6E1F7,
+    ink: 0x1F1833,
+    ink_hover: 0x382A56,
+    muted: 0x5F5478,
+    faint: 0x8D82A4,
+    line: 0xDCD3F0,
+    line_soft: 0xECE6F8,
+    accent: 0x6A3FD6,
+    accent_hover: 0x8055EB,
+    accent_soft: 0xEFE8FF,
+    accent_ink: 0xFFFFFF,
+    amber: 0xB36A14,
+    amber_ink: 0x7E490A,
+    amber_soft: 0xFFF2DC,
+    warn_line: 0xEBC999,
+    warn_ink: 0x6E491B,
+    danger: 0xC93D70,
+    danger_line: 0xEFAEC6,
+    danger_soft: 0xFFE8F0,
+    danger_hover: 0xDC4F83,
+    user_bubble: 0xE9E0FF,
+    user_text: 0x2C1A56,
+    code_bg: 0xF5F2FE,
+    code_text: 0x2E2545,
+    disabled_bg: 0xE8E2F2,
+    brand_bg: 0xECE5FF,
+    ok_soft: 0xDCF6E9,
+    ok_line: 0x9CE0C3,
+    avatar_text: 0xFFFFFF,
+    toggle_off: 0xD2C9E6,
+    knob: 0xFFFFFF,
+    shadow: 0x3E256E,
+    dawn: false,
+    warp: false,
+    rainbow: true,
+};
+
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(2);
+
+fn theme_index(theme: config::Theme) -> u8 {
+    match theme {
+        config::Theme::Dawn => 0,
+        config::Theme::Warp => 1,
+        config::Theme::Rainbow => 2,
+    }
+}
+
+/// 返回当前生效的主题。
+/// Returns the active theme.
+fn current_theme() -> config::Theme {
+    match ACTIVE_THEME.load(Ordering::Relaxed) {
+        0 => config::Theme::Dawn,
+        1 => config::Theme::Warp,
+        _ => config::Theme::Rainbow,
+    }
+}
+
+/// 返回指定主题对应的调色板。
+/// Returns the palette for a given theme.
+fn palette_for(theme: config::Theme) -> &'static Palette {
+    match theme {
+        config::Theme::Dawn => &DAWN_PALETTE,
+        config::Theme::Warp => &WARP_PALETTE,
+        config::Theme::Rainbow => &RAINBOW_PALETTE,
+    }
+}
 
 /// 返回当前主题的调色板。
 /// Returns the palette for the active theme.
 fn pal() -> &'static Palette {
-    if USE_LIGHT_THEME.load(Ordering::Relaxed) {
-        &LIGHT_PALETTE
-    } else {
-        &DARK_PALETTE
-    }
+    palette_for(current_theme())
 }
 
 /// 切换全局主题并重绘窗口。
 /// Switches the active theme and repaints open windows.
 fn set_theme_global(theme: config::Theme) {
-    let light = theme == config::Theme::Light;
-    USE_LIGHT_THEME.store(light, Ordering::Relaxed);
-    input::set_light_theme(light);
+    ACTIVE_THEME.store(theme_index(theme), Ordering::Relaxed);
+    input::set_theme_colors(
+        pal().ink,
+        pal().faint,
+        pal().surface,
+        pal().line,
+        pal().accent,
+    );
 }
 
 /// 构建柔和的分层阴影（贴边细影 + 大范围环境影），用于卡片、浮层、气泡与输入区。
@@ -256,10 +357,10 @@ fn soft_shadow(alpha: f32, blur: f32, y: f32) -> Vec<BoxShadow> {
 /// 返回主题主色渐变背景（左上到右下），用于品牌标识与主按钮的现代质感。
 /// Returns the accent gradient background (top-left to bottom-right) for brand marks and primary buttons.
 fn accent_gradient() -> Background {
-    let (from, to) = if pal().light {
-        (0x22A67D, 0x0E6B50)
-    } else {
-        (0x7CE5BD, 0x35AE86)
+    let (from, to) = match current_theme() {
+        config::Theme::Dawn => (0x56B4E9, 0x0066A8),
+        config::Theme::Warp => (0x6CE3D8, 0x9B8CFF),
+        config::Theme::Rainbow => (0x6A3FD6, 0xEE5C7C),
     };
     linear_gradient(
         135.0,
@@ -268,21 +369,228 @@ fn accent_gradient() -> Background {
     )
 }
 
+/// 星云渐变背景：极光青蓝过渡到暗夜靛紫，仅用于静态装饰。
+/// Static nebula gradient: aurora teal fading into midnight violet-indigo.
+fn warp_nebula_gradient() -> Background {
+    linear_gradient(
+        135.0,
+        linear_color_stop(rgb(0x15465A), 0.0),
+        linear_color_stop(rgb(0x0A0E2A), 1.0),
+    )
+}
+
+/// 静态星点坐标（横向比例、纵向比例、边长、不透明度）。
+/// Fixed star coordinates (x ratio, y ratio, size, opacity).
+const WARP_STARS: [(f32, f32, f32, f32); 16] = [
+    (0.04, 0.16, 1.5, 0.62),
+    (0.11, 0.54, 2.5, 0.88),
+    (0.19, 0.28, 1.5, 0.55),
+    (0.27, 0.82, 2.0, 0.72),
+    (0.33, 0.11, 2.5, 0.9),
+    (0.41, 0.63, 1.5, 0.5),
+    (0.49, 0.37, 2.0, 0.82),
+    (0.56, 0.88, 1.5, 0.48),
+    (0.63, 0.21, 2.5, 0.86),
+    (0.71, 0.58, 1.5, 0.64),
+    (0.78, 0.32, 2.0, 0.78),
+    (0.85, 0.74, 2.5, 0.92),
+    (0.92, 0.14, 1.5, 0.58),
+    (0.15, 0.92, 2.0, 0.7),
+    (0.52, 0.72, 1.5, 0.52),
+    (0.88, 0.9, 2.0, 0.66),
+];
+
+/// 渲染静态星云底纹：星点与两条极光跃迁光轨，仅用固定坐标绘制，无定时器与常驻动画。
+/// Renders a static starfield with two aurora warp trails; no timers or ongoing animation.
+fn warp_starfield(id: &'static str) -> impl IntoElement {
+    let mut layer = div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .bg(warp_nebula_gradient())
+        .overflow_hidden();
+    for (index, &(x, y, size, alpha)) in WARP_STARS.iter().enumerate() {
+        let star_color = match index % 3 {
+            0 => 0xE6F7F5,
+            1 => 0x6CE3D8,
+            _ => 0xC9B8FF,
+        };
+        layer = layer.child(
+            div()
+                .absolute()
+                .left(relative(x))
+                .top(relative(y))
+                .size(px(size))
+                .rounded_full()
+                .bg(rgb(star_color).opacity(alpha)),
+        );
+    }
+    layer
+        .child(
+            div()
+                .absolute()
+                .top(relative(0.38))
+                .left(relative(0.03))
+                .w(relative(0.94))
+                .h(px(1.0))
+                .bg(rgb(0x6CE3D8).opacity(0.46)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(relative(0.68))
+                .left(relative(0.14))
+                .w(relative(0.76))
+                .h(px(1.0))
+                .bg(rgb(0xB79BFF).opacity(0.36)),
+        )
+}
+
+/// 黎明曙光静态晨光带色值：Okabe-Ito 色盲友好色板，按夜紫→天蓝→金黄→焦橙的日出顺序排列。
+/// Static dawn horizon stops from the colour-blind-friendly Okabe-Ito palette in sunrise order.
+const DAWN_STOPS: [u32; 6] = [0xCC79A7, 0x0072B2, 0x56B4E9, 0xF0E442, 0xE69F00, 0xD55E00];
+
+/// 渲染静态黎明晨光带：六段 Okabe-Ito 色块，无定时器与常驻动画。
+/// Renders a static dawn horizon ribbon with six Okabe-Ito colour bands; no timers or animation.
+fn dawn_horizon(id: &'static str) -> impl IntoElement {
+    let mut band = div()
+        .id(id)
+        .relative()
+        .flex()
+        .w_full()
+        .h_full()
+        .overflow_hidden();
+    for &color in &DAWN_STOPS {
+        band = band.child(div().flex_1().h_full().bg(rgb(color).opacity(0.9)));
+    }
+    band
+}
+
+/// 彩虹国度七色柔光带色值（玫红、橘、暖金、翡翠、天青、鸢尾、兰紫）。
+/// Static rainbow ribbon stops (rose, tangerine, sun, jade, sky, iris, orchid).
+const RAINBOW_STOPS: [u32; 7] = [
+    0xEE5C7C, 0xF59A50, 0xF0CE4E, 0x4EC99B, 0x49B6EB, 0x7368E8, 0xD975D6,
+];
+
+/// 渲染静态彩虹光带：七段宝石柔色与低透明度柔光斑，无定时器与常驻动画。
+/// Renders a static rainbow ribbon with jewel-tone colour bands and light blooms; no timers or ongoing animation.
+fn rainbow_ribbon(id: &'static str) -> impl IntoElement {
+    let mut band = div()
+        .id(id)
+        .relative()
+        .flex()
+        .w_full()
+        .h_full()
+        .overflow_hidden();
+    for &color in &RAINBOW_STOPS {
+        band = band.child(div().flex_1().h_full().bg(rgb(color).opacity(0.82)));
+    }
+    band.child(
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .size_full()
+            .bg(rgb(0xFFFFFF).opacity(0.14)),
+    )
+    .child(
+        div()
+            .absolute()
+            .left(relative(0.12))
+            .top(relative(0.2))
+            .size(px(24.0))
+            .rounded_full()
+            .bg(rgb(0xFFFFFF).opacity(0.36)),
+    )
+    .child(
+        div()
+            .absolute()
+            .left(relative(0.58))
+            .top(relative(0.3))
+            .size(px(20.0))
+            .rounded_full()
+            .bg(rgb(0xFFFFFF).opacity(0.28)),
+    )
+}
+
 /// 把主题应用到窗口外观（背景等）。
 /// Applies a theme to the open window appearance.
 fn apply_window_theme(theme: config::Theme, cx: &App) {
     set_theme_global(theme);
     cx.set_window_appearance(Some(match theme {
-        config::Theme::Light => WindowAppearance::Light,
-        config::Theme::Dark => WindowAppearance::Dark,
+        config::Theme::Dawn | config::Theme::Rainbow => WindowAppearance::Light,
+        config::Theme::Warp => WindowAppearance::Dark,
     }));
+}
+
+/// 按设置显示或隐藏 macOS Dock 图标。
+/// Shows or hides the macOS Dock icon according to the setting.
+fn apply_dock_policy(hide: bool, cx: &mut App) {
+    cx.set_activation_policy(if hide {
+        ActivationPolicy::Accessory
+    } else {
+        ActivationPolicy::Regular
+    });
+}
+
+/// 构建 macOS 顶部原生应用菜单，文案随当前语言变化。
+/// Builds the native macOS application menu, respecting the active UI language.
+fn app_menus(hide_dock_icon: bool) -> Vec<Menu> {
+    let dock_label = if hide_dock_icon {
+        i18n::t("显示 Dock 图标")
+    } else {
+        i18n::t("隐藏 Dock 图标")
+    };
+    vec![
+        Menu::new("IsMe").items([
+            MenuItem::action(dock_label, ToggleDockIcon),
+            MenuItem::separator(),
+            MenuItem::action(i18n::t("退出 IsMe"), QuitApp),
+        ]),
+        Menu::new(i18n::t("对话")).items([
+            MenuItem::action(i18n::t("打开对话"), OpenChatView),
+            MenuItem::action(i18n::t("打开工作台"), OpenStudio),
+            MenuItem::separator(),
+            MenuItem::action(i18n::t("全局搜索"), ToggleSearch),
+            MenuItem::action(i18n::t("导出对话"), ExportChat),
+            MenuItem::action(i18n::t("设置"), OpenSettings),
+        ]),
+    ]
+}
+
+/// 按菜单动作顺序生成状态栏下拉菜单文案。
+/// Builds status-bar menu labels in the order of `MENU_ACTIONS`.
+fn menubar_labels(hide_dock_icon: bool) -> Vec<String> {
+    menubar::MENU_ACTIONS
+        .iter()
+        .map(|action| {
+            let label = match action {
+                menubar::MenuAction::Chat => i18n::t("打开对话"),
+                menubar::MenuAction::Studio => i18n::t("打开工作台"),
+                menubar::MenuAction::Search => i18n::t("全局搜索"),
+                menubar::MenuAction::ExportChat => i18n::t("导出对话"),
+                menubar::MenuAction::Settings => i18n::t("设置"),
+                menubar::MenuAction::ToggleDockIcon => {
+                    if hide_dock_icon {
+                        i18n::t("显示 Dock 图标")
+                    } else {
+                        i18n::t("隐藏 Dock 图标")
+                    }
+                }
+                menubar::MenuAction::Quit => i18n::t("退出 IsMe"),
+            };
+            label.to_string()
+        })
+        .collect()
 }
 
 const DIRTY_STATUS: &str = "有未保存的修改，点击“保存配置”写入 bots.json。";
 const HISTORY_MAX_MESSAGES: usize = 30;
 const HISTORY_MAX_BYTES: usize = 1024 * 1024;
 
-// Project progress pane and thinking panel limits.
+// Project progress pane limits.
 const TREE_ROW_H: f32 = 22.0;
 const CONTENT_ROW_H: f32 = 18.0;
 const SIDEBAR_W: f32 = 236.0;
@@ -294,29 +602,80 @@ const TREE_MIN_W: f32 = 160.0;
 const TREE_MAX_W: f32 = 560.0;
 /// Hit area of the draggable divider between resizable panels.
 const RESIZE_HANDLE: f32 = 6.0;
-/// Right-hand column (thinking + dialog + CLI output) takes one third of the window.
+/// Right-hand column (dialog + CLI output) takes one third of the window.
 const CHAT_SIDE_FRACTION: f32 = 1.0 / 3.0;
 const CHAT_SIDE_MIN_W: f32 = 360.0;
 const CHAT_SIDE_MIN_FRACTION: f32 = 0.18;
 const CHAT_SIDE_MAX_FRACTION: f32 = 0.6;
-/// Thinking panel height as a fraction of the window; the dialog below fills the rest.
-const THINK_DEFAULT_FRACTION: f32 = 0.45;
-const THINK_MIN_FRACTION: f32 = 0.2;
-const THINK_MAX_FRACTION: f32 = 0.75;
-/// Thinking entries are kept in full until the user clears them explicitly.
 const WORKSPACE_POLL_MS: u64 = 700;
+/// 群聊机器人就绪/执行状态（w/r）与「我」执行队列的轮询间隔。
+/// Poll interval for group bot w/r status counts and "Me" execution queues.
+const GROUP_STATUS_POLL_MS: u64 = 200;
+/// 销毁前优化项目 AGENTS.md 的单次超时秒数，避免自动销毁被卡住。
+/// Timeout in seconds for the pre-retirement AGENTS.md refinement run.
+const AGENTS_MD_TIMEOUT_SECS: u64 = 300;
 
-actions!(isme, [QuitApp, SelectPrevBot, SelectNextBot]);
+actions!(
+    isme,
+    [
+        QuitApp,
+        SelectPrevBot,
+        SelectNextBot,
+        ExportChat,
+        OpenSettings,
+        ToggleSearch,
+        ToggleDockIcon,
+        OpenStudio,
+        OpenChatView
+    ]
+);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Chat,
+    GroupChat,
     Settings,
     Create,
-    Skills,
+    CreateGroup,
+    Studio,
     Global,
-    Memory,
+}
+
+/// 合并窗口内的五个标签：凝练精华、展示自我、任务队列、CLI 更新与思维沉淀。
+/// Tabs inside the combined studio window: skills, showcase, tasks, CLI updates and memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StudioTab {
+    Skills,
     Boss,
+    Tasks,
+    CliUpdates,
+    Memory,
+}
+
+impl StudioTab {
+    /// 标签的中文名称，用于界面与英文词典键。
+    /// Chinese label of the tab, used in UI and as the English dictionary key.
+    fn label(self) -> &'static str {
+        match self {
+            StudioTab::Skills => i18n::t("凝练精华"),
+            StudioTab::Boss => i18n::t("展示自我"),
+            StudioTab::Tasks => i18n::t("任务队列"),
+            StudioTab::CliUpdates => i18n::t("CLI 更新"),
+            StudioTab::Memory => i18n::t("思维沉淀"),
+        }
+    }
+
+    /// 标签按钮的稳定界面 ID。
+    /// Stable UI element ID of the tab button.
+    fn id(self) -> &'static str {
+        match self {
+            StudioTab::Skills => "studio-tab-skills",
+            StudioTab::Boss => "studio-tab-boss",
+            StudioTab::Tasks => "studio-tab-tasks",
+            StudioTab::CliUpdates => "studio-tab-cli-updates",
+            StudioTab::Memory => "studio-tab-memory",
+        }
+    }
 }
 
 impl View {
@@ -325,12 +684,12 @@ impl View {
     fn label(self) -> &'static str {
         match self {
             View::Chat => i18n::t("对话"),
+            View::GroupChat => i18n::t("群聊"),
             View::Settings => i18n::t("机器人设置"),
             View::Create => i18n::t("新建机器人"),
-            View::Skills => i18n::t("技能"),
+            View::CreateGroup => i18n::t("创建群聊"),
+            View::Studio => i18n::t("工作台"),
             View::Global => i18n::t("设置"),
-            View::Memory => i18n::t("思维沉淀"),
-            View::Boss => i18n::t("展示自我"),
         }
     }
 }
@@ -359,11 +718,13 @@ struct Message {
     detail: String,
     truncated: bool,
     log_truncated: bool,
+    /// Unix seconds: user message send time or bot reply time.
+    timestamp: Option<u64>,
 }
 
 impl Message {
-    /// 构造一条用户消息。
-    /// Builds a user message.
+    /// 构造一条用户消息（记录发送时间）。
+    /// Builds a user message with its send time.
     fn user(content: String) -> Self {
         Message {
             role: Role::User,
@@ -373,10 +734,11 @@ impl Message {
             detail: String::new(),
             truncated: false,
             log_truncated: false,
+            timestamp: Some(tasks::unix_now()),
         }
     }
 
-    /// 构造一条运行中的助手占位消息。
+    /// 构造一条运行中的助手占位消息（回复时间待完成写入）。
     /// Builds a placeholder assistant message in the running state.
     fn assistant_running() -> Self {
         Message {
@@ -387,11 +749,12 @@ impl Message {
             detail: i18n::t("运行中…").to_string(),
             truncated: false,
             log_truncated: false,
+            timestamp: None,
         }
     }
 
-    /// 构造一条已完成的助手消息（带耗时等详情）。
-    /// Builds a finished assistant message with detail text.
+    /// 构造一条已完成的助手消息（带耗时等详情与回复时间）。
+    /// Builds a finished assistant message with detail text and reply time.
     fn assistant_done(content: String, detail: &str) -> Self {
         Message {
             role: Role::Assistant,
@@ -401,7 +764,16 @@ impl Message {
             detail: detail.to_string(),
             truncated: false,
             log_truncated: false,
+            timestamp: Some(tasks::unix_now()),
         }
+    }
+
+    /// 返回本地可读的发送 / 回复时间（未记录时为空串）。
+    /// Returns the local send / reply time label, empty when unknown.
+    fn time_label(&self) -> String {
+        self.timestamp
+            .map(config::format_local_time)
+            .unwrap_or_default()
     }
 
     /// 估算消息占用的字节数（用于历史裁剪）。
@@ -432,6 +804,7 @@ impl Message {
             detail: self.detail.clone(),
             truncated: self.truncated,
             log_truncated: self.log_truncated,
+            timestamp: self.timestamp,
         }
     }
 
@@ -456,6 +829,7 @@ impl Message {
                     detail: i18n::t("已中断 · 上次运行未完成").to_string(),
                     truncated: stored.truncated,
                     log_truncated: stored.log_truncated,
+                    timestamp: stored.timestamp,
                 };
             }
             _ => RunStatus::Failed,
@@ -468,6 +842,7 @@ impl Message {
             detail: stored.detail,
             truncated: stored.truncated,
             log_truncated: stored.log_truncated,
+            timestamp: stored.timestamp,
         }
     }
 }
@@ -496,7 +871,7 @@ fn append_warning(target: &mut Option<String>, message: String) {
     match target {
         Some(existing) => {
             if !existing.contains(&message) {
-                existing.push_str("；");
+                existing.push('；');
                 existing.push_str(&message);
             }
         }
@@ -531,6 +906,21 @@ struct MemoryMergeJob {
 impl Drop for MemoryMergeJob {
     /// 记忆合并任务结束时杀死其子进程。
     /// Kills the memory-merge process when the job ends.
+    fn drop(&mut self) {
+        self.control.kill_now();
+    }
+}
+
+/// One in-flight "refine project AGENTS.md before bot retirement" job.
+struct AgentsMdJob {
+    seq: u64,
+    bot_id: String,
+    control: Arc<RunControl>,
+}
+
+impl Drop for AgentsMdJob {
+    /// 精炼任务结束时杀死其子进程，避免残留 CLI 进程。
+    /// Kills the refinement process when the job is dropped.
     fn drop(&mut self) {
         self.control.kill_now();
     }
@@ -627,6 +1017,16 @@ struct ActiveRun {
     started: Instant,
     /// Ids of notification rules already used along this chain (cycle guard).
     chain_used: Vec<String>,
+    /// Id of the persisted task backing this run, if any.
+    task_id: String,
+    /// Id of the pre-task checkpoint, if any.
+    checkpoint_id: String,
+    /// 本次运行解析到的真实 token 用量（若有）。
+    /// Real token usage parsed from this run's CLI output, if any.
+    usage: Option<usage::UsageSample>,
+    /// 实际发给 CLI 的任务文本，用于无真实 usage 时估算输入 token。
+    /// Effective prompt sent to the CLI, used to estimate input tokens when no real usage exists.
+    usage_prompt: String,
     /// Context snapshot for the 思维沉淀 record written when the run finishes.
     memory: MemoryRun,
 }
@@ -644,327 +1044,79 @@ impl Drop for ActiveRun {
 struct PreparingRun {
     /// Ids of notification rules already used along this chain (cycle guard).
     chain_used: Vec<String>,
+    /// Id of the persisted task backing this run, if any.
+    task_id: String,
     /// Context snapshot handed to the resulting [`ActiveRun`].
     memory: MemoryRun,
 }
 
+/// 单聊输入区的一个待发送附件（文件或图片）。
+/// One pending attachment (file or image) in the single-chat composer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChatAttachment {
+    path: PathBuf,
+    is_image: bool,
+    size: u64,
+}
+
+/// 单条消息最多可携带的附件数量。
+/// Maximum attachments carried by one chat message.
+const MAX_CHAT_ATTACHMENTS: usize = 10;
+
+/// 单个附件大小上限（64 MB）。
+/// Per-attachment size limit (64 MB).
+const MAX_CHAT_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 一次 CLI 运行提交的具名字段集合，避免长参数列表错位。
+/// Named fields describing one CLI run submission, avoiding positional mistakes.
+struct RunSubmission {
+    prompt: String,
+    speaker: String,
+    chain_used: Vec<String>,
+    memory_refs: Vec<String>,
+    task_id: Option<String>,
+    /// 群聊思维沉淀最近摘要（仅群任务注入）。
+    /// Bounded recent shared group context (injected for group tasks only).
+    group_context: String,
+}
+
+/// 后台快照与 CLI 启动完成后的提交结果。
+/// Outcome of the background workspace snapshot and CLI spawn.
+struct SubmitOutcome {
+    prompt: String,
+    speaker: String,
+    root: PathBuf,
+    remote_host: Option<String>,
+    snap: Option<checkpoint::Checkpoint>,
+    capture: project::Capture,
+    spawned: Result<(async_channel::Receiver<RunEvent>, Arc<RunControl>), String>,
+}
+
+/// 一次性 CLI 调用的标准输出与退出状态。
+/// Stdout and exit status of a one-shot CLI call.
+struct CliOutcome {
+    stdout: String,
+    outcome: Option<(Option<i32>, bool)>,
+}
+
+/// Skill 精炼结果的元信息。
+/// Metadata attached to a refined Skill.
+struct SkillRefine<'a> {
+    draft: skills::SkillDraft,
+    refined_by: &'a str,
+    suffix: &'a str,
+}
+
 /// A notification waiting for its target bot's run slot to become free.
+#[derive(Clone)]
 struct NotifyJob {
+    /// Id of the persisted task backing this notification.
+    task_id: String,
     target_bot_id: String,
     source_name: String,
     prompt: String,
     /// Rule ids used so far, including the edge that produced this job.
     chain_used: Vec<String>,
-}
-
-/// Kind of one thinking-panel entry.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ThinkKind {
-    /// Divider marking the start of one run.
-    Run,
-    Thought,
-    Tool,
-    Notice,
-    Error,
-}
-
-impl ThinkKind {
-    /// 返回思考条目类型的存储字符串。
-    /// Returns the stored string form of the kind.
-    fn as_str(self) -> &'static str {
-        match self {
-            ThinkKind::Run => "run",
-            ThinkKind::Thought => "thought",
-            ThinkKind::Tool => "tool",
-            ThinkKind::Notice => "notice",
-            ThinkKind::Error => "error",
-        }
-    }
-
-    /// 从存储字符串解析思考条目类型。
-    /// Parses a kind from its stored string, defaulting to text.
-    fn from_str(raw: &str) -> ThinkKind {
-        match raw {
-            "run" => ThinkKind::Run,
-            "tool" => ThinkKind::Tool,
-            "notice" => ThinkKind::Notice,
-            "error" => ThinkKind::Error,
-            _ => ThinkKind::Thought,
-        }
-    }
-}
-
-/// One line item in the thinking-process panel.
-#[derive(Clone)]
-struct ThinkEntry {
-    /// Upsert key for tool / notice / error entries; `None` for thought text.
-    id: Option<String>,
-    kind: ThinkKind,
-    title: String,
-    text: String,
-    status: Option<ActivityStatus>,
-}
-
-impl ThinkEntry {
-    /// 把思考条目转为持久化形式。
-    /// Converts the entry into its stored form.
-    fn to_stored(&self) -> config::StoredThinkEntry {
-        config::StoredThinkEntry {
-            id: self.id.clone(),
-            kind: self.kind.as_str().to_string(),
-            title: self.title.clone(),
-            text: self.text.clone(),
-            status: match self.status {
-                Some(ActivityStatus::Running) => "running",
-                Some(ActivityStatus::Done) => "done",
-                Some(ActivityStatus::Failed) => "failed",
-                None => "",
-            }
-            .to_string(),
-        }
-    }
-
-    /// 从持久化形式恢复思考条目。
-    /// Restores an entry from its stored form.
-    fn from_stored(stored: &config::StoredThinkEntry) -> Self {
-        ThinkEntry {
-            id: stored.id.clone(),
-            kind: ThinkKind::from_str(&stored.kind),
-            title: stored.title.clone(),
-            text: stored.text.clone(),
-            status: match stored.status.as_str() {
-                "running" => Some(ActivityStatus::Running),
-                "done" => Some(ActivityStatus::Done),
-                "failed" => Some(ActivityStatus::Failed),
-                _ => None,
-            },
-        }
-    }
-}
-
-/// 返回单条思考条目的纯文本（用于复制）。
-/// Plain-text form of one entry for the clipboard.
-fn think_entry_text(entry: &ThinkEntry) -> String {
-    match entry.kind {
-        ThinkKind::Run => {
-            if entry.title.is_empty() {
-                String::new()
-            } else {
-                format!("—— {} ——", entry.title)
-            }
-        }
-        ThinkKind::Thought => entry.text.clone(),
-        ThinkKind::Tool | ThinkKind::Notice | ThinkKind::Error => {
-            if entry.text.is_empty() {
-                entry.title.clone()
-            } else {
-                format!("{}\n{}", entry.title, entry.text)
-            }
-        }
-    }
-}
-
-/// 返回整段思考日志的纯文本（用于复制）。
-/// Plain-text form of the whole thinking log for the clipboard.
-fn thinking_export_text(entries: &[ThinkEntry]) -> String {
-    entries
-        .iter()
-        .map(think_entry_text)
-        .filter(|piece| !piece.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-/// Live reasoning / tool timeline of one bot, accumulated across runs until cleared.
-struct ThinkState {
-    entries: Vec<ThinkEntry>,
-    phase: String,
-    running: bool,
-    duration: Option<Duration>,
-    /// Whether new reasoning text continues the last thought entry.
-    open_thought: bool,
-}
-
-impl ThinkState {
-    /// 创建空的思考面板状态。
-    /// Creates an empty thinking-panel state.
-    fn new() -> Self {
-        ThinkState {
-            entries: Vec::new(),
-            phase: String::new(),
-            running: false,
-            duration: None,
-            open_thought: false,
-        }
-    }
-
-    /// 把思考状态转为持久化日志。
-    /// Converts the thinking state into its stored form.
-    fn to_stored(&self) -> config::StoredThinkLog {
-        config::StoredThinkLog {
-            entries: self.entries.iter().map(ThinkEntry::to_stored).collect(),
-            phase: self.phase.clone(),
-            duration_ms: self.duration.map(|d| d.as_millis() as u64),
-        }
-    }
-
-    /// 从持久化日志恢复思考状态。
-    /// Restores the thinking state from stored data.
-    fn from_stored(stored: &config::StoredThinkLog) -> Self {
-        ThinkState {
-            entries: stored.entries.iter().map(ThinkEntry::from_stored).collect(),
-            phase: stored.phase.clone(),
-            running: false,
-            duration: stored.duration_ms.map(Duration::from_millis),
-            open_thought: false,
-        }
-    }
-
-    /// 标记新一轮运行开始（保留此前记录）。
-    /// Marks the start of a new run, keeping all earlier records intact.
-    fn start_run(&mut self) {
-        self.open_thought = false;
-        self.phase = i18n::t("正在启动…").to_string();
-        self.running = true;
-        self.duration = None;
-        let seq = self
-            .entries
-            .iter()
-            .filter(|e| e.kind == ThinkKind::Run)
-            .count()
-            + 1;
-        self.entries.push(ThinkEntry {
-            id: None,
-            kind: ThinkKind::Run,
-            title: trf!("第 {} 次运行 · {}", seq, clock_hms()),
-            text: String::new(),
-            status: None,
-        });
-    }
-
-    /// 追加流式推理文本，延续当前思考块。
-    /// Appends streamed reasoning text, continuing the open thought block.
-    fn append_thought(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if self.open_thought {
-            if let Some(last) = self.entries.last_mut() {
-                if last.kind == ThinkKind::Thought && last.id.is_none() {
-                    last.text.push_str(text);
-                    return;
-                }
-            }
-        }
-        let raw = text.trim_start_matches('\n');
-        if raw.trim().is_empty() {
-            return;
-        }
-        self.entries.push(ThinkEntry {
-            id: None,
-            kind: ThinkKind::Thought,
-            title: i18n::t("思考").to_string(),
-            text: raw.to_string(),
-            status: None,
-        });
-        self.open_thought = true;
-    }
-
-    /// 结束当前思考块，使后续推理另起一块。
-    /// Closes the current thought block so the next reasoning text starts a new one.
-    fn close_thought(&mut self) {
-        self.open_thought = false;
-    }
-
-    /// 回退最近流式输出的思考字节（重试场景）。
-    /// Retracts the most recently streamed reasoning bytes after a retried attempt.
-    fn rollback_thought(&mut self, bytes: usize) {
-        let mut remaining = bytes;
-        while remaining > 0 {
-            let Some(last) = self.entries.last_mut() else {
-                break;
-            };
-            if last.kind != ThinkKind::Thought || last.id.is_some() {
-                break;
-            }
-            if last.text.len() <= remaining {
-                remaining -= last.text.len();
-                self.entries.pop();
-            } else {
-                let mut cut = last.text.len() - remaining;
-                while cut < last.text.len() && !last.text.is_char_boundary(cut) {
-                    cut += 1;
-                }
-                last.text.truncate(cut);
-                remaining = 0;
-            }
-        }
-    }
-
-    /// 按 id 插入或更新一条工具 / 提示活动。
-    /// Inserts or updates a tool / notice activity by id.
-    fn upsert_activity(&mut self, activity: Activity) {
-        let kind = match activity.kind {
-            ActivityKind::Tool => ThinkKind::Tool,
-            ActivityKind::Notice => ThinkKind::Notice,
-            ActivityKind::Error => ThinkKind::Error,
-        };
-        let text = activity.detail;
-        self.close_thought();
-        if let Some(existing) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.id.as_deref() == Some(activity.id.as_str()))
-        {
-            // Keep the concrete tool name when a bare "结果" update arrives.
-            if !(activity.title == "工具 · 结果" && existing.title != "工具 · 结果") {
-                existing.title = activity.title;
-            }
-            existing.text = text;
-            existing.status = Some(activity.status);
-            return;
-        }
-        self.entries.push(ThinkEntry {
-            id: Some(activity.id),
-            kind,
-            title: activity.title,
-            text,
-            status: Some(activity.status),
-        });
-    }
-
-    /// 结束本轮思考并记录耗时。
-    /// Closes the run and records its duration.
-    fn finish(&mut self, duration: Duration) {
-        self.running = false;
-        self.duration = Some(duration);
-        self.close_thought();
-    }
-
-    /// 本轮（最后一个分割条之后）是否产生了内容。
-    /// Whether the current run (entries after the last run divider) produced anything.
-    fn current_run_has_detail(&self) -> bool {
-        let count = self
-            .entries
-            .iter()
-            .rev()
-            .take_while(|entry| entry.kind != ThinkKind::Run)
-            .count();
-        count > 0
-    }
-
-    /// 追加一条运行失败原因的说明。
-    /// Adds an error entry explaining why the run failed without any output.
-    fn push_run_error(&mut self, text: String) {
-        self.close_thought();
-        self.entries.push(ThinkEntry {
-            id: None,
-            kind: ThinkKind::Error,
-            title: i18n::t("运行失败").to_string(),
-            text,
-            status: Some(ActivityStatus::Failed),
-        });
-    }
 }
 
 /// Project progress pane state for the selected bot's workspace.
@@ -990,18 +1142,121 @@ struct WorkspaceState {
     /// SSH host when the selected bot runs remotely; the project pane then
     /// shows a remote notice instead of scanning the local filesystem.
     remote: Option<String>,
-    /// True for Leader bots that only record group chat and never scan a workspace.
-    record_only: bool,
 }
 
-/// Cached Markdown contents of the selected Leader's `~/.isme/chat/<group>.md`.
+/// Cached Markdown contents of the open group's `~/.isme/chat/<group>.md`.
 struct GroupChatView {
-    bot: usize,
     group_id: String,
+    group_name: String,
     path: Option<PathBuf>,
     text: String,
+    /// 解析后的消息列表缓存，避免每次重绘都重新解析整份 Markdown。
+    messages: Vec<(String, String, String)>,
+    /// 记录文件指纹（修改时间纳秒 + 字节长度），供 200ms 轮询跳过未变化文件的读取。
+    stamp: Option<(u128, u64)>,
     truncated: bool,
     error: Option<String>,
+}
+
+/// 判定群聊视口离开底部的容差（像素）。
+/// Distance tolerance for treating the group transcript as pinned to the bottom.
+const GROUP_CHAT_BOTTOM_TOLERANCE: f32 = 2.0;
+
+/// 计算群聊视口距离底部的像素差（贴底时为 0）。
+/// Returns how far the group transcript viewport is above the bottom (0 when pinned).
+fn group_chat_gap_to_bottom(offset_y: f32, max_y: f32) -> f32 {
+    // 贴底时 offset_y == -max_y；向上滚动后 offset_y 变大，与最大偏移之差即离底像素。
+    (offset_y + max_y).max(0.0)
+}
+
+/// 判断展示自我报告预览区是否应吞下本次滚轮增量（`true` = 只滚预览，`false` = 放行给外层页面）。
+/// `before_y` 为本次滚动前的真实偏移（向下为负），`max_y` 为最大可滚动距离，`delta_y` 为本次增量（向下为负）。
+/// 预览还能朝该方向继续滚动时由预览独占；已到顶 / 到底（或内容不足一屏）时放行，
+/// 避免指针停在预览上时外层页面无法滚到底、预览底部一直贴着窗口下沿。
+/// 注意：GPUI 会把增量累加并 clamp 到滚动 offset 上，clamp 钉在边界后无法用 `offset-delta`
+/// 反推滚动前位置（会永远误判为「未到底」并吞掉全部滚轮），因此 `before_y` 必须取
+/// 上一事件记录的真实偏移，而不是从当前 offset 反推。
+/// Whether the 展示自我 report preview should consume this wheel delta instead of letting it bubble.
+/// `before_y` must be the true pre-event offset tracked from the previous event, NOT
+/// reconstructed from the (already clamped) offset — reconstruction would always look
+/// "not at the edge" once clamped, swallowing every wheel event forever.
+fn boss_preview_takes_wheel(before_y: f32, max_y: f32, delta_y: f32) -> bool {
+    const EDGE: f32 = 0.5;
+    let at_top = before_y >= -EDGE;
+    let at_bottom = before_y <= -max_y + EDGE;
+    (delta_y < 0.0 && !at_bottom) || (delta_y > 0.0 && !at_top)
+}
+
+/// 工作台各滚动页（无固定底栏）在内容末尾预留的底部留白（像素）。
+/// 滚到最底部时最后一张卡片与窗口下沿之间保留可见空隙，避免贴边。
+/// Bottom gap (in px) reserved at the end of scrollable studio pages without a pinned footer,
+/// so the last card keeps a visible gap above the window bottom edge when fully scrolled.
+const PAGE_SCROLL_BOTTOM_PAD: f32 = 64.0;
+
+/// 展示自我「报告历史与预览」模块底边与应用底边之间的固定留白（像素）。
+/// Fixed gap (in px) between the bottom of the 报告历史与预览 module and the window bottom.
+const BOSS_REPORTS_BOTTOM_GAP: f32 = PAGE_SCROLL_BOTTOM_PAD;
+
+/// 报告卡片与工作台页头 / 卡片头部的固定占用（不含底部留白）。
+/// Fixed chrome above the two report panes (studio header, card header, paddings), excluding the bottom gap.
+const BOSS_REPORTS_CHROME_H: f32 = 280.0;
+
+/// 高度预算的安全余量：吸收字体度量与边框圆整误差，保证双栏底边与模块底边之间始终有空隙。
+/// Safety slack absorbing font-metric / rounding differences so the module never touches the viewport edge.
+const BOSS_REPORTS_SAFETY_H: f32 = 12.0;
+
+/// 状态横幅出现时额外占用的高度（横幅本身 + 卡片间距）。
+/// Extra height taken by the optional status banner and its gap.
+const BOSS_REPORTS_STATUS_EXTRA_H: f32 = 52.0;
+
+/// 双栏高度的最小 / 最大值：保证小窗口仍可滚动阅读，大窗口不超出页面边界。
+/// Minimum / maximum pane height so small windows stay usable and large ones stay bounded.
+const BOSS_REPORTS_MIN_PANE_H: f32 = 220.0;
+const BOSS_REPORTS_MAX_PANE_H: f32 = 620.0;
+
+/// 根据窗口高度计算「报告历史与预览」双栏（报告列表 / 文件预览）的公共高度。
+/// 预算里同时扣除页面底部留白与安全余量：卡片顶边滚到滚动视口顶端时，
+/// 模块整张卡片 + 底部留白都能完整露在窗口内，模块底边不会与窗口底边重合。
+/// Shared height of the two report panes (list / preview) derived from the window height.
+/// The reserved budget includes the bottom gap and safety slack, so when the card top reaches the
+/// scroll viewport top the whole card plus the gap fit inside the window and never touch its edge.
+fn boss_preview_pane_height(viewport_h: f32, has_status: bool) -> f32 {
+    let reserved = BOSS_REPORTS_CHROME_H
+        + BOSS_REPORTS_BOTTOM_GAP
+        + BOSS_REPORTS_SAFETY_H
+        + if has_status {
+            BOSS_REPORTS_STATUS_EXTRA_H
+        } else {
+            0.0
+        };
+    (viewport_h - reserved).clamp(BOSS_REPORTS_MIN_PANE_H, BOSS_REPORTS_MAX_PANE_H)
+}
+
+/// 计算侧栏窄条与「未加入群聊」分组要显示的机器人下标：只保留未加入群聊的机器人，
+/// 群内机器人由各自的群聊入口代表，避免同一机器人同时出现在群聊和未分组两个区域。
+/// Returns bot indices shown in the collapsed rail and the "ungrouped" section:
+/// only bots without a group; grouped bots are represented by their group entry instead.
+fn rail_ungrouped_bots(bots: &[BotConfig]) -> Vec<usize> {
+    bots.iter()
+        .enumerate()
+        .filter(|(_, bot)| bot.group_id.is_empty())
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// 「已添加附件」提示的显示数量：仅在提示生效且当前挂载了附件时返回附件数，否则不提示。
+/// Display count for the attachment-added notice: returns the mounted attachment count only
+/// when the notice is active and attachments exist; otherwise the notice is hidden.
+fn attachment_notice_count(active: bool, mounted: usize) -> Option<usize> {
+    (active && mounted > 0).then_some(mounted)
+}
+
+/// 读取群聊记录文件的轻量指纹（修改时间纳秒 + 字节长度），用于轮询去重。
+/// Lightweight metadata stamp (mtime nanos + byte length) used to skip unchanged transcript reads.
+fn transcript_file_stamp(path: &Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((modified.as_nanos(), meta.len()))
 }
 
 /// Cached preview of one file opened in the 思维沉淀 browser.
@@ -1056,17 +1311,27 @@ struct GlobalFields {
     global_env: Entity<TextInput>,
     merge_lossless_prompt: Entity<TextInput>,
     merge_compact_prompt: Entity<TextInput>,
+    daily_budget_tokens: Entity<TextInput>,
+    input_price_per_million: Entity<TextInput>,
+    output_price_per_million: Entity<TextInput>,
+    daily_cost_budget: Entity<TextInput>,
+    bot_lifecycle_rounds: Entity<TextInput>,
 }
 
 impl GlobalFields {
     /// 返回设置表单的全部文本输入框。
     /// All text inputs in the global settings form.
-    fn all(&self) -> [&Entity<TextInput>; 4] {
+    fn all(&self) -> [&Entity<TextInput>; 9] {
         [
             &self.default_cwd,
             &self.global_env,
             &self.merge_lossless_prompt,
             &self.merge_compact_prompt,
+            &self.daily_budget_tokens,
+            &self.input_price_per_million,
+            &self.output_price_per_million,
+            &self.daily_cost_budget,
+            &self.bot_lifecycle_rounds,
         ]
     }
 }
@@ -1079,7 +1344,148 @@ fn new_global_fields(cx: &mut Context<LightAgent>) -> GlobalFields {
         global_env: make_input(cx, "KEY=VALUE; OTHER=...", ""),
         merge_lossless_prompt: make_input(cx, "可选：无损合并提示词；留空使用内置无损合并要求", ""),
         merge_compact_prompt: make_input(cx, "可选：压缩合并提示词；留空使用内置压缩合并要求", ""),
+        daily_budget_tokens: make_input(cx, "0", ""),
+        input_price_per_million: make_input(cx, "例如：3.0", ""),
+        output_price_per_million: make_input(cx, "例如：15.0", ""),
+        daily_cost_budget: make_input(cx, "0 表示不限制", ""),
+        bot_lifecycle_rounds: make_input(cx, "100", ""),
     }
+}
+
+/// 侧栏群聊条目框尺寸参数：紧凑 / 标准 / 宽松三档。
+/// Sidebar group box metrics for the compact / standard / relaxed presets.
+#[derive(Clone, Copy)]
+struct GroupBoxMetrics {
+    pad_x: f32,
+    pad_y: f32,
+    gap: f32,
+    font: f32,
+    action: f32,
+    action_font: f32,
+    chip_px: f32,
+    chip_py: f32,
+    chip_font: f32,
+}
+
+/// 返回指定群聊框大小代码对应的尺寸参数（未知值按标准处理）。
+/// Returns the sidebar group box metrics for a size code (unknown values fall back to standard).
+fn group_box_metrics(size: &str) -> GroupBoxMetrics {
+    match config::normalize_group_box_size(size).as_str() {
+        "compact" => GroupBoxMetrics {
+            pad_x: 5.0,
+            pad_y: 4.0,
+            gap: 5.0,
+            font: 10.5,
+            action: 18.0,
+            action_font: 11.0,
+            chip_px: 5.0,
+            chip_py: 1.0,
+            chip_font: 9.0,
+        },
+        "relaxed" => GroupBoxMetrics {
+            pad_x: 10.0,
+            pad_y: 10.0,
+            gap: 8.0,
+            font: 12.5,
+            action: 24.0,
+            action_font: 13.0,
+            chip_px: 8.0,
+            chip_py: 4.0,
+            chip_font: 10.5,
+        },
+        _ => GroupBoxMetrics {
+            pad_x: 6.0,
+            pad_y: 6.0,
+            gap: 6.0,
+            font: 11.5,
+            action: 20.0,
+            action_font: 12.0,
+            chip_px: 6.0,
+            chip_py: 2.0,
+            chip_font: 9.5,
+        },
+    }
+}
+
+/// 渲染设置页的群聊框大小选择行（紧凑 / 标准 / 宽松，立即生效并写入 ui.json）。
+/// Group box size picker shown on the Settings page (compact / standard / relaxed; applies immediately and saves to ui.json).
+fn group_box_size_options_row(active_size: &str, cx: &mut Context<LightAgent>) -> Div {
+    let active = config::normalize_group_box_size(active_size);
+    let mut row = div().flex().items_center().gap(px(10.0));
+    for (value, id, title, subtitle) in [
+        (
+            "compact",
+            "group-box-compact",
+            i18n::t("紧凑"),
+            i18n::t("群聊框更紧凑，侧栏可容纳更多群聊"),
+        ),
+        (
+            "standard",
+            "group-box-standard",
+            i18n::t("标准"),
+            i18n::t("默认群聊框大小"),
+        ),
+        (
+            "relaxed",
+            "group-box-relaxed",
+            i18n::t("宽松"),
+            i18n::t("群聊框更大，点击区域更舒适"),
+        ),
+    ] {
+        let selected = active == value;
+        let option_card = div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .flex_1()
+            .min_w_0()
+            .px(px(14.0))
+            .py(px(10.0))
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(if selected { pal().accent } else { pal().line }))
+            .bg(rgb(if selected {
+                pal().ok_soft
+            } else {
+                pal().surface
+            }))
+            .cursor_pointer()
+            .hover(|style| style.border_color(rgb(pal().accent)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                this.choose_group_box_size(value, cx)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if selected { pal().accent } else { pal().ink }))
+                            .child(title),
+                    )
+                    .when(selected, |card| {
+                        card.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(pal().accent))
+                                .child(i18n::t("当前使用")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .line_height(px(16.0))
+                    .text_color(rgb(pal().muted))
+                    .child(subtitle),
+            );
+        row = row.child(option_card);
+    }
+    row
 }
 
 /// 渲染设置页的主题选择行。
@@ -1088,21 +1494,27 @@ fn theme_options_row(active_theme: config::Theme, cx: &mut Context<LightAgent>) 
     let mut row = div().flex().items_center().gap(px(10.0));
     for (option, title, subtitle) in [
         (
-            config::Theme::Light,
-            i18n::t("光亮"),
-            i18n::t("白灰底色，适合白天与明亮环境"),
+            config::Theme::Dawn,
+            i18n::t("黎明曙光"),
+            i18n::t("色盲友好蓝橙配色，不依赖红绿区分状态，静态无动画开销"),
         ),
         (
-            config::Theme::Dark,
-            i18n::t("深色"),
-            i18n::t("低眩光暖炭色，适合夜间"),
+            config::Theme::Warp,
+            i18n::t("星空跃迁"),
+            i18n::t("深青极光与星云跃迁，静态无动画开销"),
+        ),
+        (
+            config::Theme::Rainbow,
+            i18n::t("彩虹国度"),
+            i18n::t("珠光淡紫与宝石七彩，静态无动画开销"),
         ),
     ] {
         let active = active_theme == option;
-        let option_card = div()
+        let mut option_card = div()
             .id(match option {
-                config::Theme::Light => "theme-light",
-                config::Theme::Dark => "theme-dark",
+                config::Theme::Dawn => "theme-dawn",
+                config::Theme::Warp => "theme-warp",
+                config::Theme::Rainbow => "theme-rainbow",
             })
             .flex()
             .flex_col()
@@ -1119,7 +1531,48 @@ fn theme_options_row(active_theme: config::Theme, cx: &mut Context<LightAgent>) 
             .hover(|style| style.border_color(rgb(pal().accent)))
             .on_click(
                 cx.listener(move |this, _: &ClickEvent, _window, cx| this.choose_theme(option, cx)),
-            )
+            );
+        if option == config::Theme::Dawn {
+            option_card = option_card.child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(34.0))
+                    .mb(px(4.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(0xCFDFEE))
+                    .overflow_hidden()
+                    .child(dawn_horizon("theme-dawn-preview")),
+            );
+        } else if option == config::Theme::Warp {
+            option_card = option_card.child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(34.0))
+                    .mb(px(4.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(0x3C4B85))
+                    .overflow_hidden()
+                    .child(warp_starfield("theme-warp-preview")),
+            );
+        } else if option == config::Theme::Rainbow {
+            option_card = option_card.child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(34.0))
+                    .mb(px(4.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(0xE3D9F0))
+                    .overflow_hidden()
+                    .child(rainbow_ribbon("theme-rainbow-preview")),
+            );
+        }
+        option_card = option_card
             .child(
                 div()
                     .flex()
@@ -1259,6 +1712,8 @@ struct SettingsFields {
     system_prompt: Entity<TextInput>,
     role: Entity<TextInput>,
     max_turns: Entity<TextInput>,
+    timeout_secs: Entity<TextInput>,
+    lifecycle_rounds: Entity<TextInput>,
     ssh_host: Entity<TextInput>,
     ssh_port: Entity<TextInput>,
     ssh_key: Entity<TextInput>,
@@ -1266,9 +1721,9 @@ struct SettingsFields {
 }
 
 impl SettingsFields {
-    /// 返回机器人设置表单的全部 15 个输入框。
+    /// 返回机器人设置表单的全部输入框。
     /// All text inputs in the bot settings form.
-    fn all(&self) -> [&Entity<TextInput>; 15] {
+    fn all(&self) -> [&Entity<TextInput>; 17] {
         [
             &self.name,
             &self.avatar,
@@ -1281,6 +1736,8 @@ impl SettingsFields {
             &self.system_prompt,
             &self.role,
             &self.max_turns,
+            &self.timeout_secs,
+            &self.lifecycle_rounds,
             &self.ssh_host,
             &self.ssh_port,
             &self.ssh_key,
@@ -1295,14 +1752,13 @@ enum ResizeTarget {
     Sidebar,
     Tree,
     ChatSide,
-    Thinking,
 }
 
 impl ResizeTarget {
-    /// 该分割条是否横向拖动调整宽度。
-    /// Whether this divider resizes width (the thinking divider resizes height).
+    /// 全部分割条均为横向拖动调整宽度。
+    /// Every divider resizes width.
     fn is_vertical(self) -> bool {
-        !matches!(self, ResizeTarget::Thinking)
+        true
     }
 
     /// 返回分割条用于持久化尺寸的 key。
@@ -1312,7 +1768,6 @@ impl ResizeTarget {
             ResizeTarget::Sidebar => "sidebar",
             ResizeTarget::Tree => "tree",
             ResizeTarget::ChatSide => "chat-side",
-            ResizeTarget::Thinking => "thinking",
         }
     }
 }
@@ -1322,7 +1777,6 @@ impl ResizeTarget {
 struct ResizeDrag {
     target: ResizeTarget,
     start_x: f32,
-    start_y: f32,
     start_value: f32,
 }
 
@@ -1336,6 +1790,44 @@ struct CliInstallJob {
     code: Option<i32>,
     error: Option<String>,
     output: String,
+}
+
+/// 一次 CLI 版本升级任务的运行状态（界面不展示命令与输出）。
+/// Running state of one CLI upgrade job (commands and output are not shown in the UI).
+#[derive(Clone)]
+struct CliUpdateJob {
+    provider: Provider,
+    running: bool,
+}
+
+/// 消耗弹窗的统计范围（全部合计或指定机器人）。
+/// 多行编辑弹窗的目标字段。
+/// Target field for the multi-line editor overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MultilineTarget {
+    /// 当前机器人草稿的追加系统提示词。
+    /// Current bot draft's appended system prompt.
+    BotSystemPrompt,
+    /// 无损合并的自定义提示词。
+    /// Custom prompt for lossless memory merging.
+    GlobalMergeLossless,
+    /// 压缩合并的自定义提示词。
+    /// Custom prompt for compact memory merging.
+    GlobalMergeCompact,
+    /// 定时任务表单的任务提示词。
+    /// Prompt for the new schedule form.
+    SchedulePrompt,
+}
+
+/// Scope of the usage pop-up (all CLI usage or one bot).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UsageScope {
+    /// 全部机器人合计。
+    /// Total across all bots.
+    All,
+    /// 单个机器人（按 bot.id 索引）。
+    /// Single bot (keyed by bot.id).
+    Bot(String),
 }
 
 struct LightAgent {
@@ -1355,11 +1847,12 @@ struct LightAgent {
     /// Per-bot transcript scroll handles keyed by bot id, so every bot's dialog
     /// keeps its own scroll position and no event can move another bot's view.
     transcript_scrolls: HashMap<String, ScrollHandle>,
-    /// Per-bot thinking-panel scroll handles keyed by bot id.
-    thinking_scrolls: HashMap<String, ScrollHandle>,
     /// Per-bot composer drafts keyed by bot id; the shared input widget only
     /// ever shows the selected bot's own text.
     composer_drafts: HashMap<String, String>,
+    /// 单聊输入区待发送的附件（文件 / 图片），按机器人 id 独立保存，发送成功后清空。
+    /// Pending single-chat attachments (files / images) per bot id, cleared after sending.
+    composer_attachments: HashMap<String, Vec<ChatAttachment>>,
     settings_scroll: ScrollHandle,
     draft: BotConfig,
     fields: SettingsFields,
@@ -1371,21 +1864,46 @@ struct LightAgent {
     /// Extra model identifiers read from the CLI's local config files (custom
     /// providers / locally configured models), refreshed when entering settings.
     model_options: Vec<String>,
+    /// Model identifiers dynamically reported by the configured CLI itself.
+    cli_models: Vec<String>,
+    /// Cache of dynamic CLI model probes keyed by provider + command + cwd.
+    cli_model_cache: HashMap<String, Vec<String>>,
+    /// Monotonic probe sequence; stale async results are discarded.
+    model_probe_seq: u64,
+    /// Probe key that the latest async request belongs to.
+    model_probe_key: String,
     settings_status: String,
     settings_error: bool,
     /// Bot index pending a two-step delete confirmation, if any.
     delete_armed: Option<usize>,
-    /// Named chat groups; each group owns one Leader bot and one Markdown file.
+    /// Named WeChat-style chat groups; each group has a Markdown transcript.
     groups: Vec<Group>,
+    /// One lightweight "Me" identity per group chat, with webhook settings.
+    me_roles: Vec<MeRole>,
+    /// Whether the "Me" settings modal is open on the group chat page.
+    me_role_settings_open: bool,
+    /// Display name input for the currently open group's "Me".
+    me_name_input: Entity<TextInput>,
+    /// Webhook URL input for the currently open group's "Me".
+    me_webhook_url_input: Entity<TextInput>,
     /// Group name input on the create page.
     group_name_input: Entity<TextInput>,
     /// Group id chosen for newly created CLI bots (`None` = ungrouped).
     create_group_target: Option<String>,
     /// Group id pending a two-step delete confirmation.
     group_delete_armed: Option<String>,
-    /// Rendered Markdown transcript of the currently selected Leader.
+    /// Rendered Markdown transcript of the currently open group chat.
     group_chat_view: Option<GroupChatView>,
     group_chat_scroll: ScrollHandle,
+    /// 群聊是否自动跟随最新消息（贴底）。用户拖动滚动条 / 上滚后置为 false 并显示回到底部箭头。
+    /// Whether the group transcript follows the latest message; paused when the user scrolls away.
+    group_chat_follow: bool,
+    /// 是否刚请求过程序化滚底，等待 GPUI 下一帧应用后清除，避免误判为用户滚动。
+    /// Set after a programmatic scroll-to-bottom request until the next layout applies it.
+    group_chat_scroll_pending: bool,
+    /// 刚刚复制过的群聊消息键（群聊 id | 时间 | 发言人 | 字数），用于把按钮文案切换为「已复制」。
+    /// Key of the last copied group message, used to show the "Copied" state on that bubble.
+    group_chat_copied: Option<String>,
     create_group_error: Option<String>,
     create_group_notice: Option<String>,
     /// Configured notification edges (multi-node self-dialogue), persisted in bots.json.
@@ -1394,10 +1912,57 @@ struct LightAgent {
     notify_draft: Vec<NotifyRule>,
     /// Template inputs aligned with `notify_draft`.
     notify_inputs: Vec<Entity<TextInput>>,
+    /// Trigger-condition keyword inputs aligned with `notify_draft`.
+    notify_trigger_inputs: Vec<Entity<TextInput>>,
     /// Stop-condition keyword inputs aligned with `notify_draft`.
     notify_stop_inputs: Vec<Entity<TextInput>>,
+    /// Whether the group management modal is open on the group chat page.
+    group_manage_open: bool,
+    /// Round threshold input inside the group management modal.
+    group_memory_rounds_input: Entity<TextInput>,
+    /// Interval (seconds) input inside the group management modal.
+    group_memory_secs_input: Entity<TextInput>,
+    group_manage_notice: Option<String>,
+    group_manage_error: Option<String>,
+    /// Per-bot, per-group memory read counters persisted in memory_reads.json.
+    memory_reads: group_context::MemoryReadStates,
+    /// Index of the notification rule whose target dropdown is expanded.
+    notify_target_menu: Option<usize>,
     /// Pending notification-triggered runs, dispatched one at a time when idle.
     notify_queue: VecDeque<NotifyJob>,
+    /// Persisted group-chat task pool: broadcast messages and @-mention jobs.
+    group_tasks: group_task::GroupTasksFile,
+    /// Per-"Me" persistent execution queues of unexecuted messages (max 1000 each).
+    me_queues: group_task::MeQueuesFile,
+    /// Queue item id awaiting a second click before deletion.
+    me_queue_delete_armed: Option<String>,
+    /// Cached 200ms poll of (ready "w", executing "r") bot counts per group.
+    group_status_counts: BTreeMap<String, (usize, usize)>,
+    /// Round-robin cursor used when idle group members claim a broadcast task.
+    group_claim_cursor: usize,
+    /// Persisted task queue shared by manual, notification, schedule and CLI tasks.
+    tasks: tasks::TasksFile,
+    /// Persisted prompt templates and cron/interval schedules.
+    schedules: trigger::SchedulesFile,
+    /// Form inputs for adding templates and schedules on the task queue page.
+    schedule_name_input: Entity<TextInput>,
+    schedule_cron_input: Entity<TextInput>,
+    schedule_prompt_input: Entity<TextInput>,
+    /// Draft bot index and template index for new schedules.
+    schedule_draft_bot: usize,
+    schedule_draft_template: usize,
+    /// Catch-up policy used for newly created schedules (`skip` / `once` / `all`).
+    schedule_draft_catch_up: String,
+    /// Pre-task workspace snapshots and rollback metadata.
+    checkpoints: checkpoint::CheckpointsFile,
+    /// Checkpoint id awaiting a second click before rollback.
+    checkpoint_armed: Option<String>,
+    /// Checkpoint id awaiting a second click before deletion.
+    checkpoint_delete_armed: Option<String>,
+    /// Receiver of local IPC requests from CLI subcommands.
+    ipc_rx: Option<async_channel::Receiver<ipc::IpcEnvelope>>,
+    /// Receiver of authenticated inbound webhook messages for "Me" identities.
+    inbound_rx: Option<async_channel::Receiver<webhook::InboundMessage>>,
     skills: Vec<Skill>,
     skills_scroll: ScrollHandle,
     skills_status: String,
@@ -1414,12 +1979,25 @@ struct LightAgent {
     /// 设置页语言卡片中当前选中的草稿语言代码（点击“保存语言”后写入 ui.json）。
     /// Draft language code selected in the Settings language card (written to ui.json by “Save language”).
     ui_lang_draft: String,
+    /// 侧栏群聊条目框大小：`compact` / `standard` / `relaxed`，保存在本机 ui.json。
+    /// Sidebar group box size (`compact` / `standard` / `relaxed`), persisted in ui.json.
+    group_box_size: String,
     /// 设置: global defaults (default project directory + global env vars).
     global: config::GlobalFile,
     global_fields: GlobalFields,
     global_scroll: ScrollHandle,
     global_status: String,
     global_error: bool,
+    /// 设置页「备份与迁移」的输入与选项。
+    /// Inputs and options for the backup and restore card on the Settings page.
+    backup_export_path: Entity<TextInput>,
+    backup_import_path: Entity<TextInput>,
+    backup_include_memory: bool,
+    backup_include_reports: bool,
+    backup_include_checkpoints: bool,
+    backup_status: String,
+    backup_error: bool,
+    backup_armed: bool,
     /// 设置「无损合并」草稿选中的 Skill id（保存设置时写入 global.json）。
     /// Draft skill ids for lossless merging on the Global Settings page.
     global_merge_lossless_skills: BTreeSet<String>,
@@ -1450,10 +2028,63 @@ struct LightAgent {
     /// 当前或最近一次 CLI 一键安装任务（仅内存，同时用于聊天页安装横幅与创建页反馈）。
     /// Current or most recent CLI one-click install job (memory only; shown in the chat install banner and create page).
     install_job: Option<CliInstallJob>,
+    /// 已配置机器人所用 CLI 的版本检查结果。
+    /// Latest-version check results for CLIs used by configured bots.
+    cli_updates: Vec<UpdateStatus>,
+    cli_update_checking: bool,
+    cli_update_checked_at: Option<u64>,
+    /// 当前或最近一次 CLI 版本升级任务（仅内存）。
+    /// Current or most recent CLI upgrade job (memory only).
+    cli_update_job: Option<CliUpdateJob>,
+    /// 按日持久化的 CLI token 消耗账本。
+    /// Persisted daily CLI token usage ledger.
+    usage: usage::UsageFile,
+    /// 短时间重复提交去重记录（仅内存）。
+    /// In-memory recent submissions used for duplicate suppression.
+    recent_submits: Vec<budget::RecentSubmit>,
+    /// 打开的消耗小弹窗及其统计范围（仅内存）。
+    /// Open usage pop-up and its scope (memory only).
+    usage_popover: Option<UsageScope>,
+    /// 全局搜索浮层状态。
+    /// Global search overlay state.
+    search_open: bool,
+    search_input: Entity<TextInput>,
+    search_hits: Vec<search::SearchHit>,
+    /// 多行提示词编辑弹窗状态。
+    /// Multi-line prompt editor overlay state.
+    multiline_editor: Option<Entity<multiline::MultiLineEditor>>,
+    multiline_target: Option<MultilineTarget>,
+    /// 缓存弹窗当前范围的 30 天方块数据，避免每次重绘重算与克隆。
+    /// Cached 30-day cells for the open pop-up scope, avoiding recomputation on every render.
+    usage_popover_cells: Vec<usage::DayCell>,
+    /// 消耗弹窗中当前选中的日期（YYYY-MM-DD）。
+    /// Currently selected day in the usage pop-up.
+    usage_selected_day: Option<String>,
     composer_error: Option<String>,
     composer_notice: Option<String>,
+    /// 「已添加附件」提示开关：显示数量按当前挂载附件数实时统计，挂载数为 0 时不提示。
+    /// Whether the attachment-added notice is active; its count follows the mounted
+    /// attachments live and hides when none are left.
+    composer_attachment_notice: bool,
+    /// 最近一次成功导出的对话文件路径，用于直接打开导出路径。
+    /// Path of the most recently exported chat file, used to open the export location.
+    last_export_path: Option<PathBuf>,
     /// Bot index whose "generate a Skill before clearing?" choice card is open.
     clear_choice: Option<usize>,
+    /// 已满 100 轮、等待销毁前优化 AGENTS.md 的机器人 id 队列（按触发顺序）。
+    /// Ids of bots that reached the lifecycle round limit and await AGENTS.md refinement.
+    retiring_bot_ids: VecDeque<String>,
+    /// 正在执行的销毁前 AGENTS.md 精炼任务（仅内存）。
+    /// In-flight pre-retirement AGENTS.md refinement job (memory only).
+    agents_md_job: Option<AgentsMdJob>,
+    agents_md_seq: u64,
+    /// 最近一次自动销毁 / AGENTS.md 精炼结果提示。
+    /// Notice describing the latest automatic retirement / AGENTS.md refinement.
+    lifecycle_notice: Option<String>,
+    lifecycle_error: bool,
+    /// 主窗口句柄，供后台生命周期任务在完成后回到窗口上下文清理机器人。
+    /// Main window handle used by background lifecycle jobs to retire bots in window context.
+    window_handle: AnyWindowHandle,
     /// 思维沉淀 browser state: open folder (`""` = memory root) and its entries.
     memory_dir: String,
     memory_entries: Vec<memory::Entry>,
@@ -1491,6 +2122,15 @@ struct LightAgent {
     boss_run_seq: u64,
     boss_reports: Vec<String>,
     boss_preview: Option<(String, String)>,
+    /// 展示自我报告预览区的独立滚动位置。
+    /// Independent scroll position of the 展示自我 report preview box.
+    boss_preview_scroll: ScrollHandle,
+    /// 预览滚动句柄上一事件后的真实纵向偏移：GPUI 会把增量累加并 clamp 到 offset，
+    /// 无法用 offset-delta 反推滚动前位置，边界放行判断改用这里记录的真实值。
+    /// Last true vertical offset of the preview scroll handle after the previous event:
+    /// GPUI clamps the offset, so edge chaining must use the tracked value instead of
+    /// reconstructing it from `offset - delta`.
+    boss_preview_last_offset_y: f32,
     /// 待确认删除的报告文件名（两步确认：首次点击待确认，再次点击执行删除）。
     /// Report file name awaiting delete confirmation (two-step confirmation).
     boss_report_delete_armed: Option<String>,
@@ -1505,6 +2145,13 @@ struct LightAgent {
     boss_checked: BTreeSet<String>,
     boss_scroll: ScrollHandle,
     boss_candidates_scroll: ScrollHandle,
+    /// 报告历史列表栏的独立滚动句柄（双栏布局的左栏）。
+    /// Independent scroll handle of the report list pane (left column of the two-pane layout).
+    boss_report_list_scroll: ScrollHandle,
+    /// 报告列表滚动句柄上一事件后的真实纵向偏移（边界放行判断依据，同预览区）。
+    /// Last true vertical offset of the report list scroll handle (same edge-chaining
+    /// tracking as the preview box).
+    boss_report_list_last_offset_y: f32,
     /// 思维沉淀文件列表是否展开（下拉框展开态）。
     /// Whether the candidate memory list dropdown is expanded.
     boss_files_open: bool,
@@ -1518,13 +2165,16 @@ struct LightAgent {
     /// 当前展开的日期筛选下拉菜单。
     /// Which date-filter dropdown menu is currently open.
     boss_filter_menu: Option<BossFilterMenu>,
+    /// 合并窗口当前标签（仅当前会话内存态，返回对话后保留）。
+    /// Active tab of the combined studio window (memory only, preserved on return to chat).
+    studio_tab: StudioTab,
     sidebar_collapsed: bool,
-    /// Thinking-process logs keyed by bot id; kept until cleared by the user.
-    thinking: BTreeMap<String, ThinkState>,
-    /// Which copy button last succeeded: `"all"` or an entry index.
-    thinking_copied: Option<String>,
     /// `(bot index, message index)` of the last user message copied to clipboard.
     user_copied: Option<(usize, usize)>,
+    /// `(bot index, message index)` of the last assistant reply copied to clipboard.
+    assistant_copied: Option<(usize, usize)>,
+    /// `(bot index, message index)` of the last assistant stderr / error log copied to clipboard.
+    assistant_log_copied: Option<(usize, usize)>,
     workspace: WorkspaceState,
     workspace_generation: u64,
     workspace_inflight: Option<u64>,
@@ -1537,6 +2187,14 @@ struct LightAgent {
     /// Manually chosen workspace directory `(bot_index, dir)` for the current
     /// session; overrides the bot's configured cwd without touching bots.json.
     workspace_override: Option<(usize, PathBuf)>,
+    /// Whether the inline "new workspace" form is expanded in the project pane.
+    workspace_create_open: bool,
+    /// Parent directory input for the inline new workspace form.
+    workspace_parent_input: Entity<TextInput>,
+    /// Directory name input for the inline new workspace form.
+    workspace_name_input: Entity<TextInput>,
+    /// Validation / creation error shown inside the new workspace form.
+    workspace_create_error: Option<String>,
     /// Last tree row click, used to detect double-clicks even when GPUI resets
     /// the native click count after a single-click re-render.
     last_tree_click: Option<(String, Instant)>,
@@ -1546,8 +2204,6 @@ struct LightAgent {
     tree_w: f32,
     /// Right-hand column width as a fraction of the window (draggable).
     chat_side_frac: f32,
-    /// Thinking panel height as a fraction of the window (draggable).
-    think_frac: f32,
     /// Divider currently being dragged, if any.
     resize_drag: Option<ResizeDrag>,
     _subs: Vec<Subscription>,
@@ -1576,6 +2232,8 @@ fn new_settings_fields(cx: &mut Context<LightAgent>) -> SettingsFields {
         system_prompt: make_input(cx, "例如：请始终用中文回答", ""),
         role: make_input(cx, "例如：资深前端工程师 / 严谨的代码审查员", ""),
         max_turns: make_input(cx, "1–1000", ""),
+        timeout_secs: make_input(cx, "0 表示不限制；例如 600", ""),
+        lifecycle_rounds: make_input(cx, "留空跟随全局设置；0 表示不自动销毁", ""),
         ssh_host: make_input(cx, "user@host 或 ~/.ssh/config 别名", ""),
         ssh_port: make_input(cx, "22", ""),
         ssh_key: make_input(cx, "例如：~/.ssh/id_ed25519", ""),
@@ -1595,6 +2253,52 @@ fn defer_focus(handle: FocusHandle, window: &mut Window, cx: &mut Context<LightA
 /// Reads the current text of an input entity.
 fn read_field(input: &Entity<TextInput>, cx: &App) -> String {
     input.read(cx).text().trim().to_string()
+}
+
+/// 读取一个非负整数设置字段；空字符串按 0（不限制）处理。
+/// Reads a non-negative integer setting; blank means 0 (unlimited).
+fn read_u64_field(input: &Entity<TextInput>, cx: &App, label: &str) -> Result<u64, String> {
+    let text = read_field(input, cx);
+    if text.is_empty() {
+        return Ok(0);
+    }
+    text.parse::<u64>()
+        .map_err(|_| trf!("{} 必须是不小于 0 的整数（0 表示不限制）。", label))
+}
+
+/// 读取自动销毁轮数设置；空字符串按 0（不自动销毁）处理，并限制上限。
+/// Reads the lifecycle round limit; blank means 0 (disabled) and the value is capped.
+fn read_lifecycle_rounds_field(input: &Entity<TextInput>, cx: &App) -> Result<u32, String> {
+    let text = read_field(input, cx);
+    if text.is_empty() {
+        return Ok(0);
+    }
+    text.parse::<u32>()
+        .map(|rounds| rounds.min(config::MAX_BOT_LIFECYCLE_ROUNDS))
+        .map_err(|_| i18n::t("自动销毁轮数必须是不小于 0 的整数（0 表示不自动销毁）。").to_string())
+}
+
+/// 读取一个非负小数设置字段；空字符串按 0（不启用）处理。
+/// Reads a non-negative decimal setting; blank means 0 (disabled).
+fn read_f64_field(input: &Entity<TextInput>, cx: &App, label: &str) -> Result<f64, String> {
+    let text = read_field(input, cx);
+    if text.is_empty() {
+        return Ok(0.0);
+    }
+    match text.parse::<f64>() {
+        Ok(value) if value.is_finite() && value >= 0.0 => Ok(value.min(1_000_000.0)),
+        _ => Err(trf!("{} 必须是不小于 0 的数字。", label)),
+    }
+}
+
+/// 格式化费用设置字段：0 显示为空，非 0 去掉多余的尾随零。
+/// Formats a price setting field: blank for zero, otherwise trims trailing zeros.
+fn format_price_field(value: f64) -> String {
+    if value <= 0.0 || !value.is_finite() {
+        return String::new();
+    }
+    let text = format!("{value:.4}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// 把一段用户输入压成单行摘要（最多 80 个字符），用于行为日志避免换行与超长内容。
@@ -1668,7 +2372,7 @@ impl LightAgent {
             MouseButton::Middle => "中键",
             _ => "其他",
         };
-        self.user_action(&format!(
+        self.user_action(format!(
             "鼠标按下 按钮={button} 位置=({:.0},{:.0}) 次数={} 修饰={}",
             f32::from(event.position.x),
             f32::from(event.position.y),
@@ -1686,7 +2390,7 @@ impl LightAgent {
         _cx: &mut Context<Self>,
     ) {
         let mods = modifiers_label(&event.keystroke.modifiers);
-        self.user_action(&format!(
+        self.user_action(format!(
             "按键 {}（修饰={mods} 长按={}）",
             event.keystroke.key,
             if event.is_held { "是" } else { "否" }
@@ -1705,6 +2409,7 @@ impl LightAgent {
         let ui_lang = ui_prefs.lang;
         let ui_lang_saved = ui_lang.clone();
         let ui_lang_draft = ui_lang.clone();
+        let group_box_size = ui_prefs.group_box_size;
         i18n::set_language(&ui_lang);
         let (file, mut config_warning) = match &dir {
             Ok(dir) => {
@@ -1723,6 +2428,7 @@ impl LightAgent {
         let file = config::normalize(file);
         let bots = file.bots;
         let groups = file.groups;
+        let me_roles = file.me_roles;
         let notify_rules = file.notify_rules;
         let selected = file.selected.min(bots.len().saturating_sub(1));
         let statuses: Vec<CliDetection> = bots.iter().map(runner::detect_bot).collect();
@@ -1733,7 +2439,6 @@ impl LightAgent {
 
         let mut histories: Vec<Vec<Message>> = vec![Vec::new(); bots.len()];
         let mut skills: Vec<Skill> = Vec::new();
-        let mut thinking: BTreeMap<String, ThinkState> = BTreeMap::new();
         if let Ok(dir) = &dir {
             match config::load_histories(dir) {
                 Ok(stored) => {
@@ -1757,37 +2462,58 @@ impl LightAgent {
                 }
                 Err(err) => append_warning(&mut config_warning, trf!("读取 Skill 失败：{}", err)),
             }
-            match config::load_thinking(dir) {
-                Ok(stored) => {
-                    for bot in &bots {
-                        if let Some(log) = stored.bots.get(&bot.id) {
-                            let state = ThinkState::from_stored(log);
-                            if !state.entries.is_empty() || !state.phase.is_empty() {
-                                thinking.insert(bot.id.clone(), state);
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    append_warning(&mut config_warning, trf!("读取思考记录失败：{}", err));
-                }
-            }
         }
 
         let prompt_input = make_input(cx, "输入任务，交给当前机器人执行；Enter 发送", "");
         let weak = cx.weak_entity();
+        let weak_paste = weak.clone();
         prompt_input.update(cx, |input, _| {
             input.set_on_enter(Rc::new(move |window, cx| {
                 let _ = weak.update(cx, |this, cx| this.submit_prompt(window, cx));
             }));
+            input.set_on_paste(Rc::new(move |media, window, cx| {
+                let _ =
+                    weak_paste.update(cx, |this, cx| this.handle_composer_paste(media, window, cx));
+            }));
         });
 
-        let group_name_input = make_input(cx, "输入唯一的分组名称，例如：研发组", "");
+        let group_name_input = make_input(cx, "输入唯一的群聊名称，例如：研发组", "");
         let boss_report_name_input =
             make_input(cx, "报告名称（留空用日期范围），例如：年度复盘", "");
+        let schedule_name_input = make_input(cx, "模板或定时任务名称", "");
+        let schedule_cron_input = make_input(cx, "定时表达式，例如 0 9 * * * 或 every:60", "");
+        let schedule_prompt_input =
+            make_input(cx, "任务提示词（支持 {date} {yesterday} {time} {bot}）", "");
+        let workspace_parent_input = make_input(cx, "父目录（支持 ~/，需已存在）", "");
+        let workspace_name_input = make_input(cx, "新工作空间名称", "");
         let fields = new_settings_fields(cx);
         let global_fields = new_global_fields(cx);
+        let search_input = make_input(cx, "搜索对话、群聊、凝练精华、任务与思维沉淀…", "");
+        let me_name_input = make_input(cx, "我的显示名（默认「我」）", "");
+        let me_webhook_url_input = make_input(cx, "https://example.com/webhook（留空不发送）", "");
+        let group_memory_rounds_input =
+            make_input(cx, "单机器人累计多少轮对话读取一次，默认 15", "");
+        let group_memory_secs_input =
+            make_input(cx, "距上次读取多少秒后再次读取，默认 3600（1 小时）", "");
         let mut subs: Vec<Subscription> = Vec::new();
+        for input in [
+            &me_name_input,
+            &me_webhook_url_input,
+            &group_memory_rounds_input,
+            &group_memory_secs_input,
+        ] {
+            subs.push(cx.subscribe(
+                input,
+                |_this, _entity: Entity<TextInput>, _event: &InputEvent, cx| cx.notify(),
+            ));
+        }
+        subs.push(cx.subscribe(
+            &search_input,
+            |this, _entity: Entity<TextInput>, _event: &InputEvent, cx| {
+                this.refresh_search_hits_with_cx(cx);
+                cx.notify();
+            },
+        ));
         subs.push(cx.subscribe(
             &group_name_input,
             |_this, _entity: Entity<TextInput>, _event: &InputEvent, cx| cx.notify(),
@@ -1796,13 +2522,31 @@ impl LightAgent {
             &boss_report_name_input,
             |_this, _entity: Entity<TextInput>, _event: &InputEvent, cx| cx.notify(),
         ));
+        for input in [
+            &schedule_name_input,
+            &schedule_cron_input,
+            &schedule_prompt_input,
+            &workspace_parent_input,
+            &workspace_name_input,
+        ] {
+            subs.push(cx.subscribe(
+                input,
+                |_this, _entity: Entity<TextInput>, _event: &InputEvent, cx| cx.notify(),
+            ));
+        }
         subs.push(cx.subscribe(
             &prompt_input,
             |_this, _entity: Entity<TextInput>, _event: &InputEvent, cx| cx.notify(),
         ));
 
-        let mut handles: Vec<FocusHandle> = Vec::new();
-        handles.push(prompt_input.read(cx).focus_handle());
+        let mut handles: Vec<FocusHandle> = vec![
+            prompt_input.read(cx).focus_handle(),
+            schedule_name_input.read(cx).focus_handle(),
+            schedule_cron_input.read(cx).focus_handle(),
+            schedule_prompt_input.read(cx).focus_handle(),
+            workspace_parent_input.read(cx).focus_handle(),
+            workspace_name_input.read(cx).focus_handle(),
+        ];
         for input in fields.all() {
             handles.push(input.read(cx).focus_handle());
         }
@@ -1838,6 +2582,87 @@ impl LightAgent {
             .as_ref()
             .map(|dir| config::load_boss(dir))
             .unwrap_or_default();
+        let mut tasks = dir
+            .as_ref()
+            .map(|dir| tasks::load_tasks(dir))
+            .unwrap_or_default();
+        let mut group_tasks = dir
+            .as_ref()
+            .map(|dir| group_task::load(dir))
+            .unwrap_or_default();
+        let me_queues = dir
+            .as_ref()
+            .map(|dir| group_task::load_me_queues(dir))
+            .unwrap_or_default();
+        let memory_reads = dir
+            .as_ref()
+            .map(|dir| group_context::load_memory_reads(dir))
+            .unwrap_or_default();
+        for job in &mut group_tasks.tasks {
+            if job.status != group_task::GroupTaskStatus::Claimed {
+                continue;
+            }
+            let still_active = !job.linked_task_id.is_empty()
+                && tasks.tasks.iter().any(|item| {
+                    item.id == job.linked_task_id
+                        && matches!(
+                            item.status,
+                            tasks::TaskStatus::Queued | tasks::TaskStatus::Running
+                        )
+                });
+            if still_active {
+                continue;
+            }
+            if !job.linked_task_id.is_empty() {
+                tasks::finish_by_id(
+                    &mut tasks,
+                    &job.linked_task_id,
+                    tasks::TaskStatus::Cancelled,
+                    "应用重启后重新派发群任务",
+                );
+            }
+            job.status = group_task::GroupTaskStatus::Queued;
+            job.claimed_bot_id.clear();
+            job.claimed_bot_name.clear();
+            job.linked_task_id.clear();
+            job.claimed_at = None;
+        }
+        let mut schedules = dir
+            .as_ref()
+            .map(|dir| trigger::load_schedules(dir))
+            .unwrap_or_default();
+        let checkpoints = dir
+            .as_ref()
+            .map(|dir| checkpoint::load_checkpoints(dir))
+            .unwrap_or_default();
+        let now_secs = tasks::unix_now();
+        for schedule in &mut schedules.schedules {
+            if schedule.last_fired == 0 {
+                trigger::arm_schedule(schedule, now_secs);
+            }
+        }
+        if let Ok(dir) = &dir
+            && let Err(err) = trigger::save_schedules(dir, &schedules)
+        {
+            append_warning(&mut config_warning, trf!("保存定时任务失败：{}", err));
+        }
+        // Restore queued notification edges from tasks.json so a notification
+        // chain survives an app restart instead of being silently dropped.
+        let notify_queue: VecDeque<NotifyJob> = tasks::pending_notify_jobs(&tasks)
+            .into_iter()
+            .map(|job| NotifyJob {
+                task_id: job.task_id,
+                target_bot_id: job.target_bot_id,
+                source_name: job.source_name,
+                prompt: job.prompt,
+                chain_used: job.chain_used,
+            })
+            .collect();
+        if let Ok(dir) = &dir
+            && let Err(err) = tasks::save_tasks(dir, &tasks)
+        {
+            append_warning(&mut config_warning, trf!("保存任务队列失败：{}", err));
+        }
         set_theme_global(theme);
         let chat_skill_off = vec![BTreeSet::new(); bots.len()];
         // One independent scroll handle per bot: the pending `scroll_to_bottom`
@@ -1851,14 +2676,23 @@ impl LightAgent {
                 (bot.id.clone(), handle)
             })
             .collect();
-        let thinking_scrolls: HashMap<String, ScrollHandle> = bots
-            .iter()
-            .map(|bot| {
-                let handle = ScrollHandle::new();
-                handle.scroll_to_bottom();
-                (bot.id.clone(), handle)
-            })
-            .collect();
+        let ipc_rx = match ipc::start_listener() {
+            Ok(rx) => Some(rx),
+            Err(err) => {
+                append_warning(&mut config_warning, trf!("启动本机 IPC 失败：{}", err));
+                None
+            }
+        };
+        let inbound_rx = match webhook::start_inbound_listener() {
+            Ok(rx) => Some(rx),
+            Err(err) => {
+                append_warning(
+                    &mut config_warning,
+                    trf!("启动「我」入站 Webhook 失败：{}", err),
+                );
+                None
+            }
+        };
         let slot_count = bots.len();
         let mut agent = LightAgent {
             bots,
@@ -1872,30 +2706,67 @@ impl LightAgent {
             distill: (0..slot_count).map(|_| None).collect(),
             prompt_input,
             transcript_scrolls,
-            thinking_scrolls,
             composer_drafts: HashMap::new(),
+            composer_attachments: HashMap::new(),
             settings_scroll: ScrollHandle::new(),
             draft,
             fields,
             model_menu_open: false,
             model_scroll: ScrollHandle::new(),
             model_options: Vec::new(),
+            cli_models: Vec::new(),
+            cli_model_cache: HashMap::new(),
+            model_probe_seq: 0,
+            model_probe_key: String::new(),
             settings_status: String::new(),
             settings_error: false,
             delete_armed: None,
             groups,
+            me_roles,
+            me_role_settings_open: false,
+            me_name_input,
+            me_webhook_url_input,
             group_name_input,
             create_group_target: None,
             group_delete_armed: None,
             group_chat_view: None,
             group_chat_scroll: ScrollHandle::new(),
+            group_chat_follow: true,
+            group_chat_scroll_pending: false,
+            group_chat_copied: None,
             create_group_error: None,
             create_group_notice: None,
             notify_rules,
             notify_draft: Vec::new(),
             notify_inputs: Vec::new(),
+            notify_trigger_inputs: Vec::new(),
             notify_stop_inputs: Vec::new(),
-            notify_queue: VecDeque::new(),
+            group_manage_open: false,
+            group_memory_rounds_input,
+            group_memory_secs_input,
+            group_manage_notice: None,
+            group_manage_error: None,
+            memory_reads,
+            notify_target_menu: None,
+            notify_queue,
+            group_tasks,
+            me_queues,
+            me_queue_delete_armed: None,
+            group_status_counts: BTreeMap::new(),
+            group_claim_cursor: 0,
+            tasks,
+            schedules,
+            schedule_name_input,
+            schedule_cron_input,
+            schedule_prompt_input,
+            schedule_draft_bot: 0,
+            schedule_draft_template: 0,
+            schedule_draft_catch_up: trigger::CATCH_UP_SKIP.to_string(),
+            checkpoints,
+            checkpoint_armed: None,
+            checkpoint_delete_armed: None,
+            ipc_rx,
+            inbound_rx,
             skills,
             skills_scroll: ScrollHandle::new(),
             skills_status: String::new(),
@@ -1905,11 +2776,24 @@ impl LightAgent {
             ui_lang,
             ui_lang_saved,
             ui_lang_draft,
+            group_box_size,
             global,
             global_fields,
             global_scroll: ScrollHandle::new(),
             global_status: String::new(),
             global_error: false,
+            backup_export_path: make_input(
+                cx,
+                i18n::t("留空则导出到 ~/Downloads/isme-backup-<时间>.ismebak"),
+                "",
+            ),
+            backup_import_path: make_input(cx, "选择要导入的 .ismebak 备份包路径", ""),
+            backup_include_memory: false,
+            backup_include_reports: false,
+            backup_include_checkpoints: false,
+            backup_status: String::new(),
+            backup_error: false,
+            backup_armed: false,
             global_merge_lossless_skills: BTreeSet::new(),
             global_merge_compact_skills: BTreeSet::new(),
             chat_skill_off,
@@ -1921,9 +2805,31 @@ impl LightAgent {
             config_warning,
             banner_copied: false,
             install_job: None,
+            cli_updates: Vec::new(),
+            cli_update_checking: false,
+            cli_update_checked_at: None,
+            cli_update_job: None,
+            usage: usage::UsageFile::load(),
+            recent_submits: Vec::new(),
+            usage_popover: None,
+            search_open: false,
+            search_input,
+            search_hits: Vec::new(),
+            multiline_editor: None,
+            multiline_target: None,
+            usage_popover_cells: Vec::new(),
+            usage_selected_day: None,
             composer_error: None,
             composer_notice: None,
+            composer_attachment_notice: false,
+            last_export_path: None,
             clear_choice: None,
+            retiring_bot_ids: VecDeque::new(),
+            agents_md_job: None,
+            agents_md_seq: 0,
+            lifecycle_notice: None,
+            lifecycle_error: false,
+            window_handle: window.window_handle(),
             memory_dir: String::new(),
             memory_entries: Vec::new(),
             memory_selected: None,
@@ -1948,21 +2854,26 @@ impl LightAgent {
             boss_run_seq: 0,
             boss_reports: Vec::new(),
             boss_preview: None,
+            boss_preview_scroll: ScrollHandle::new(),
+            boss_preview_last_offset_y: 0.0,
             boss_report_delete_armed: None,
             boss_candidate_delete_armed: None,
             boss_scroll: ScrollHandle::new(),
             boss_candidates: Vec::new(),
             boss_checked: BTreeSet::new(),
             boss_candidates_scroll: ScrollHandle::new(),
+            boss_report_list_scroll: ScrollHandle::new(),
+            boss_report_list_last_offset_y: 0.0,
             boss_files_open: true,
             boss_report_name_input,
             boss_filter_year: None,
             boss_filter_month: None,
             boss_filter_menu: None,
+            studio_tab: StudioTab::Skills,
             sidebar_collapsed: false,
-            thinking,
-            thinking_copied: None,
             user_copied: None,
+            assistant_copied: None,
+            assistant_log_copied: None,
             workspace: WorkspaceState::default(),
             workspace_generation: 0,
             workspace_inflight: None,
@@ -1972,15 +2883,28 @@ impl LightAgent {
             diff_scroll: UniformListScrollHandle::new(),
             content_x_scroll: ScrollHandle::new(),
             workspace_override: None,
+            workspace_create_open: false,
+            workspace_parent_input,
+            workspace_name_input,
+            workspace_create_error: None,
             last_tree_click: None,
             sidebar_w: SIDEBAR_W,
             tree_w: TREE_COL_W,
             chat_side_frac: CHAT_SIDE_FRACTION,
-            think_frac: THINK_DEFAULT_FRACTION,
             resize_drag: None,
             _subs: subs,
         };
+        agent.group_status_counts = agent.compute_group_status_counts();
         agent.reset_workspace_for_selected(cx);
+        agent.pump_persisted_tasks(cx);
+        agent.pump_notify_queue(cx);
+        agent.pump_me_queues(cx);
+        agent.pump_group_tasks(cx);
+        agent.start_group_status_watch(cx);
+        agent.start_schedule_watch(cx);
+        agent.start_cli_update_check(cx);
+        agent.start_ipc_loop(cx);
+        agent.start_inbound_webhook_loop(cx);
         agent
     }
 
@@ -1991,6 +2915,7 @@ impl LightAgent {
             version: CONFIG_VERSION,
             bots: self.bots.clone(),
             groups: self.groups.clone(),
+            me_roles: self.me_roles.clone(),
             notify_rules: self.notify_rules.clone(),
             selected: self.selected,
         }
@@ -2015,7 +2940,7 @@ impl LightAgent {
     /// 聚焦聊天输入框。
     /// Focuses the chat composer.
     fn focus_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.bots.is_empty() || self.view != View::Chat {
+        if self.bots.is_empty() || !matches!(self.view, View::Chat | View::GroupChat) {
             return;
         }
         let handle = self.prompt_input.read(cx).focus_handle();
@@ -2034,7 +2959,7 @@ impl LightAgent {
         cx.notify();
     }
 
-    // ---------- Workspace / thinking panel ----------
+    // ---------- Workspace panel ----------
 
     /// 重建项目树的可见行。
     /// Rebuilds the visible rows of the project tree.
@@ -2100,19 +3025,25 @@ impl LightAgent {
             prompt: Some(i18n::t("选择 AI 工作空间").into()),
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(path) = paths.into_iter().next() {
-                    let _ = this.update(cx, |this, cx| this.set_workspace_dir(path, cx));
-                }
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| this.set_workspace_dir(path, cx));
             }
         })
         .detach();
     }
 
-    /// 应用手动选择的工作目录。
-    /// Applies a manually chosen directory as the workspace for the selected bot.
+    /// 应用选择或新建的工作目录，并写入该机器人的 cwd 配置。
+    /// Applies a chosen or newly created directory and persists it as the bot's cwd.
     fn set_workspace_dir(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.user_action(&format!("切换工作目录为 {}", config::shorten_home(&path)));
+        self.user_action(format!("切换工作目录为 {}", config::shorten_home(&path)));
+        if self.bot_busy(self.selected) {
+            self.composer_error =
+                Some(i18n::t("当前机器人有任务正在运行，请先停止后再切换工作空间。").to_string());
+            cx.notify();
+            return;
+        }
         if self
             .bots
             .get(self.selected)
@@ -2131,17 +3062,28 @@ impl LightAgent {
             return;
         }
         let bot_index = self.selected;
-        self.workspace_override = Some((bot_index, path.clone()));
-        self.composer_error = None;
+        let Some(bot) = self.bots.get_mut(bot_index) else {
+            cx.notify();
+            return;
+        };
+        bot.cwd = path.to_string_lossy().into_owned();
+        let bot_name = bot.name.clone();
+        self.workspace_override = None;
+        let saved = config::config_dir().and_then(|dir| config::save_to(&dir, &self.snapshot()));
+        self.composer_error = match saved {
+            Ok(()) => None,
+            Err(err) => Some(trf!("工作目录已切换，但保存到 bots.json 失败：{}", err)),
+        };
         self.composer_notice = Some(trf!(
-            "工作空间已切换为 {}，后续任务将在此目录运行。",
-            path.display()
+            "工作空间已设为 {} 并绑定到「{}」，重启后仍保留。",
+            config::shorten_home(&path),
+            bot_name
         ));
         self.reset_workspace_for_selected(cx);
     }
 
-    /// 清除手动覆盖，恢复机器人配置的 cwd。
-    /// Clears the manual override and returns to the bot's configured cwd.
+    /// 清除机器人自定义工作目录，恢复跟随全局默认项目目录。
+    /// Clears the bot's custom cwd and returns to the Global Settings default project directory.
     fn restore_workspace_dir(
         &mut self,
         _: &ClickEvent,
@@ -2156,36 +3098,180 @@ impl LightAgent {
             return;
         }
         self.workspace_override = None;
-        self.composer_error = None;
-        self.composer_notice = Some(i18n::t("已恢复机器人的默认工作空间。").to_string());
+        let mut changed = false;
+        if let Some(bot) = self.bots.get_mut(self.selected)
+            && !bot.cwd.trim().is_empty()
+        {
+            bot.cwd.clear();
+            changed = true;
+        }
+        let saved = if changed {
+            config::config_dir().and_then(|dir| config::save_to(&dir, &self.snapshot()))
+        } else {
+            Ok(())
+        };
+        self.composer_error = match saved {
+            Ok(()) => None,
+            Err(err) => Some(trf!("已恢复默认工作目录，但保存到 bots.json 失败：{}", err)),
+        };
+        let default_dir = if self.global.default_cwd.trim().is_empty() {
+            config::default_cwd()
+        } else {
+            self.global.default_cwd.clone()
+        };
+        self.composer_notice = Some(trf!(
+            "已恢复默认工作空间（{}）。",
+            config::shorten_home(&config::expand_tilde(&default_dir).unwrap_or_default())
+        ));
         self.reset_workspace_for_selected(cx);
     }
 
-    /// 把项目面板与思考面板指向选中机器人的工作区。
-    /// Points the project pane and thinking panel at the selected bot's workspace; without a baseline it only scans in the background.
+    /// 展开或收起「新建工作空间」表单，展开时预填当前工作目录的父目录。
+    /// Toggles the inline new-workspace form, pre-filling the parent of the current workspace on open.
+    fn toggle_workspace_create(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_action(if self.workspace_create_open {
+            "收起新建工作空间表单"
+        } else {
+            "展开新建工作空间表单"
+        });
+        if self.workspace_create_open {
+            self.workspace_create_open = false;
+            self.workspace_create_error = None;
+            cx.notify();
+            return;
+        }
+        if self.bot_busy(self.selected) {
+            self.composer_error =
+                Some(i18n::t("当前机器人有任务正在运行，请先停止后再切换工作空间。").to_string());
+            cx.notify();
+            return;
+        }
+        if self
+            .bots
+            .get(self.selected)
+            .is_some_and(|bot| bot.is_remote())
+        {
+            self.composer_error = Some(
+                i18n::t("该机器人通过 SSH 在远程主机运行，请在“设置”里修改远程工作目录。")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let fallback = if self.global.default_cwd.trim().is_empty() {
+            config::default_cwd()
+        } else {
+            self.global.default_cwd.clone()
+        };
+        let parent = self
+            .workspace
+            .root
+            .parent()
+            .filter(|path| path.is_dir())
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or(fallback);
+        self.workspace_parent_input
+            .update(cx, |input, cx| input.set_text(&parent, window, cx));
+        self.workspace_name_input
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.workspace_create_error = None;
+        self.workspace_create_open = true;
+        cx.notify();
+    }
+
+    /// 打开目录选择器，为新建工作空间选择父目录。
+    /// Opens the folder picker to choose the parent directory of a new workspace.
+    fn prompt_workspace_parent(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_action("选择新建工作空间的父目录");
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(i18n::t("选择新工作空间的父目录").into()),
+        });
+        let this = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                if let Ok(Ok(Some(paths))) = rx.await
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    let text = path.to_string_lossy().into_owned();
+                    let _ = cx.update(|window, cx| {
+                        this.update(cx, |this, cx| {
+                            this.workspace_parent_input
+                                .update(cx, |input, cx| input.set_text(&text, window, cx));
+                            this.workspace_create_error = None;
+                            cx.notify();
+                        })
+                    });
+                }
+            })
+            .detach();
+    }
+
+    /// 在父目录下创建空目录并绑定到当前机器人，同时持久化到 bots.json。
+    /// Creates an empty directory under the parent, binds it to the selected bot and persists bots.json.
+    fn confirm_workspace_create(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_action("创建并切换工作空间");
+        if self.bot_busy(self.selected) {
+            self.composer_error =
+                Some(i18n::t("当前机器人有任务正在运行，请先停止后再切换工作空间。").to_string());
+            cx.notify();
+            return;
+        }
+        if self
+            .bots
+            .get(self.selected)
+            .is_some_and(|bot| bot.is_remote())
+        {
+            self.composer_error = Some(
+                i18n::t("该机器人通过 SSH 在远程主机运行，请在“设置”里修改远程工作目录。")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let parent = self.workspace_parent_input.read(cx).text().to_string();
+        let name = self.workspace_name_input.read(cx).text().to_string();
+        match project::create_workspace_dir(&parent, &name) {
+            Ok(path) => {
+                self.workspace_create_open = false;
+                self.workspace_create_error = None;
+                self.set_workspace_dir(path, cx);
+            }
+            Err(err) => {
+                self.workspace_create_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    /// 把项目面板指向选中机器人的工作区。
+    /// Points the project pane at the selected bot's workspace; without a baseline it only scans in the background.
     fn reset_workspace_for_selected(&mut self, cx: &mut Context<Self>) {
         self.workspace_generation = self.workspace_generation.wrapping_add(1);
         self.workspace_inflight = None;
         self.workspace_refresh_pending = false;
-        self.group_chat_view = None;
         let Some(bot) = self.bots.get(self.selected) else {
             self.workspace = WorkspaceState::default();
             return;
         };
         let bot_index = self.selected;
-        if bot.provider.is_leader() {
-            self.workspace = WorkspaceState {
-                bot: bot_index,
-                record_only: true,
-                ..Default::default()
-            };
-            self.thinking_copied = None;
-            self.tree_scroll = UniformListScrollHandle::new();
-            self.diff_scroll = UniformListScrollHandle::new();
-            self.content_x_scroll = ScrollHandle::new();
-            self.refresh_group_chat_view(true);
-            return;
-        }
         if bot.is_remote() {
             let host = bot.ssh_host.trim().to_string();
             let remote_cwd = PathBuf::from(bot.cwd.trim());
@@ -2204,7 +3290,6 @@ impl LightAgent {
                 remote: Some(host),
                 ..Default::default()
             };
-            self.thinking_copied = None;
             self.tree_scroll = UniformListScrollHandle::new();
             self.diff_scroll = UniformListScrollHandle::new();
             self.content_x_scroll = ScrollHandle::new();
@@ -2225,7 +3310,6 @@ impl LightAgent {
             collapsed,
             ..Default::default()
         };
-        self.thinking_copied = None;
         self.tree_scroll = UniformListScrollHandle::new();
         self.diff_scroll = UniformListScrollHandle::new();
         self.content_x_scroll = ScrollHandle::new();
@@ -2428,7 +3512,7 @@ impl LightAgent {
         event: &ClickEvent,
         cx: &mut Context<Self>,
     ) {
-        self.user_action(&format!(
+        self.user_action(format!(
             "点击项目树{}：{path}",
             if is_dir {
                 i18n::t("目录")
@@ -2480,6 +3564,20 @@ impl LightAgent {
         }
     }
 
+    /// 把机器人配置（含生命周期轮次计数）写入 bots.json。
+    /// Persists bot configurations including lifecycle round counters to bots.json.
+    fn persist_bots(&mut self) {
+        let Ok(dir) = config::config_dir() else {
+            return;
+        };
+        if let Err(err) = config::save_to(&dir, &self.snapshot()) {
+            append_warning(
+                &mut self.config_warning,
+                trf!("保存机器人配置失败：{}", err),
+            );
+        }
+    }
+
     /// 把所有机器人的消息历史写入 histories.json。
     /// Persists every bot's message history to histories.json.
     fn persist_histories(&mut self) {
@@ -2491,72 +3589,874 @@ impl LightAgent {
         }
     }
 
-    /// 把所有机器人的思考日志写入 thinking.json。
-    /// Writes every bot's thinking log to thinking.json.
-    fn persist_thinking(&mut self) {
+    /// 把持久化任务队列写入 tasks.json。
+    /// Persists the task queue to tasks.json.
+    fn persist_tasks(&mut self) {
         let Ok(dir) = config::config_dir() else {
             return;
         };
-        let bots: BTreeMap<String, config::StoredThinkLog> = self
-            .thinking
+        if let Err(err) = tasks::save_tasks(&dir, &self.tasks) {
+            append_warning(&mut self.config_warning, trf!("保存任务队列失败：{}", err));
+        }
+    }
+
+    fn persist_group_tasks(&mut self) {
+        let Ok(dir) = config::config_dir() else {
+            return;
+        };
+        if let Err(err) = group_task::save(&dir, &self.group_tasks) {
+            append_warning(&mut self.config_warning, trf!("保存群任务失败：{}", err));
+        }
+    }
+
+    fn persist_memory_reads(&mut self) {
+        let Ok(dir) = config::config_dir() else {
+            return;
+        };
+        if let Err(err) = group_context::save_memory_reads(&dir, &self.memory_reads) {
+            append_warning(
+                &mut self.config_warning,
+                trf!("保存群聊思维沉淀读取计数失败：{}", err),
+            );
+        }
+    }
+
+    fn persist_me_queues(&mut self) {
+        let Ok(dir) = config::config_dir() else {
+            return;
+        };
+        if let Err(err) = group_task::save_me_queues(&dir, &self.me_queues) {
+            append_warning(
+                &mut self.config_warning,
+                trf!("保存「我」执行队列失败：{}", err),
+            );
+        }
+    }
+
+    /// 统计每个群聊内就绪（w）与执行中（r）的机器人数，供 200ms 轮询缓存。
+    /// Computes cached (ready, executing) bot counts for each group.
+    fn compute_group_status_counts(&self) -> BTreeMap<String, (usize, usize)> {
+        group_task::group_bot_counts(
+            self.groups.iter().map(|group| group.id.as_str()),
+            self.bots
+                .iter()
+                .enumerate()
+                .map(|(index, bot)| (bot.group_id.as_str(), self.bot_busy(index))),
+        )
+    }
+
+    /// 每 200ms 轮询一次群内机器人 w/r 状态与「我」的执行队列，确保未执行消息最终被派发。
+    /// Polls group bot w/r status every 200ms and pumps "Me" execution queues.
+    fn start_group_status_watch(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(GROUP_STATUS_POLL_MS))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        let next = this.compute_group_status_counts();
+                        if next != this.group_status_counts {
+                            this.group_status_counts = next;
+                            cx.notify();
+                        }
+                        this.poll_group_chat_freshness(cx);
+                        this.poll_composer_attachment_notice(cx);
+                        this.pump_me_queues(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 启动持久化队列中非通知类的排队任务（手动、定时、命令行）。
+    /// Starts queued non-notification tasks (manual, scheduled, CLI) whose bot is idle.
+    fn pump_persisted_tasks(&mut self, cx: &mut Context<Self>) {
+        let pending: Vec<(String, usize, String, String, Vec<String>)> = self
+            .tasks
+            .tasks
             .iter()
-            .filter(|(_, state)| !state.entries.is_empty())
-            .map(|(id, state)| (id.clone(), state.to_stored()))
+            .filter(|task| {
+                task.status == tasks::TaskStatus::Queued
+                    && !matches!(
+                        task.source,
+                        tasks::TaskSource::Notify | tasks::TaskSource::Group
+                    )
+            })
+            .filter_map(|task| {
+                let index = self.bots.iter().position(|bot| bot.id == task.bot_id)?;
+                let speaker = if task.source == tasks::TaskSource::Schedule {
+                    "定时".to_string()
+                } else {
+                    task.speaker.clone()
+                };
+                Some((
+                    task.id.clone(),
+                    index,
+                    task.prompt.clone(),
+                    speaker,
+                    task.chain_used.clone(),
+                ))
+            })
             .collect();
-        let file = ThinkingFile {
-            version: THINKING_VERSION,
-            bots,
-        };
-        if let Err(err) = config::save_thinking(&dir, &file) {
-            append_warning(&mut self.config_warning, trf!("保存思考记录失败：{}", err));
+        for (task_id, index, prompt, speaker, chain_used) in pending {
+            if self.bot_busy(index) {
+                continue;
+            }
+            let estimate = self.estimate_run_text_budget(index, &prompt, &[]);
+            if let Err(err) = budget::check_auto_budget(&self.global, &self.usage, estimate)
+                .and_then(|()| budget::check_auto_cost_budget(&self.global, &self.usage))
+            {
+                tasks::finish_by_id(
+                    &mut self.tasks,
+                    &task_id,
+                    tasks::TaskStatus::Cancelled,
+                    &err,
+                );
+                self.persist_tasks();
+                continue;
+            }
+            if let Err(err) = self.launch_run(
+                index,
+                RunSubmission {
+                    prompt,
+                    speaker,
+                    chain_used,
+                    memory_refs: Vec::new(),
+                    task_id: Some(task_id.clone()),
+                    group_context: String::new(),
+                },
+                cx,
+            ) {
+                tasks::finish_by_id(&mut self.tasks, &task_id, tasks::TaskStatus::Failed, &err);
+                self.persist_tasks();
+            }
         }
     }
 
-    /// 复制当前机器人的全部思考日志到剪贴板。
-    /// Copies the whole thinking log of the selected bot to the clipboard.
-    fn copy_thinking(&mut self, cx: &mut Context<Self>) {
-        self.user_action("复制思考过程");
-        let Some(think) = self
-            .bots
-            .get(self.selected)
-            .and_then(|bot| self.thinking.get(&bot.id))
+    /// 把模板与定时任务写入 schedules.json。
+    /// Persists templates and schedules to schedules.json.
+    fn persist_schedules(&mut self) {
+        let Ok(dir) = config::config_dir() else {
+            return;
+        };
+        if let Err(err) = trigger::save_schedules(&dir, &self.schedules) {
+            append_warning(&mut self.config_warning, trf!("保存定时任务失败：{}", err));
+        }
+    }
+
+    /// 把检查点元数据写入 checkpoints.json。
+    /// Persists checkpoint metadata to checkpoints.json.
+    fn persist_checkpoints(&mut self) {
+        let Ok(dir) = config::config_dir() else {
+            return;
+        };
+        if let Err(err) = checkpoint::save_checkpoints(&dir, &self.checkpoints) {
+            append_warning(&mut self.config_warning, trf!("保存检查点失败：{}", err));
+        }
+    }
+
+    /// 两步确认后把某个检查点备份的文件恢复到工作区。
+    /// Restores a checkpoint's backed-up files after a two-step confirmation.
+    fn task_rollback(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.checkpoint_armed.as_deref() != Some(id) {
+            self.checkpoint_armed = Some(id.to_string());
+            self.checkpoint_delete_armed = None;
+            cx.notify();
+            return;
+        }
+        self.checkpoint_armed = None;
+        let Some(index) = self
+            .checkpoints
+            .checkpoints
+            .iter()
+            .position(|item| item.id == id)
         else {
             return;
         };
-        let text = thinking_export_text(&think.entries);
-        if text.trim().is_empty() {
-            return;
+        match checkpoint::rollback(&mut self.checkpoints.checkpoints[index]) {
+            Ok(count) => {
+                self.config_warning = Some(trf!("已回滚 {} 个文件到任务前状态。", count));
+                self.persist_checkpoints();
+                let root = PathBuf::from(&self.checkpoints.checkpoints[index].root);
+                if self.workspace.root == root {
+                    let _ = self.spawn_workspace_refresh(self.selected, cx);
+                }
+            }
+            Err(err) => append_warning(&mut self.config_warning, trf!("回滚失败：{}", err)),
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.thinking_copied = Some("all".to_string());
         cx.notify();
     }
 
-    /// 复制一条思考面板条目到剪贴板。
-    /// Copies one thinking-panel entry to the clipboard.
-    fn copy_thinking_entry(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.user_action(&format!("复制思考记录第 {} 条", index + 1));
-        let Some(text) = self
-            .bots
-            .get(self.selected)
-            .and_then(|bot| self.thinking.get(&bot.id))
-            .and_then(|think| think.entries.get(index))
-            .map(think_entry_text)
+    /// 两步确认后删除一条检查点及其快照目录。
+    /// Deletes one checkpoint and its snapshot directory after two-step confirmation.
+    fn task_delete_checkpoint(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.checkpoint_delete_armed.as_deref() != Some(id) {
+            self.checkpoint_delete_armed = Some(id.to_string());
+            self.checkpoint_armed = None;
+            cx.notify();
+            return;
+        }
+        self.checkpoint_delete_armed = None;
+        let Some(index) = self
+            .checkpoints
+            .checkpoints
+            .iter()
+            .position(|item| item.id == id)
         else {
             return;
         };
-        if text.trim().is_empty() {
+        let item = self.checkpoints.checkpoints.remove(index);
+        if let Err(err) = checkpoint::delete_checkpoint(&item) {
+            append_warning(
+                &mut self.config_warning,
+                trf!("删除检查点快照失败：{}", err),
+            );
+        }
+        self.persist_checkpoints();
+        cx.notify();
+    }
+
+    /// 启动后台定时任务检查器，每 20 秒扫描一次到期任务。
+    /// Starts the background schedule watcher, checking for due schedules every 20 seconds.
+    fn start_schedule_watch(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(20))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        this.check_due_schedules(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 启动本机 IPC 请求循环，把子命令交给 GPU 线程执行。
+    /// Starts the local IPC request loop, dispatching subcommands on the GPU thread.
+    fn start_ipc_loop(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = self.ipc_rx.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            while let Ok(envelope) = rx.recv().await {
+                let reply = this
+                    .update(cx, |this, cx| this.handle_ipc_request(envelope.request, cx))
+                    .unwrap_or_else(|_| ipc::IpcResponse {
+                        ok: false,
+                        message: "应用正在退出".to_string(),
+                    });
+                let _ = envelope.reply_tx.send(reply).await;
+            }
+        })
+        .detach();
+    }
+
+    /// 启动「我」的入站 webhook 消息循环，把外部消息交给 GPU 线程派发。
+    /// Starts the inbound webhook message loop, dispatching external messages on the GPU thread.
+    fn start_inbound_webhook_loop(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = self.inbound_rx.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            while let Ok(message) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| this.handle_inbound_webhook(message, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// 把一条已通过令牌校验的入站 webhook 消息以「我」身份写入对应群聊并触发抢单。
+    /// Posts an authenticated inbound webhook message as "Me" into its group and queues it for bots.
+    fn handle_inbound_webhook(&mut self, message: webhook::InboundMessage, cx: &mut Context<Self>) {
+        let Some(role) = self
+            .me_roles
+            .iter()
+            .find(|role| role.id == message.me_role_id && role.inbound_enabled)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(group) = self.group_for_id(&role.group_id).cloned() else {
+            return;
+        };
+        let source = if message.from.is_empty() {
+            String::new()
+        } else {
+            format!("（来源：{}）", message.from)
+        };
+        self.dispatch_group_message_as_me(&group, message.message, "", Vec::new(), cx);
+        if self
+            .group_chat_view
+            .as_ref()
+            .is_some_and(|view| view.group_id == group.id)
+        {
+            self.composer_notice = Some(trf!(
+                "已接收入站 Webhook 消息{}，等待空闲机器人接单",
+                source
+            ));
+        }
+        cx.notify();
+    }
+
+    /// 执行一条来自 CLI 子命令的 IPC 请求。
+    /// Handles one IPC request coming from a CLI subcommand.
+    fn handle_ipc_request(
+        &mut self,
+        request: ipc::IpcRequest,
+        cx: &mut Context<Self>,
+    ) -> ipc::IpcResponse {
+        let reply = |ok: bool, message: String| ipc::IpcResponse { ok, message };
+        match request.command.as_str() {
+            "ping" => reply(true, "pong · IsMe 在线".to_string()),
+            "list" => {
+                let names: Vec<String> = self
+                    .bots
+                    .iter()
+                    .map(|bot| format!("{} ({})", bot.name, bot.provider.label()))
+                    .collect();
+                reply(
+                    true,
+                    if names.is_empty() {
+                        "暂无机器人".to_string()
+                    } else {
+                        names.join("\n")
+                    },
+                )
+            }
+            "status" => {
+                let counts = tasks::counts(&self.tasks);
+                reply(
+                    true,
+                    format!(
+                        "排队 {} · 运行中 {} · 已完成 {} · 失败 {} · 已取消 {}",
+                        counts.queued, counts.running, counts.done, counts.failed, counts.cancelled
+                    ),
+                )
+            }
+            "cancel" => {
+                if request.task_id.trim().is_empty() {
+                    return reply(false, "缺少任务 ID".to_string());
+                }
+                let cancellable = self.tasks.tasks.iter().any(|task| {
+                    task.id == request.task_id
+                        && matches!(
+                            task.status,
+                            tasks::TaskStatus::Queued | tasks::TaskStatus::Running
+                        )
+                });
+                if cancellable {
+                    self.task_cancel(&request.task_id, cx);
+                    reply(true, format!("已取消任务 {}", request.task_id))
+                } else {
+                    reply(false, format!("未找到可取消的任务 {}", request.task_id))
+                }
+            }
+            "run" => {
+                let prompt = request.prompt.trim().to_string();
+                if prompt.is_empty() {
+                    return reply(false, "任务内容不能为空".to_string());
+                }
+                let Some(index) = self
+                    .bots
+                    .iter()
+                    .position(|bot| bot.id == request.bot || bot.name == request.bot)
+                else {
+                    return reply(false, format!("未找到机器人「{}」", request.bot));
+                };
+                let record = tasks::enqueue(
+                    &mut self.tasks,
+                    tasks::NewTask {
+                        bot_id: self.bots[index].id.clone(),
+                        bot_name: self.bots[index].name.clone(),
+                        prompt,
+                        speaker: "命令行".to_string(),
+                        source: tasks::TaskSource::Cli,
+                        chain_used: Vec::new(),
+                        max_retries: 0,
+                    },
+                );
+                self.persist_tasks();
+                if self.bot_busy(index) {
+                    return reply(true, format!("已加入队列：{}", record.id));
+                }
+                match self.launch_run(
+                    index,
+                    RunSubmission {
+                        prompt: record.prompt.clone(),
+                        speaker: "命令行".to_string(),
+                        chain_used: Vec::new(),
+                        memory_refs: Vec::new(),
+                        task_id: Some(record.id.clone()),
+                        group_context: String::new(),
+                    },
+                    cx,
+                ) {
+                    Ok(()) => reply(true, format!("已提交任务：{}", record.id)),
+                    Err(err) => {
+                        tasks::finish_by_id(
+                            &mut self.tasks,
+                            &record.id,
+                            tasks::TaskStatus::Failed,
+                            &err,
+                        );
+                        self.persist_tasks();
+                        reply(false, err)
+                    }
+                }
+            }
+            other => reply(false, format!("未知命令：{other}")),
+        }
+    }
+
+    /// 检查并执行所有到期的定时任务。
+    /// Checks and dispatches every due schedule.
+    fn check_due_schedules(&mut self, cx: &mut Context<Self>) {
+        let now = tasks::unix_now();
+        let bot_name_for = |bot_id: &str| {
+            self.bots
+                .iter()
+                .find(|bot| bot.id == bot_id)
+                .map(|bot| bot.name.clone())
+        };
+        let catch_ups = trigger::catch_up_schedules(&self.schedules, bot_name_for, now);
+        let due = trigger::due_schedules(&self.schedules, bot_name_for, now);
+        let bot_ids: std::collections::HashMap<String, String> = self
+            .schedules
+            .schedules
+            .iter()
+            .map(|schedule| (schedule.id.clone(), schedule.bot_id.clone()))
+            .collect();
+        let mut fired = std::collections::BTreeSet::new();
+        let due_count = catch_ups.len() + due.len();
+        for (schedule_id, prompt, _) in catch_ups {
+            let Some(bot_id) = bot_ids.get(&schedule_id).cloned() else {
+                continue;
+            };
+            trigger::mark_fired(&mut self.schedules, &schedule_id, now);
+            fired.insert(schedule_id);
+            self.dispatch_schedule(&bot_id, prompt, cx);
+        }
+        for (schedule_id, prompt) in due {
+            if fired.contains(&schedule_id) {
+                continue;
+            }
+            let Some(bot_id) = bot_ids.get(&schedule_id).cloned() else {
+                continue;
+            };
+            trigger::mark_fired(&mut self.schedules, &schedule_id, now);
+            self.dispatch_schedule(&bot_id, prompt, cx);
+        }
+        if due_count > 0 {
+            self.persist_schedules();
+            self.pump_persisted_tasks(cx);
+        }
+    }
+
+    /// 把一次定时触发放入持久化队列并尽可能立即启动。
+    /// Enqueues a schedule firing into the persistent queue and launches it when idle.
+    fn dispatch_schedule(&mut self, bot_id: &str, prompt: String, cx: &mut Context<Self>) {
+        let Some(index) = self.bots.iter().position(|bot| bot.id == bot_id) else {
+            return;
+        };
+        let estimate = self.estimate_run_text_budget(index, &prompt, &[]);
+        if let Err(err) = budget::check_auto_budget(&self.global, &self.usage, estimate)
+            .and_then(|()| budget::check_auto_cost_budget(&self.global, &self.usage))
+        {
+            self.composer_notice = Some(err);
+            cx.notify();
             return;
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.thinking_copied = Some(index.to_string());
+        let record = tasks::enqueue(
+            &mut self.tasks,
+            tasks::NewTask {
+                bot_id: bot_id.to_string(),
+                bot_name: self.bots[index].name.clone(),
+                prompt,
+                speaker: "定时".to_string(),
+                source: tasks::TaskSource::Schedule,
+                chain_used: Vec::new(),
+                max_retries: 0,
+            },
+        );
+        self.persist_tasks();
+        if !self.bot_busy(index) {
+            let _ = self.launch_run(
+                index,
+                RunSubmission {
+                    prompt: record.prompt.clone(),
+                    speaker: "定时".to_string(),
+                    chain_used: Vec::new(),
+                    memory_refs: Vec::new(),
+                    task_id: Some(record.id.clone()),
+                    group_context: String::new(),
+                },
+                cx,
+            );
+        }
+    }
+
+    /// 从表单新增一条参数化任务模板。
+    /// Adds a parameterized prompt template from the form inputs.
+    fn add_template(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.schedule_name_input.read(cx).text().trim().to_string();
+        let prompt = self
+            .schedule_prompt_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if name.is_empty() || prompt.is_empty() {
+            self.config_warning = Some("模板名称与提示词均不能为空。".to_string());
+            cx.notify();
+            return;
+        }
+        self.schedules.templates.push(trigger::TaskTemplate {
+            id: config::new_session_id(),
+            name: config::clip_chars(&name, 80),
+            prompt: config::clip_chars(&prompt, trigger::MAX_PROMPT_CHARS),
+            enabled: true,
+            created_at: tasks::unix_now(),
+        });
+        self.persist_schedules();
+        self.schedule_name_input
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.schedule_prompt_input
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.config_warning = None;
         cx.notify();
+    }
+
+    /// 切换一条模板的启用状态。
+    /// Toggles whether a template is enabled.
+    fn toggle_template(&mut self, id: &str) {
+        if let Some(item) = self
+            .schedules
+            .templates
+            .iter_mut()
+            .find(|item| item.id == id)
+        {
+            item.enabled = !item.enabled;
+            self.persist_schedules();
+        }
+    }
+
+    /// 删除一条模板，并清空引用它的定时任务模板绑定。
+    /// Deletes a template and clears references to it from schedules.
+    fn remove_template(&mut self, id: &str) {
+        self.schedules.templates.retain(|item| item.id != id);
+        for schedule in &mut self.schedules.schedules {
+            if schedule.template_id == id {
+                schedule.template_id.clear();
+            }
+        }
+        self.persist_schedules();
+    }
+
+    /// 从表单新增一条定时任务。
+    /// Adds a schedule from the form inputs.
+    fn add_schedule(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.schedule_name_input.read(cx).text().trim().to_string();
+        let cron = self.schedule_cron_input.read(cx).text().trim().to_string();
+        let prompt = self
+            .schedule_prompt_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if let Err(err) = trigger::validate_cron(&cron) {
+            self.config_warning = Some(err);
+            cx.notify();
+            return;
+        }
+        let bot = self.bots.get(self.schedule_draft_bot).cloned();
+        let Some(bot) = bot else {
+            self.config_warning = Some("请选择一个可执行任务的机器人。".to_string());
+            cx.notify();
+            return;
+        };
+        let template_id = self
+            .schedules
+            .templates
+            .get(self.schedule_draft_template)
+            .filter(|item| item.enabled)
+            .map(|item| item.id.clone())
+            .unwrap_or_default();
+        if template_id.is_empty() && prompt.is_empty() {
+            self.config_warning = Some("请选择模板或填写任务提示词。".to_string());
+            cx.notify();
+            return;
+        }
+        let mut schedule = trigger::Schedule {
+            id: config::new_session_id(),
+            name: config::clip_chars(if name.is_empty() { &bot.name } else { &name }, 80),
+            bot_id: bot.id.clone(),
+            template_id,
+            prompt: config::clip_chars(&prompt, trigger::MAX_PROMPT_CHARS),
+            cron,
+            enabled: true,
+            last_fired: 0,
+            created_at: tasks::unix_now(),
+            catch_up: self.schedule_draft_catch_up.clone(),
+        };
+        trigger::arm_schedule(&mut schedule, tasks::unix_now());
+        self.schedules.schedules.push(schedule);
+        self.persist_schedules();
+        self.schedule_name_input
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.schedule_cron_input
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.schedule_prompt_input
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.config_warning = None;
+        cx.notify();
+    }
+
+    /// 返回错过触发补偿策略的界面文案。
+    /// Returns the UI label for a catch-up policy.
+    fn catch_up_label(policy: &str) -> String {
+        match policy {
+            trigger::CATCH_UP_ONCE => i18n::t("补最近一次").to_string(),
+            trigger::CATCH_UP_ALL => i18n::t("补最多 5 次").to_string(),
+            _ => i18n::t("不补跑").to_string(),
+        }
+    }
+
+    /// 循环切换新建草稿或已有定时任务的错过触发补偿策略。
+    /// Cycles the catch-up policy for the new-schedule draft or an existing schedule.
+    fn cycle_schedule_catch_up(&mut self, id: Option<&str>) {
+        let next = |current: &str| match current {
+            trigger::CATCH_UP_SKIP => trigger::CATCH_UP_ONCE,
+            trigger::CATCH_UP_ONCE => trigger::CATCH_UP_ALL,
+            _ => trigger::CATCH_UP_SKIP,
+        };
+        match id {
+            None => {
+                self.schedule_draft_catch_up = next(&self.schedule_draft_catch_up).to_string();
+            }
+            Some(id) => {
+                if let Some(schedule) = self
+                    .schedules
+                    .schedules
+                    .iter_mut()
+                    .find(|item| item.id == id)
+                {
+                    let value = next(&schedule.catch_up).to_string();
+                    schedule.catch_up = value;
+                    self.persist_schedules();
+                }
+            }
+        }
+    }
+
+    /// 切换一条定时任务的启用状态。
+    /// Toggles whether a schedule is enabled.
+    fn toggle_schedule(&mut self, id: &str) {
+        if let Some(item) = self
+            .schedules
+            .schedules
+            .iter_mut()
+            .find(|item| item.id == id)
+        {
+            item.enabled = !item.enabled;
+            if item.enabled {
+                item.last_fired = tasks::unix_now();
+            }
+            self.persist_schedules();
+        }
+    }
+
+    /// 删除一条定时任务。
+    /// Deletes one schedule.
+    fn remove_schedule(&mut self, id: &str) {
+        self.schedules.schedules.retain(|item| item.id != id);
+        self.persist_schedules();
+    }
+
+    /// 立即手动触发一条定时任务（不影响其 cron 周期）。
+    /// Fires one schedule immediately without changing its cron period.
+    fn fire_schedule_now(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(schedule) = self
+            .schedules
+            .schedules
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(bot) = self.bots.iter().find(|bot| bot.id == schedule.bot_id) else {
+            return;
+        };
+        let body = if schedule.template_id.is_empty() {
+            schedule.prompt.clone()
+        } else {
+            self.schedules
+                .templates
+                .iter()
+                .find(|item| item.id == schedule.template_id && item.enabled)
+                .map(|item| item.prompt.clone())
+                .unwrap_or_else(|| schedule.prompt.clone())
+        };
+        let prompt = trigger::render_prompt(&body, &bot.name, tasks::unix_now());
+        if prompt.trim().is_empty() {
+            return;
+        }
+        trigger::mark_fired(&mut self.schedules, id, tasks::unix_now());
+        self.persist_schedules();
+        self.dispatch_schedule(&schedule.bot_id, prompt, cx);
     }
 
     /// 复制选中机器人的一条用户消息。
     /// Copies one user message of the selected bot to the clipboard.
+    /// 把当前机器人的对话导出为 Markdown 文件（私有权限，不覆盖同名文件）。
+    /// Exports the selected bot's conversation as a private Markdown file without overwriting.
+    fn export_current_chat(&mut self, cx: &mut Context<Self>) {
+        self.user_action("导出当前机器人对话");
+        let Some(bot) = self.bots.get(self.selected).cloned() else {
+            return;
+        };
+        let history = self
+            .histories
+            .get(self.selected)
+            .cloned()
+            .unwrap_or_default();
+        if history.is_empty() {
+            self.composer_notice = Some(i18n::t("当前对话为空，无需导出。").to_string());
+            cx.notify();
+            return;
+        }
+        let dir = match config::config_dir() {
+            Ok(dir) => dir.join("export"),
+            Err(err) => {
+                self.composer_notice = Some(trf!("导出失败：{}", err));
+                cx.notify();
+                return;
+            }
+        };
+        let (stamp, _) = memory::now_stamp();
+        let name = format!("{}_{}.md", memory::folder_name(&bot.name), stamp);
+        let path = dir.join(&name);
+        let mut md = format!(
+            "# {} 对话导出\n\n- CLI：{}\n- 模型：{}\n- 消息数：{}\n\n",
+            bot.name,
+            bot.provider.label(),
+            if bot.model.trim().is_empty() {
+                i18n::t("CLI 默认").to_string()
+            } else {
+                bot.model.clone()
+            },
+            history.len()
+        );
+        for (index, message) in history.iter().enumerate() {
+            let speaker = match message.role {
+                Role::User => i18n::t("用户").to_string(),
+                Role::Assistant => bot.name.clone(),
+            };
+            let label = if message.detail.is_empty() {
+                speaker
+            } else {
+                format!("{speaker}（{}）", message.detail)
+            };
+            let time = message.time_label();
+            if time.is_empty() {
+                md.push_str(&format!("## {} · {}\n\n", index + 1, label));
+            } else {
+                md.push_str(&format!("## {} · {} · {}\n\n", index + 1, time, label));
+            }
+            if message.content.trim().is_empty() {
+                md.push_str("(没有文本输出)\n\n");
+            } else {
+                md.push_str(&message.content);
+                md.push_str("\n\n");
+            }
+            if !message.log.is_empty() {
+                md.push_str("> stderr / 日志：\n\n```\n");
+                md.push_str(&message.log);
+                md.push_str("\n```\n\n");
+            }
+        }
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let write = (|| -> Result<(), String> {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|err| format!("创建导出目录失败：{err}"))?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600);
+            let mut file = options
+                .open(&path)
+                .map_err(|err| format!("创建导出文件失败：{err}"))?;
+            use std::io::Write;
+            file.write_all(md.as_bytes())
+                .map_err(|err| format!("写入导出文件失败：{err}"))
+        })();
+        match write {
+            Ok(()) => {
+                self.composer_notice = Some(trf!("已导出对话到 {}", config::shorten_home(&path)));
+                self.composer_error = None;
+                self.last_export_path = Some(path);
+            }
+            Err(err) => {
+                self.composer_error = Some(trf!("导出失败：{}", err));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 在系统文件管理器中打开最近导出的对话路径（文件不存在时降级到导出目录）。
+    /// Opens the last exported chat file in Finder, falling back to the export folder.
+    fn open_export_path(&mut self, cx: &mut Context<Self>) {
+        let target = self
+            .last_export_path
+            .clone()
+            .filter(|path| path.exists())
+            .or_else(|| {
+                config::config_dir()
+                    .ok()
+                    .map(|dir| dir.join("export"))
+                    .filter(|dir| dir.exists())
+            });
+        let Some(target) = target else {
+            self.composer_notice =
+                Some(i18n::t("尚未导出对话，请先点击「导出对话」。").to_string());
+            self.composer_error = None;
+            cx.notify();
+            return;
+        };
+        self.user_action(format!("打开导出路径：{}", config::shorten_home(&target)));
+        let mut command = std::process::Command::new("open");
+        if target.is_file() {
+            command.arg("-R");
+        }
+        match command.arg(&target).spawn() {
+            Ok(_) => {
+                self.composer_notice =
+                    Some(trf!("已打开导出路径 {}", config::shorten_home(&target)));
+                self.composer_error = None;
+            }
+            Err(err) => {
+                self.composer_error = Some(trf!("打开导出路径失败：{}", err));
+            }
+        }
+        cx.notify();
+    }
+
     fn copy_user_message(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.user_action(&format!("复制用户消息第 {} 条", index + 1));
+        self.user_action(format!("复制用户消息第 {} 条", index + 1));
         let Some(text) = self
             .histories
             .get(self.selected)
@@ -2573,13 +4473,62 @@ impl LightAgent {
         cx.notify();
     }
 
-    /// 保存输入框当前草稿到正在离开的机器人。
-    /// Stores the shared composer's current text under the bot being left so each bot keeps its own draft.
-    fn save_composer_draft(&mut self, cx: &App) {
-        let Some(bot) = self.bots.get(self.selected) else {
+    /// 复制当前选中机器人的一条机器人回复（原文 Markdown）。
+    /// Copies one assistant reply (raw Markdown) of the selected bot to the clipboard.
+    fn copy_assistant_message(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.user_action(format!("复制机器人回复第 {} 条", index + 1));
+        let Some(text) = self
+            .histories
+            .get(self.selected)
+            .and_then(|history| history.get(index))
+            .map(|message| message.content.clone())
+        else {
             return;
         };
-        let id = bot.id.clone();
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.assistant_copied = Some((self.selected, index));
+        cx.notify();
+    }
+
+    /// 复制一条机器人回复的错误日志（stderr）全文到剪贴板。
+    /// Copies the full stderr / error log of one assistant reply to the clipboard.
+    fn copy_assistant_log(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.user_action(format!("复制机器人错误日志第 {} 条", index + 1));
+        let Some(text) = self
+            .histories
+            .get(self.selected)
+            .and_then(|history| history.get(index))
+            .map(|message| message.log.clone())
+        else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.assistant_log_copied = Some((self.selected, index));
+        cx.notify();
+    }
+
+    /// 保存输入框当前草稿到正在离开的机器人。
+    /// Stores the shared composer's current text under the bot being left so each bot keeps its own draft.
+    fn composer_draft_key(&self) -> Option<String> {
+        match self.view {
+            View::GroupChat => self
+                .group_chat_view
+                .as_ref()
+                .map(|view| format!("group:{}", view.group_id)),
+            _ => self.bots.get(self.selected).map(|bot| bot.id.clone()),
+        }
+    }
+
+    fn save_composer_draft(&mut self, cx: &App) {
+        let Some(id) = self.composer_draft_key() else {
+            return;
+        };
         let text = self.prompt_input.read(cx).text().to_string();
         if text.is_empty() {
             self.composer_drafts.remove(&id);
@@ -2588,13 +4537,12 @@ impl LightAgent {
         }
     }
 
-    /// 载入选中机器人的草稿到输入框。
-    /// Loads the selected bot's saved draft into the shared composer widget.
+    /// 载入当前对话或群聊的草稿到输入框。
+    /// Loads the active chat or group draft into the shared composer widget.
     fn load_composer_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self
-            .bots
-            .get(self.selected)
-            .and_then(|bot| self.composer_drafts.get(&bot.id))
+            .composer_draft_key()
+            .and_then(|key| self.composer_drafts.get(&key))
             .cloned()
             .unwrap_or_default();
         self.prompt_input
@@ -2613,24 +4561,35 @@ impl LightAgent {
         }
     }
 
-    /// 把某个机器人的思考面板滚到底部。
-    /// Scrolls one bot's own thinking panel to the bottom; other bots are untouched.
-    fn scroll_thinking_for(&self, bot_index: usize) {
-        if let Some(handle) = self
-            .bots
-            .get(bot_index)
-            .and_then(|bot| self.thinking_scrolls.get(&bot.id))
-        {
-            handle.scroll_to_bottom();
-        }
-    }
-
     /// 判断指定机器人是否有任务正在运行。
     /// Whether the bot at bot_index currently has a running task.
     fn bot_running(&self, bot_index: usize) -> bool {
         self.active
             .get(bot_index)
             .is_some_and(|slot| slot.is_some())
+    }
+
+    /// 返回机器人实际生效的自动销毁轮数；0 表示不自动销毁。
+    /// Returns the effective retirement round limit for a bot; zero disables it.
+    fn lifecycle_rounds_for(&self, bot: &BotConfig) -> u32 {
+        config::effective_lifecycle_rounds(bot.lifecycle_rounds, self.global.bot_lifecycle_rounds)
+    }
+
+    /// 返回指定下标机器人实际生效的自动销毁轮数；0 表示不自动销毁。
+    /// Returns the effective retirement round limit for the bot at bot_index.
+    fn lifecycle_rounds_for_index(&self, bot_index: usize) -> u32 {
+        self.bots
+            .get(bot_index)
+            .map(|bot| self.lifecycle_rounds_for(bot))
+            .unwrap_or(self.global.bot_lifecycle_rounds)
+    }
+
+    /// 判断指定机器人是否已满生效轮数并处于销毁前 AGENTS.md 优化阶段。
+    /// Whether the bot has reached its lifecycle limit and is awaiting retirement.
+    fn bot_retiring(&self, bot_index: usize) -> bool {
+        self.bots
+            .get(bot_index)
+            .is_some_and(|bot| self.retiring_bot_ids.contains(&bot.id))
     }
 
     /// 判断指定机器人是否处于运行、启动准备或 Skill 精炼中。
@@ -2645,6 +4604,7 @@ impl LightAgent {
                 .distill
                 .get(bot_index)
                 .is_some_and(|slot| slot.is_some())
+            || self.bot_retiring(bot_index)
     }
 
     /// 判断是否有任意机器人正在精炼 Skill。
@@ -2653,7 +4613,7 @@ impl LightAgent {
         self.distill.iter().any(|slot| slot.is_some())
     }
 
-    /// 判断指定分组内是否有机器人处于运行、启动准备或精炼中。
+    /// 判断指定群聊内是否有机器人处于运行、启动准备或精炼中。
     /// Whether any bot in the given group is running, preparing or distilling.
     fn group_busy(&self, group_id: &str) -> bool {
         self.bots
@@ -2662,102 +4622,118 @@ impl LightAgent {
             .any(|(index, bot)| bot.group_id == group_id && self.bot_busy(index))
     }
 
-    /// 清空选中机器人的思考日志。
-    /// Clears the selected bot's thinking log.
-    fn clear_thinking(&mut self, cx: &mut Context<Self>) {
-        self.user_action("清空思考过程");
-        let Some(bot_id) = self.bots.get(self.selected).map(|bot| bot.id.clone()) else {
-            return;
-        };
-        let Some(think) = self.thinking.get_mut(&bot_id) else {
-            return;
-        };
-        think.entries.clear();
-        think.open_thought = false;
-        think.duration = None;
-        let running = think.running;
-        if !running {
-            think.phase.clear();
-        }
-        if !running {
-            self.thinking.remove(&bot_id);
-        }
-        self.thinking_copied = None;
-        self.persist_thinking();
-        cx.notify();
-    }
-
-    /// 提交输入框内容（Leader 记录到分组、普通机器人启动运行）。
-    /// Handles the composer submit: Leader prompts go to the group log, other bots call launch_run.
+    /// 提交输入框内容：群聊走抢单派活，单聊启动一次机器人运行。
+    /// Handles the composer submit: group chat queues a claimable task, single chat launches a run.
     fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view == View::GroupChat {
+            let Some(group_id) = self
+                .group_chat_view
+                .as_ref()
+                .map(|view| view.group_id.clone())
+            else {
+                return;
+            };
+            let typed = self.prompt_input.read(cx).text().trim().to_string();
+            let key = format!("group:{group_id}");
+            let attachments = self.composer_attachments_for(&key);
+            if typed.is_empty() && attachments.is_empty() {
+                return;
+            }
+            let prompt = build_chat_prompt_with_attachments(&typed, &attachments);
+            self.user_action(format!(
+                "群聊发送消息（{} 字{}）：{}",
+                typed.chars().count(),
+                if attachments.is_empty() {
+                    String::new()
+                } else {
+                    trf!("，{} 个附件", attachments.len())
+                },
+                action_summary(&prompt)
+            ));
+            self.submit_group_message(&group_id, prompt, window, cx);
+            return;
+        }
         if self.view != View::Chat || self.bots.is_empty() || self.bot_busy(self.selected) {
             return;
         }
-        let prompt = self.prompt_input.read(cx).text().trim().to_string();
-        if prompt.is_empty() {
+        let typed = self.prompt_input.read(cx).text().trim().to_string();
+        let bot_id = self.bots[self.selected].id.clone();
+        let attachments = self.composer_attachments_for(&bot_id);
+        if typed.is_empty() && attachments.is_empty() {
             return;
         }
-        self.user_action(&format!(
-            "发送消息（{} 字）：{}",
-            prompt.chars().count(),
-            action_summary(&prompt)
-        ));
+        let prompt = build_chat_prompt_with_attachments(&typed, &attachments);
+        if typed.is_empty() {
+            self.user_action(trf!(
+                "发送消息（{} 个附件）：{}",
+                attachments.len(),
+                action_summary(&prompt)
+            ));
+        } else {
+            self.user_action(format!(
+                "发送消息（{} 字{}）：{}",
+                typed.chars().count(),
+                if attachments.is_empty() {
+                    String::new()
+                } else {
+                    trf!("，{} 个附件", attachments.len())
+                },
+                action_summary(&typed)
+            ));
+        }
         let bot_index = self.selected;
-        if self.bots[bot_index].provider.is_leader() {
-            // Leader never invokes a CLI: it records the user's turn in the
-            // group's Markdown transcript and shows a short receipt.
-            let group_name = self
-                .group_for_bot(bot_index)
-                .map(|group| group.name.clone());
-            let receipt = match &group_name {
-                Some(name) => trf!("已记录到 ~/.isme/chat/{}.md", name),
-                None => i18n::t("已记录（该 Leader 未关联分组）").to_string(),
-            };
-            {
-                let history = &mut self.histories[bot_index];
-                Self::trim_history(history, 2);
-                history.push(Message::user(prompt.clone()));
-                history.push(Message::assistant_done(receipt, i18n::t("已记录")));
-            }
-            if let Some(name) = group_name {
-                match config::chat_dir()
-                    .and_then(|root| config::append_group_chat(&root, &name, "用户", &prompt))
-                {
-                    Ok(()) => {}
-                    Err(err) => {
-                        append_warning(&mut self.config_warning, trf!("写入分组记录失败：{}", err));
-                    }
-                }
-            }
-            self.refresh_group_chat_view(true);
-            self.prompt_input
-                .update(cx, |input, cx| input.set_text("", window, cx));
-            let sent_id = self.bots[bot_index].id.clone();
-            self.composer_drafts.remove(&sent_id);
-            self.composer_error = None;
-            self.composer_notice = None;
-            if self.clear_choice == Some(bot_index) {
-                self.clear_choice = None;
-            }
-            self.persist_histories();
-            self.scroll_transcript_for(bot_index);
+        let cwd = self
+            .effective_bot(&self.bots[bot_index])
+            .map(|bot| bot.cwd)
+            .unwrap_or_default();
+        let now = budget::now_secs();
+        if self.global.dedupe_requests
+            && budget::is_duplicate(
+                &self.recent_submits,
+                &self.bots[bot_index].id,
+                &prompt,
+                &cwd,
+                now,
+                budget::DEDUPE_WINDOW_SECS,
+            )
+        {
+            self.composer_notice =
+                Some(i18n::t("与上一次提交完全相同且间隔很短，已跳过重复请求。").to_string());
             cx.notify();
             return;
         }
         let memory_refs = self.selected_chat_memory_refs(bot_index);
+        let bot_id = self.bots[bot_index].id.clone();
+        let recent_prompt = prompt.clone();
         match self.launch_run(
             bot_index,
-            prompt,
-            "用户".to_string(),
-            Vec::new(),
-            memory_refs,
+            RunSubmission {
+                prompt,
+                speaker: "用户".to_string(),
+                chain_used: Vec::new(),
+                memory_refs,
+                task_id: None,
+                group_context: String::new(),
+            },
             cx,
         ) {
             Ok(()) => {
+                budget::push_recent(
+                    &mut self.recent_submits,
+                    budget::RecentSubmit {
+                        bot_id,
+                        prompt: recent_prompt,
+                        cwd,
+                        at: budget::now_secs(),
+                    },
+                    now,
+                    budget::DEDUPE_WINDOW_SECS,
+                );
                 self.prompt_input
                     .update(cx, |input, cx| input.set_text("", window, cx));
                 let sent_id = self.bots[bot_index].id.clone();
                 self.composer_drafts.remove(&sent_id);
+                self.composer_attachments.remove(&sent_id);
                 self.composer_error = None;
                 self.composer_notice = None;
                 if self.clear_choice == Some(bot_index) {
@@ -2772,23 +4748,122 @@ impl LightAgent {
         }
     }
 
+    /// 估算某机器人一次请求的输入拆分（角色、Skills、记忆、任务），供发送前预算闸门与自动触发检查共用。
+    /// Estimates the input breakdown for one bot run (persona, Skills, memory, task), shared by pre-flight gates.
+    fn estimate_run_text_budget(
+        &self,
+        bot_index: usize,
+        prompt: &str,
+        memory_refs: &[String],
+    ) -> budget::PromptBudget {
+        let ratio = usage::calibration_ratio(&self.usage);
+        let Some(bot) = self.bots.get(bot_index) else {
+            return budget::PromptBudget {
+                task: usage::estimate_tokens_calibrated(prompt, ratio),
+                ..Default::default()
+            };
+        };
+        let fixed = config::compose_persona_prompt(&bot.role, &bot.system_prompt);
+        let selected = self.selected_chat_skill_ids(bot_index);
+        let skills_text = if self.global.lean_context {
+            budget::skill_manifest_block(&self.skills, &selected)
+        } else {
+            skills::instruction_block_for(&self.skills, &selected)
+        }
+        .unwrap_or_default();
+        let memory_bytes = memory::memory_dir()
+            .map(|root| {
+                memory::estimate_chat_memory_bytes(&root, memory_refs, self.global.lean_context)
+            })
+            .unwrap_or(0);
+        budget::estimate_prompt_calibrated(&fixed, &skills_text, memory_bytes, prompt, ratio)
+    }
+
+    /// 记录一次内部辅助任务（凝练 / 记忆合并 / 展示自我报告）的 token 消耗。
+    /// Records token usage for one internal auxiliary task.
+    fn record_internal_usage(
+        &mut self,
+        bot: &BotConfig,
+        sample: Option<usage::UsageSample>,
+        prompt: &str,
+        output: &str,
+    ) {
+        let sample = sample.unwrap_or_else(|| usage::UsageSample::estimate(prompt, output));
+        self.usage.record_internal(
+            &usage::today_key(),
+            &bot.id,
+            &bot.name,
+            bot.provider.label(),
+            sample,
+        );
+        self.persist_usage();
+        if self.usage_popover.is_some() {
+            self.refresh_usage_cells();
+        }
+    }
+
+    /// 返回内部辅助任务使用的机器人配置；未指定时沿用传入机器人。
+    /// Returns the bot config for internal tasks, falling back to the given bot.
+    fn internal_bot_for(&self, fallback: &BotConfig) -> BotConfig {
+        let id = self.global.internal_bot_id.trim();
+        if id.is_empty() {
+            return fallback.clone();
+        }
+        self.bots
+            .iter()
+            .find(|bot| bot.id == id)
+            .cloned()
+            .unwrap_or_else(|| fallback.clone())
+    }
+
     /// 校验并启动一次 CLI 运行（用户提交与通知触发共用）。
     /// Validates and starts a CLI run for bot_index; shared by composer submissions and notification-triggered runs.
     fn launch_run(
         &mut self,
         bot_index: usize,
-        prompt: String,
-        speaker: String,
-        chain_used: Vec<String>,
-        memory_refs: Vec<String>,
+        req: RunSubmission,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if bot_index >= self.bots.len() || self.bots[bot_index].provider.is_leader() {
+        let RunSubmission {
+            prompt,
+            speaker,
+            chain_used,
+            memory_refs,
+            task_id,
+            group_context,
+        } = req;
+        if bot_index >= self.bots.len() {
             return Err(i18n::t("目标机器人不可执行任务").to_string());
+        }
+        if self.bot_retiring(bot_index) {
+            return Err(trf!(
+                "该机器人已执行满 {} 轮任务，正在优化项目 AGENTS.md 并即将自动销毁。",
+                self.lifecycle_rounds_for_index(bot_index)
+            ));
         }
         if self.bot_busy(bot_index) {
             return Err(i18n::t("该机器人有任务正在运行，请先等待结束。").to_string());
         }
+        let task_id = match task_id {
+            Some(id) if self.tasks.tasks.iter().any(|task| task.id == id) => id,
+            _ => {
+                let bot = &self.bots[bot_index];
+                tasks::enqueue(
+                    &mut self.tasks,
+                    tasks::NewTask {
+                        bot_id: bot.id.clone(),
+                        bot_name: bot.name.clone(),
+                        prompt: prompt.clone(),
+                        speaker: speaker.clone(),
+                        source: tasks::TaskSource::Manual,
+                        chain_used: chain_used.clone(),
+                        max_retries: tasks::MAX_RETRIES,
+                    },
+                )
+                .id
+            }
+        };
+        self.persist_tasks();
         // Apply 设置's global defaults to this run's clone only: an empty cwd
         // follows the default project directory and global env vars are merged
         // under the bot's own env (bot value wins). Stored bots are untouched.
@@ -2798,10 +4873,11 @@ impl LightAgent {
         } else {
             None
         };
-        if let Some((index, path)) = &self.workspace_override {
-            if *index == bot_index && remote_host.is_none() {
-                bot.cwd = path.to_string_lossy().into_owned();
-            }
+        if let Some((index, path)) = &self.workspace_override
+            && *index == bot_index
+            && remote_host.is_none()
+        {
+            bot.cwd = path.to_string_lossy().into_owned();
         }
         // Each bot binds its own role, system prompt and Skill selection.
         // Skills stay in memory here (not persisted into bots.json) beyond the
@@ -2811,14 +4887,26 @@ impl LightAgent {
         // the persona / Skill text is merged into the system prompt below.
         let memory_bot = bot.clone();
         let persona = config::compose_persona_prompt(&bot.role, &bot.system_prompt);
-        let skill_block = skills::instruction_block_for(&self.skills, &selected_skills);
+        let skill_block = if self.global.lean_context {
+            budget::skill_manifest_block(&self.skills, &selected_skills)
+        } else {
+            skills::instruction_block_for(&self.skills, &selected_skills)
+        };
         // Memory files the user checked in the composer are read up front so
         // unreadable or oversized selections fail before anything is spawned.
         let memory_block = if memory_refs.is_empty() {
             String::new()
         } else {
             let root = memory::memory_dir()?;
-            memory::build_chat_memory_block(&root, &memory_refs)?
+            if self.global.lean_context {
+                memory::build_chat_memory_excerpt_block(
+                    &root,
+                    &memory_refs,
+                    budget::MEMORY_EXCERPT_CHARS,
+                )?
+            } else {
+                memory::build_chat_memory_block(&root, &memory_refs)?
+            }
         };
         let mut run_prompt = prompt.clone();
         if bot.provider.supports_system_prompt() {
@@ -2850,6 +4938,11 @@ impl LightAgent {
             // sees them as reference context regardless of system-prompt support.
             run_prompt = format!("{memory_block}\n\n---\n\n{run_prompt}");
         }
+        if !group_context.trim().is_empty() {
+            // Shared group chat context is prepended for every group member so
+            // all bots in the same group see the same recent task context.
+            run_prompt = format!("{group_context}\n\n---\n\n{run_prompt}");
+        }
         let invocation = runner::build_invocation(&bot)?;
         // Capturing the workspace baseline walks the local working directory,
         // which may be the whole home folder. Do it on a background thread
@@ -2873,8 +4966,14 @@ impl LightAgent {
             .collect();
         let trigger = if speaker == "用户" {
             i18n::t("用户输入").to_string()
+        } else if speaker == "定时" {
+            i18n::t("定时触发").to_string()
+        } else if speaker == "命令行" {
+            i18n::t("命令行触发").to_string()
         } else if let Some(source) = speaker.strip_prefix("通知 · ") {
             trf!("通知触发（来自机器人「{}」）", source)
+        } else if let Some(source) = speaker.strip_prefix("群任务 · ") {
+            trf!("群任务触发（来自「{}」）", source)
         } else {
             trf!("通知触发（{}）", speaker)
         };
@@ -2912,9 +5011,13 @@ impl LightAgent {
             memory_refs,
             trigger,
         };
+        let checkpoint_bot_id = self.bots[bot_index].id.clone();
+        let checkpoint_bot_name = self.bots[bot_index].name.clone();
+        let checkpoint_reason = prompt.clone();
         if let Some(slot) = self.preparing.get_mut(bot_index) {
             *slot = Some(PreparingRun {
                 chain_used,
+                task_id: task_id.clone(),
                 memory: memory_run,
             });
         }
@@ -2923,6 +5026,19 @@ impl LightAgent {
         let capture_root = invocation.cwd.clone();
         let skip_capture = remote_host.is_some();
         let task = cx.background_spawn(async move {
+            // Capture the pre-task snapshot before spawning the CLI so rollback
+            // can restore the exact original file contents.
+            let snap = if skip_capture {
+                None
+            } else {
+                checkpoint::capture(
+                    &capture_root,
+                    &checkpoint_bot_id,
+                    &checkpoint_bot_name,
+                    &checkpoint_reason,
+                )
+                .ok()
+            };
             let capture = if skip_capture {
                 project::Capture {
                     baseline: project::Baseline::default(),
@@ -2935,19 +5051,22 @@ impl LightAgent {
                 project::capture(&capture_root)
             };
             let spawned = runner::spawn_run(&invocation, &run_prompt);
-            (capture, spawned)
+            (snap, capture, spawned)
         });
         cx.spawn(async move |this, cx| {
-            let (capture, spawned) = task.await;
+            let (snap, capture, spawned) = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.finish_submit(
                     bot_index,
-                    prompt,
-                    speaker,
-                    workspace_root,
-                    remote_host,
-                    capture,
-                    spawned,
+                    SubmitOutcome {
+                        prompt,
+                        speaker,
+                        root: workspace_root,
+                        remote_host,
+                        snap,
+                        capture,
+                        spawned,
+                    },
                     cx,
                 )
             });
@@ -2958,17 +5077,16 @@ impl LightAgent {
 
     /// 后台快照与 CLI 启动就绪后完成提交并创建运行状态。
     /// Completes a submission once the background snapshot and CLI spawn finish.
-    fn finish_submit(
-        &mut self,
-        bot_index: usize,
-        prompt: String,
-        speaker: String,
-        root: PathBuf,
-        remote_host: Option<String>,
-        capture: project::Capture,
-        spawned: Result<(async_channel::Receiver<RunEvent>, Arc<RunControl>), String>,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish_submit(&mut self, bot_index: usize, outcome: SubmitOutcome, cx: &mut Context<Self>) {
+        let SubmitOutcome {
+            prompt,
+            speaker,
+            root,
+            remote_host,
+            snap,
+            capture,
+            spawned,
+        } = outcome;
         let Some(preparing) = self
             .preparing
             .get_mut(bot_index)
@@ -2988,6 +5106,13 @@ impl LightAgent {
         let (rx, control) = match spawned {
             Ok(pair) => pair,
             Err(err) => {
+                tasks::finish_by_id(
+                    &mut self.tasks,
+                    &preparing.task_id,
+                    tasks::TaskStatus::Failed,
+                    &err,
+                );
+                self.persist_tasks();
                 if speaker == "用户" {
                     if bot_index == self.selected {
                         self.composer_error = Some(err);
@@ -3014,13 +5139,41 @@ impl LightAgent {
             history.push(Message::assistant_running());
             idx
         };
-        self.record_group_chat(bot_index, &speaker, &prompt);
+        // Group tasks already recorded the user's message once when it was
+        // posted; the claiming bot replies "收到" instead of echoing it.
+        if !speaker.starts_with("群任务 · ") {
+            self.record_group_chat(bot_index, &speaker, &prompt);
+        }
+        let checkpoint_id = match snap {
+            Some(mut item) => {
+                let id = item.id.clone();
+                item.changed = Vec::new();
+                self.checkpoints.checkpoints.push(item);
+                self.persist_checkpoints();
+                id
+            }
+            None => String::new(),
+        };
+        if let Some(task) = self
+            .tasks
+            .tasks
+            .iter_mut()
+            .find(|task| task.id == preparing.task_id)
+        {
+            task.checkpoint_id = checkpoint_id.clone();
+        }
+        tasks::start_by_id(&mut self.tasks, &preparing.task_id);
+        self.persist_tasks();
         if let Some(slot) = self.active.get_mut(bot_index) {
             *slot = Some(ActiveRun {
                 msg_idx,
                 control,
                 started: Instant::now(),
                 chain_used: preparing.chain_used,
+                task_id: preparing.task_id.clone(),
+                checkpoint_id,
+                usage: None,
+                usage_prompt: preparing.memory.effective_task.clone(),
                 memory: preparing.memory,
             });
         }
@@ -3065,31 +5218,44 @@ impl LightAgent {
                 self.start_workspace_watch(bot_index, cx);
             }
         }
-        let bot_id = self.bots[bot_index].id.clone();
-        // Only this bot's own dialog / thinking view scrolls with its run; a
+        // Only this bot's own dialog view scrolls with its run; a
         // background run never moves the dialog the user is currently viewing.
         self.scroll_transcript_for(bot_index);
-        self.scroll_thinking_for(bot_index);
-        if follow_workspace {
-            self.thinking_copied = None;
-        }
-        self.thinking
-            .entry(bot_id)
-            .or_insert_with(ThinkState::new)
-            .start_run();
         self.persist_histories();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            while let Ok(event) = rx.recv().await {
-                let finished = matches!(event, RunEvent::Finished { .. });
+            // Coalesce queued stream events into one UI update / notify per
+            // batch: high-frequency CLI output otherwise rebuilds the whole
+            // view tree for every 8 KB chunk.
+            let mut batch = Vec::with_capacity(32);
+            'events: loop {
+                let first = match rx.recv().await {
+                    Ok(event) => event,
+                    Err(_) => break,
+                };
+                batch.push(first);
+                let mut finished = matches!(batch[0], RunEvent::Finished { .. });
+                while !finished && batch.len() < 64 {
+                    match rx.try_recv() {
+                        Ok(event) => {
+                            finished = matches!(event, RunEvent::Finished { .. });
+                            batch.push(event);
+                        }
+                        Err(_) => break,
+                    }
+                }
                 let ok = this
                     .update(cx, |this, cx| {
-                        this.handle_run_event(bot_index, msg_idx, event, cx)
+                        for event in batch.drain(..) {
+                            this.handle_run_event(bot_index, msg_idx, event, cx);
+                        }
+                        this.scroll_transcript_for(bot_index);
+                        cx.notify();
                     })
                     .is_ok();
                 if finished || !ok {
-                    break;
+                    break 'events;
                 }
             }
             let _ = this.update(cx, |this, cx| {
@@ -3102,19 +5268,26 @@ impl LightAgent {
     /// 裁剪消息历史到大小预算内，保留最近的若干条。
     /// Trims a history vector down to the size budget, keeping the newest messages.
     fn trim_history(history: &mut Vec<Message>, reserve: usize) {
-        while history.len() + reserve > HISTORY_MAX_MESSAGES {
-            history.remove(0);
+        // 一次性裁掉超出的最旧消息（避免循环 remove(0) 反复搬移整个 Vec）。
+        let excess = (history.len() + reserve).saturating_sub(HISTORY_MAX_MESSAGES);
+        if excess > 0 {
+            history.drain(..excess.min(history.len()));
         }
         let budget = HISTORY_MAX_BYTES.saturating_sub(256 * 1024);
         let mut total: usize = history.iter().map(Message::bytes).sum();
-        while total > budget && history.len() > 1 {
-            let removed = history.remove(0);
-            total = total.saturating_sub(removed.bytes());
+        if total <= budget || history.len() <= 1 {
+            return;
         }
+        let mut cut = 0usize;
+        while total > budget && cut + 1 < history.len() {
+            total = total.saturating_sub(history[cut].bytes());
+            cut += 1;
+        }
+        history.drain(..cut);
     }
 
-    /// 处理一条运行事件（文本、思考、工具、完成等）。
-    /// Handles one run event (text, thinking, activity, finished) for a bot.
+    /// 处理一条运行事件（文本、日志、完成等）。
+    /// Handles one run event (text, stderr, finished) for a bot.
     fn handle_run_event(
         &mut self,
         bot_index: usize,
@@ -3128,7 +5301,6 @@ impl LightAgent {
             .and_then(|slot| slot.as_ref())
             .filter(|active| active.msg_idx == msg_idx)
             .map(|active| active.started.elapsed());
-        let bot_id = self.bots.get(bot_index).map(|bot| bot.id.clone());
         let mut finished = false;
         let mut failure: Option<String> = None;
         {
@@ -3147,40 +5319,10 @@ impl LightAgent {
                         runner::STDOUT_CAP,
                         &mut message.truncated,
                     );
-                    if let Some(think) = bot_id.as_ref().and_then(|id| self.thinking.get_mut(id)) {
-                        if !text.trim().is_empty() {
-                            think.close_thought();
-                        }
-                    }
                 }
-                RunEvent::Thinking(text) => {
-                    if let Some(think) = bot_id.as_ref().and_then(|id| self.thinking.get_mut(id)) {
-                        think.append_thought(&text);
-                    }
-                }
-                RunEvent::Rollback {
-                    text_bytes,
-                    thinking_bytes,
-                } => {
+                RunEvent::Rollback { text_bytes } => {
                     if text_bytes > 0 {
                         rollback_bytes(&mut message.content, text_bytes);
-                    }
-                    if thinking_bytes > 0 {
-                        if let Some(think) =
-                            bot_id.as_ref().and_then(|id| self.thinking.get_mut(id))
-                        {
-                            think.rollback_thought(thinking_bytes);
-                        }
-                    }
-                }
-                RunEvent::Phase(phase) => {
-                    if let Some(think) = bot_id.as_ref().and_then(|id| self.thinking.get_mut(id)) {
-                        think.phase = phase;
-                    }
-                }
-                RunEvent::Activity(activity) => {
-                    if let Some(think) = bot_id.as_ref().and_then(|id| self.thinking.get_mut(id)) {
-                        think.upsert_activity(activity);
                     }
                 }
                 RunEvent::Stderr(text) => {
@@ -3191,14 +5333,26 @@ impl LightAgent {
                         &mut message.log_truncated,
                     );
                 }
+                RunEvent::Usage(sample) => {
+                    if let Some(active) = self
+                        .active
+                        .get_mut(bot_index)
+                        .and_then(|slot| slot.as_mut())
+                        .filter(|active| active.msg_idx == msg_idx)
+                    {
+                        active.usage = Some(sample);
+                    }
+                }
                 RunEvent::Finished {
                     code,
                     signal,
                     cancelled,
+                    timed_out,
                     stdout_truncated,
                     stderr_truncated,
                 } => {
                     finished = true;
+                    message.timestamp = Some(tasks::unix_now());
                     if stdout_truncated {
                         message.truncated = true;
                     }
@@ -3206,7 +5360,15 @@ impl LightAgent {
                         message.log_truncated = true;
                     }
                     let duration = format_duration(elapsed.unwrap_or_default());
-                    if cancelled {
+                    if timed_out {
+                        let limit = self
+                            .bots
+                            .get(bot_index)
+                            .map(|bot| bot.timeout_secs)
+                            .unwrap_or(0);
+                        message.status = RunStatus::Failed;
+                        message.detail = trf!("超时（{} 秒）· {}", limit, duration);
+                    } else if cancelled {
                         message.status = RunStatus::Cancelled;
                         message.detail = trf!("已停止 · {}", duration);
                     } else if code == Some(0) {
@@ -3247,28 +5409,70 @@ impl LightAgent {
                 .filter(|active| active.msg_idx == msg_idx)
                 .map(|active| active.chain_used.clone())
                 .unwrap_or_default();
+            let active_task_id = self
+                .active
+                .get(bot_index)
+                .and_then(|slot| slot.as_ref())
+                .filter(|active| active.msg_idx == msg_idx)
+                .map(|active| active.task_id.clone())
+                .unwrap_or_default();
+            let active_checkpoint_id = self
+                .active
+                .get(bot_index)
+                .and_then(|slot| slot.as_ref())
+                .filter(|active| active.msg_idx == msg_idx)
+                .map(|active| active.checkpoint_id.clone())
+                .unwrap_or_default();
             let active_memory = self
                 .active
                 .get(bot_index)
                 .and_then(|slot| slot.as_ref())
                 .filter(|active| active.msg_idx == msg_idx)
                 .map(|active| active.memory.clone());
-            if let Some(think) = bot_id.as_ref().and_then(|id| self.thinking.get_mut(id)) {
-                think.finish(elapsed.unwrap_or_default());
-                if let Some(reason) = failure {
-                    if !think.current_run_has_detail() {
-                        think.push_run_error(reason);
+            // 记录本次 CLI 的 token 消耗：优先真实 usage，缺失时按任务文本与答复估算。
+            // Record this run's token usage: prefer real usage, fall back to text estimates.
+            if let Some(active) = self
+                .active
+                .get(bot_index)
+                .and_then(|slot| slot.as_ref())
+                .filter(|active| active.msg_idx == msg_idx)
+            {
+                let answer = self
+                    .histories
+                    .get(bot_index)
+                    .and_then(|history| history.get(msg_idx))
+                    .map(|message| message.content.as_str())
+                    .unwrap_or("");
+                let sample = active
+                    .usage
+                    .unwrap_or_else(|| usage::UsageSample::estimate(&active.usage_prompt, answer));
+                let baseline = usage::estimate_tokens(&active.usage_prompt);
+                if let Some(bot) = self.bots.get(bot_index) {
+                    if !sample.estimated && sample.input_tokens > 0 {
+                        self.usage.record_calibration(baseline, sample.input_tokens);
+                    }
+                    self.usage.record(
+                        &usage::today_key(),
+                        &bot.id,
+                        &bot.name,
+                        bot.provider.label(),
+                        sample,
+                    );
+                    self.persist_usage();
+                    if self.usage_popover.is_some() {
+                        self.refresh_usage_cells();
                     }
                 }
             }
-            if let Some(slot) = self.active.get_mut(bot_index) {
-                if slot
+            if let Some(slot) = self.active.get_mut(bot_index)
+                && slot
                     .as_ref()
                     .is_some_and(|active| active.msg_idx == msg_idx)
-                {
-                    *slot = None;
-                }
+            {
+                *slot = None;
             }
+            // 生命周期：每轮任务结束累计一次，满 100 轮进入销毁前 AGENTS.md 精炼流程。
+            self.on_bot_round_finished(bot_index, cx);
             if let Some(speaker) = self.bots.get(bot_index).map(|bot| bot.name.clone()) {
                 let answer = self
                     .histories
@@ -3282,32 +5486,95 @@ impl LightAgent {
                         }
                     })
                     .unwrap_or_default();
-                self.record_group_chat(bot_index, &speaker, &answer);
+                let is_group_task = !active_task_id.is_empty()
+                    && self.group_tasks.tasks.iter().any(|job| {
+                        job.status == group_task::GroupTaskStatus::Claimed
+                            && job.linked_task_id == active_task_id
+                    });
+                if is_group_task {
+                    if done || failure.is_some() {
+                        let detail = if done {
+                            self.histories
+                                .get(bot_index)
+                                .and_then(|history| history.get(msg_idx))
+                                .map(|m| m.content.clone())
+                                .unwrap_or_default()
+                        } else {
+                            failure.clone().unwrap_or_default()
+                        };
+                        self.finish_group_task_reply(&active_task_id, done, &detail);
+                    } else if let Some(job) = self.group_tasks.tasks.iter_mut().find(|job| {
+                        job.status == group_task::GroupTaskStatus::Claimed
+                            && job.linked_task_id == active_task_id
+                    }) {
+                        job.status = group_task::GroupTaskStatus::Cancelled;
+                        job.finished_at = Some(tasks::unix_now());
+                        self.persist_group_tasks();
+                    }
+                } else {
+                    self.record_group_chat(bot_index, &speaker, &answer);
+                }
             }
             // 思维沉淀：每轮任务结束（完成 / 失败 / 取消）都写入一份完整的工程上下文。
             let memory_written =
                 self.write_memory_record(bot_index, msg_idx, active_memory, elapsed);
-            if memory_written && self.view == View::Memory {
+            if memory_written.is_some()
+                && self.view == View::Studio
+                && self.studio_tab == StudioTab::Memory
+            {
                 self.reload_memory(cx);
+            }
+            // 群聊思维沉淀：群任务每轮结束后追加该轮完整记忆，只增不减、不记录聊天信息。
+            if let Some(markdown) = memory_written
+                && !active_task_id.is_empty()
+            {
+                self.append_group_memory(&active_task_id, &markdown);
+            }
+            if !active_checkpoint_id.is_empty()
+                && let Some(item) = self
+                    .checkpoints
+                    .checkpoints
+                    .iter_mut()
+                    .find(|item| item.id == active_checkpoint_id)
+            {
+                let had_changes = !item.changed.is_empty();
+                let changed = checkpoint::refresh_changes(item);
+                if changed > 0 || had_changes {
+                    self.persist_checkpoints();
+                }
+            }
+            if !active_task_id.is_empty() {
+                let (status, error) = if done {
+                    (tasks::TaskStatus::Done, String::new())
+                } else {
+                    (
+                        tasks::TaskStatus::Failed,
+                        failure
+                            .clone()
+                            .unwrap_or_else(|| i18n::t("运行失败").to_string()),
+                    )
+                };
+                if tasks::finish_by_id(&mut self.tasks, &active_task_id, status, &error) {
+                    self.persist_tasks();
+                }
             }
             if done {
                 // Successful completion fans out to every enabled outgoing
                 // notification rule that has not fired yet in this chain.
-                self.enqueue_notify_for(bot_index, msg_idx, chain_used);
+                self.enqueue_notify_for(bot_index, msg_idx, chain_used, cx);
             }
             self.persist_histories();
-            self.persist_thinking();
+            self.pump_persisted_tasks(cx);
             // One last refresh so the pane settles on the final workspace state.
             if self.workspace.bot == bot_index && self.workspace.remote.is_none() {
                 let _ = self.spawn_workspace_refresh(bot_index, cx);
             }
             self.pump_notify_queue(cx);
+            self.pump_group_tasks(cx);
         }
-        // Scroll only this bot's own dialog / thinking handles; the bot the
-        // user happens to be viewing (possibly another bot) is never moved.
-        self.scroll_thinking_for(bot_index);
-        self.scroll_transcript_for(bot_index);
-        cx.notify();
+        // Scrolling and `cx.notify()` are performed once per event batch by
+        // the caller, so only this bot's own handles move and no other bot's
+        // view is disturbed.
     }
 
     /// 输出通道意外关闭时清理该次运行。
@@ -3332,25 +5599,34 @@ impl LightAgent {
             .get(bot_index)
             .and_then(|slot| slot.as_ref())
             .map(|active| active.memory.clone());
+        let active_task_id = self
+            .active
+            .get(bot_index)
+            .and_then(|slot| slot.as_ref())
+            .map(|active| active.task_id.clone())
+            .unwrap_or_default();
         if let Some(slot) = self.active.get_mut(bot_index) {
             *slot = None;
         }
+        self.on_bot_round_finished(bot_index, cx);
         if let Some(message) = self
             .histories
             .get_mut(bot_index)
             .and_then(|history| history.get_mut(msg_idx))
+            && matches!(message.status, RunStatus::Running | RunStatus::Stopping)
         {
-            if matches!(message.status, RunStatus::Running | RunStatus::Stopping) {
-                message.status = RunStatus::Failed;
-                message.detail = i18n::t("失败 · 输出通道意外关闭").to_string();
-            }
+            message.status = RunStatus::Failed;
+            message.detail = i18n::t("失败 · 输出通道意外关闭").to_string();
+            message.timestamp = Some(tasks::unix_now());
         }
-        let bot_id = self.bots.get(bot_index).map(|bot| bot.id.clone());
-        if let Some(think) = bot_id.as_ref().and_then(|id| self.thinking.get_mut(id)) {
-            if think.running {
-                think.finish(elapsed);
-                think.phase = i18n::t("输出通道意外关闭").to_string();
-            }
+        if !active_task_id.is_empty() {
+            tasks::finish_by_id(
+                &mut self.tasks,
+                &active_task_id,
+                tasks::TaskStatus::Failed,
+                "输出通道意外关闭",
+            );
+            self.persist_tasks();
         }
         if let Some(speaker) = self.bots.get(bot_index).map(|bot| bot.name.clone()) {
             let answer = self
@@ -3365,44 +5641,348 @@ impl LightAgent {
                     }
                 })
                 .unwrap_or_default();
-            self.record_group_chat(bot_index, &speaker, &answer);
+            let is_group_task = !active_task_id.is_empty()
+                && self.group_tasks.tasks.iter().any(|job| {
+                    job.status == group_task::GroupTaskStatus::Claimed
+                        && job.linked_task_id == active_task_id
+                });
+            if is_group_task {
+                self.finish_group_task_reply(&active_task_id, false, &answer);
+            } else {
+                self.record_group_chat(bot_index, &speaker, &answer);
+            }
         }
         // 输出通道意外关闭同样落一份记忆，方便事后回看这一轮发生了什么。
         let memory_written =
             self.write_memory_record(bot_index, msg_idx, active_memory, Some(elapsed));
-        if memory_written && self.view == View::Memory {
+        if memory_written.is_some()
+            && self.view == View::Studio
+            && self.studio_tab == StudioTab::Memory
+        {
             self.reload_memory(cx);
         }
+        if let Some(markdown) = memory_written
+            && !active_task_id.is_empty()
+        {
+            self.append_group_memory(&active_task_id, &markdown);
+        }
         self.persist_histories();
-        self.persist_thinking();
         if self.workspace.bot == bot_index && self.workspace.remote.is_none() {
             let _ = self.spawn_workspace_refresh(bot_index, cx);
         }
-        self.scroll_thinking_for(bot_index);
         self.scroll_transcript_for(bot_index);
+        self.pump_persisted_tasks(cx);
         self.pump_notify_queue(cx);
+        self.pump_group_tasks(cx);
         cx.notify();
     }
 
-    /// 把本轮完整上下文写入思维沉淀，返回是否成功写入。
-    /// Writes this run's complete context into the Memory Warehouse (~/.isme/memory/<bot>/<date>/<bot>_<created>.md); returns true when a file was written.
+    /// 生命周期：每轮任务结束累计一次，达到生效轮数上限后进入销毁前 AGENTS.md 精炼流程。
+    /// Increments the bot's round counter and enqueues pre-retirement AGENTS.md refinement at the limit.
+    fn on_bot_round_finished(&mut self, bot_index: usize, cx: &mut Context<Self>) {
+        let limit = self.lifecycle_rounds_for_index(bot_index);
+        let Some(bot) = self.bots.get_mut(bot_index) else {
+            return;
+        };
+        if self.retiring_bot_ids.contains(&bot.id) || (limit > 0 && bot.run_rounds >= limit) {
+            return;
+        }
+        bot.run_rounds = bot.run_rounds.saturating_add(1);
+        let reached_limit = limit > 0 && bot.run_rounds >= limit;
+        let bot_name = bot.name.clone();
+        let bot_id = bot.id.clone();
+        self.persist_bots();
+        if reached_limit {
+            self.retiring_bot_ids.push_back(bot_id);
+            self.lifecycle_notice = Some(trf!(
+                "机器人「{}」已执行满 {} 轮任务，正在优化项目 AGENTS.md，完成后将自动销毁。",
+                bot_name,
+                limit
+            ));
+            self.lifecycle_error = false;
+            self.pump_retire_queue(cx);
+        }
+        cx.notify();
+    }
+
+    /// 串行处理满 100 轮的机器人：先精炼 AGENTS.md，再自动销毁。
+    /// Drains the retirement queue one bot at a time, refining AGENTS.md before deletion.
+    fn pump_retire_queue(&mut self, cx: &mut Context<Self>) {
+        if self.agents_md_job.is_some() {
+            return;
+        }
+        while let Some(bot_id) = self.retiring_bot_ids.pop_front() {
+            let Some(bot_index) = self.bots.iter().position(|bot| bot.id == bot_id) else {
+                continue;
+            };
+            let bot_name = self.bots[bot_index].name.clone();
+            let window_handle = self.window_handle;
+            let started = self.start_agents_md_refinement(bot_index);
+            match started {
+                Ok((rx, control)) => {
+                    self.retiring_bot_ids.push_front(bot_id.clone());
+                    self.agents_md_seq += 1;
+                    let seq = self.agents_md_seq;
+                    self.agents_md_job = Some(AgentsMdJob {
+                        seq,
+                        bot_id: bot_id.clone(),
+                        control,
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let mut stdout = String::new();
+                        let mut stdout_truncated = false;
+                        let mut outcome = None;
+                        while let Ok(event) = rx.recv().await {
+                            match event {
+                                RunEvent::Stdout(text) => append_capped(
+                                    &mut stdout,
+                                    &text,
+                                    runner::STDOUT_CAP,
+                                    &mut stdout_truncated,
+                                ),
+                                RunEvent::Finished {
+                                    code, cancelled, ..
+                                } => {
+                                    outcome = Some((code, cancelled));
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        let _ = cx.update_window(window_handle, |_, window, app| {
+                            let _ = this.update(app, |this, cx| {
+                                this.finish_agents_md_refinement(
+                                    seq,
+                                    &bot_id,
+                                    &bot_name,
+                                    CliOutcome { stdout, outcome },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+                Err(err) => {
+                    append_warning(
+                        &mut self.config_warning,
+                        trf!("机器人「{}」销毁前优化 AGENTS.md 失败：{}", bot_name, err),
+                    );
+                    let bot_id_for_task = bot_id.clone();
+                    let bot_name_for_task = bot_name.clone();
+                    cx.spawn(async move |this, cx| {
+                        let _ = cx.update_window(window_handle, |_, window, app| {
+                            let _ = this.update(app, |this, cx| {
+                                this.finish_agents_md_refinement(
+                                    0,
+                                    &bot_id_for_task,
+                                    &bot_name_for_task,
+                                    CliOutcome {
+                                        stdout: String::new(),
+                                        outcome: None,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 构建销毁前的项目 AGENTS.md 精炼调用：本地用只读快照 + 无工具 CLI，远端由 CLI 自行写回。
+    /// Builds the AGENTS.md refinement invocation for the retiring bot's project.
+    fn start_agents_md_refinement(
+        &mut self,
+        bot_index: usize,
+    ) -> Result<(async_channel::Receiver<RunEvent>, Arc<RunControl>), String> {
+        let bot = self.bots.get(bot_index).ok_or("机器人不存在")?.clone();
+        let mut effective = self.effective_bot(&bot)?;
+        if let Some((idx, path)) = &self.workspace_override
+            && *idx == bot_index
+            && !effective.is_remote()
+        {
+            effective.cwd = path.to_string_lossy().into_owned();
+        }
+        let remote = effective.is_remote();
+        let cwd = if remote {
+            PathBuf::from(effective.cwd.trim())
+        } else {
+            config::expand_tilde(&effective.cwd)?
+        };
+        let mut worker = self.effective_bot(&self.internal_bot_for(&bot))?;
+        worker.cwd = effective.cwd.clone();
+        worker.ssh_host = effective.ssh_host.clone();
+        worker.ssh_port = effective.ssh_port.clone();
+        worker.ssh_key = effective.ssh_key.clone();
+        worker.ssh_extra_args = effective.ssh_extra_args.clone();
+        worker.system_prompt.clear();
+        worker.role.clear();
+        worker.skill_ids = None;
+        worker.approve_project = false;
+        worker.timeout_secs = AGENTS_MD_TIMEOUT_SECS;
+        worker.tools_allow.clear();
+        worker.tools_deny.clear();
+        let prompt = if remote {
+            worker.tools_preset = "default".to_string();
+            if worker.provider.permission_modes().contains(&"accept_edits") {
+                worker.permission_mode = "accept_edits".to_string();
+            }
+            agents_md::build_remote_prompt(&cwd, false)
+        } else {
+            worker.tools_preset = "no_tools".to_string();
+            let existing = agents_md::read_existing(&cwd)?;
+            let snapshot = agents_md::project_snapshot(&cwd);
+            agents_md::build_prompt(&cwd, &snapshot, existing.as_deref())
+        };
+        let invocation = runner::build_invocation_plain(&worker)?;
+        runner::spawn_run(&invocation, &prompt)
+    }
+
+    /// AGENTS.md 精炼结束：本地校验并写回（含备份），随后自动销毁该机器人。
+    /// Finishes AGENTS.md refinement, writes the validated document locally, then retires the bot.
+    fn finish_agents_md_refinement(
+        &mut self,
+        seq: u64,
+        bot_id: &str,
+        bot_name: &str,
+        cli: CliOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if seq > 0
+            && self
+                .agents_md_job
+                .as_ref()
+                .is_some_and(|job| job.seq != seq || job.bot_id != bot_id)
+        {
+            return;
+        }
+        self.agents_md_job.take();
+        let CliOutcome { stdout, outcome } = cli;
+        let ok = matches!(outcome, Some((Some(0), false)));
+        let remote = self
+            .bots
+            .iter()
+            .find(|bot| bot.id == bot_id)
+            .is_some_and(|bot| bot.is_remote());
+        let detail: String;
+        if !ok {
+            self.lifecycle_error = true;
+            detail = i18n::t("AGENTS.md 优化失败").to_string();
+        } else if remote {
+            detail = i18n::t("已由远程 CLI 优化 AGENTS.md").to_string();
+        } else {
+            let cwd = self
+                .bots
+                .iter()
+                .position(|bot| bot.id == bot_id)
+                .and_then(|index| {
+                    let bot = &self.bots[index];
+                    let mut cwd = self.effective_bot(bot).ok()?.cwd.trim().to_string();
+                    if let Some((override_index, path)) = &self.workspace_override
+                        && *override_index == index
+                    {
+                        cwd = path.to_string_lossy().into_owned();
+                    }
+                    config::expand_tilde(&cwd).ok()
+                });
+            match cwd {
+                Some(cwd) if cwd.is_dir() => {
+                    let backup = config::config_dir().ok().and_then(|dir| {
+                        let (stamp, _) = memory::now_stamp();
+                        match agents_md::backup_existing(
+                            &cwd,
+                            &dir.join("agents_md_backup"),
+                            &stamp,
+                        ) {
+                            Ok(path) => path,
+                            Err(err) => {
+                                append_warning(
+                                    &mut self.config_warning,
+                                    trf!("备份 AGENTS.md 失败：{}", err),
+                                );
+                                None
+                            }
+                        }
+                    });
+                    match agents_md::write_agents_md(&cwd, &stdout) {
+                        Ok(path) => {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| agents_md::AGENTS_FILE.to_string());
+                            detail = if backup.is_some() {
+                                trf!("已压缩精炼 {}（旧版已备份）", name)
+                            } else {
+                                trf!("已根据项目创建 {}", name)
+                            };
+                        }
+                        Err(err) => {
+                            self.lifecycle_error = true;
+                            detail = trf!("AGENTS.md 写入失败：{}", err);
+                            append_warning(
+                                &mut self.config_warning,
+                                trf!("机器人「{}」销毁前写入 AGENTS.md 失败：{}", bot_name, err),
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    self.lifecycle_error = true;
+                    detail = i18n::t("AGENTS.md 写入失败：工作目录不可用").to_string();
+                }
+            }
+        }
+        self.retiring_bot_ids.retain(|id| id != bot_id);
+        let rounds = self
+            .bots
+            .iter()
+            .find(|bot| bot.id == bot_id)
+            .map(|bot| self.lifecycle_rounds_for(bot))
+            .unwrap_or(self.global.bot_lifecycle_rounds);
+        if let Some(index) = self.bots.iter().position(|bot| bot.id == bot_id) {
+            self.delete_selected_bot(index, window, cx);
+        }
+        self.lifecycle_notice = Some(if self.lifecycle_error {
+            trf!(
+                "机器人「{}」已执行满 {} 轮，{}，现已自动销毁。",
+                bot_name,
+                rounds,
+                detail
+            )
+        } else {
+            trf!(
+                "机器人「{}」已执行满 {} 轮，{}，现已自动销毁；项目文件与思维沉淀已保留。",
+                bot_name,
+                rounds,
+                detail
+            )
+        });
+        self.pump_retire_queue(cx);
+        cx.notify();
+    }
+
+    /// 把本轮完整上下文写入思维沉淀，成功时返回完整记忆 Markdown 供群聊思维沉淀追加。
+    /// Writes this run's complete context into the Memory Warehouse and returns its Markdown on success.
     fn write_memory_record(
         &mut self,
         bot_index: usize,
         msg_idx: usize,
         pending: Option<MemoryRun>,
         elapsed: Option<Duration>,
-    ) -> bool {
-        let Some(pending) = pending else {
-            return false;
-        };
-        let Some(message) = self
+    ) -> Option<String> {
+        let pending = pending?;
+        let message = self
             .histories
             .get(bot_index)
-            .and_then(|history| history.get(msg_idx))
-        else {
-            return false;
-        };
+            .and_then(|history| history.get(msg_idx))?;
         let status = match message.status {
             RunStatus::Done => i18n::t("完成"),
             RunStatus::Failed => i18n::t("失败"),
@@ -3424,41 +6004,6 @@ impl LightAgent {
             .checked_sub(1)
             .and_then(|index| self.histories.get(bot_index)?.get(index))
             .map(|message| message.content.clone())
-            .unwrap_or_default();
-        let steps: Vec<memory::MemoryStep> = self
-            .thinking
-            .get(&pending.bot.id)
-            .map(|think| {
-                // Only the entries of this run: everything after the last Run divider.
-                let start = think
-                    .entries
-                    .iter()
-                    .rposition(|entry| entry.kind == ThinkKind::Run)
-                    .map(|index| index + 1)
-                    .unwrap_or(0);
-                think.entries[start..]
-                    .iter()
-                    .map(|entry| memory::MemoryStep {
-                        kind: match entry.kind {
-                            ThinkKind::Thought => i18n::t("思考"),
-                            ThinkKind::Tool => i18n::t("工具"),
-                            ThinkKind::Notice => i18n::t("提示"),
-                            ThinkKind::Error => i18n::t("错误"),
-                            ThinkKind::Run => i18n::t("运行"),
-                        }
-                        .to_string(),
-                        title: entry.title.clone(),
-                        text: entry.text.clone(),
-                        status: match entry.status {
-                            Some(ActivityStatus::Running) => i18n::t("运行中"),
-                            Some(ActivityStatus::Done) => i18n::t("完成"),
-                            Some(ActivityStatus::Failed) => i18n::t("失败"),
-                            None => "",
-                        }
-                        .to_string(),
-                    })
-                    .collect()
-            })
             .unwrap_or_default();
         let is_remote = pending.bot.is_remote();
         let (changes, changes_note) =
@@ -3519,18 +6064,52 @@ impl LightAgent {
             extra_args: pending.bot.extra_args.clone(),
             result,
             stderr_tail,
-            steps,
             changes,
             changes_note,
         };
+        let markdown = memory::render_markdown(&record);
         match memory::memory_dir()
             .and_then(|root| memory::write_record(&root, &record, &pending.stamp))
         {
-            Ok(_) => true,
+            Ok(_) => Some(markdown),
             Err(err) => {
                 append_warning(&mut self.config_warning, trf!("写入思维沉淀失败：{}", err));
-                false
+                None
             }
+        }
+    }
+
+    /// 把本轮完整记忆追加到对应群聊思维沉淀文件（只增不减、不记录聊天信息）。
+    /// Appends this run's complete memory to its group memory file (append-only, no chat lines).
+    fn append_group_memory(&mut self, linked_task_id: &str, markdown: &str) {
+        let Some(job) = self
+            .group_tasks
+            .tasks
+            .iter()
+            .find(|job| job.linked_task_id == linked_task_id)
+            .cloned()
+        else {
+            return;
+        };
+        let status = match job.status {
+            group_task::GroupTaskStatus::Done => "完成",
+            group_task::GroupTaskStatus::Failed => "失败",
+            _ => "已取消",
+        };
+        self.record_group_memory_in(
+            &job.group_name,
+            group_context::ContextEntry::memory(
+                tasks::unix_now(),
+                &job.claimed_bot_name,
+                status,
+                markdown,
+            ),
+        );
+        // 本轮群聊通话结束：该接单机器人在本群的累计轮数加一，供周期读取计数。
+        if !job.claimed_bot_id.is_empty() {
+            self.memory_reads
+                .note_round(&job.group_id, &job.claimed_bot_id);
+            self.persist_memory_reads();
         }
     }
 
@@ -3552,11 +6131,10 @@ impl LightAgent {
             .histories
             .get_mut(bot_index)
             .and_then(|history| history.get_mut(msg_idx))
+            && message.status == RunStatus::Running
         {
-            if message.status == RunStatus::Running {
-                message.status = RunStatus::Stopping;
-                message.detail = i18n::t("正在停止…").to_string();
-            }
+            message.status = RunStatus::Stopping;
+            message.detail = i18n::t("正在停止…").to_string();
         }
         cx.notify();
     }
@@ -3571,6 +6149,34 @@ impl LightAgent {
     /// Cycles to the next bot (Down arrow shortcut).
     fn select_next_bot(&mut self, _: &SelectNextBot, window: &mut Window, cx: &mut Context<Self>) {
         self.step_bot(1, window, cx);
+    }
+
+    /// 快捷键：导出当前机器人对话（Cmd+Shift+E）。
+    /// Shortcut: export the current bot's conversation (Cmd+Shift+E).
+    fn export_chat_action(&mut self, _: &ExportChat, _window: &mut Window, cx: &mut Context<Self>) {
+        self.export_current_chat(cx);
+    }
+
+    /// 快捷键：打开全局设置（Cmd+,）。
+    /// Shortcut: open global settings (Cmd+,).
+    fn open_settings_action(
+        &mut self,
+        _: &OpenSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.enter_global_settings(window, cx);
+    }
+
+    /// 快捷键：打开全局搜索（Cmd+K）。
+    /// Shortcut: open global search (Cmd+K).
+    fn toggle_search_action(
+        &mut self,
+        _: &ToggleSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_search_popover(window, cx);
     }
 
     /// 按偏移切换选中的机器人并同步界面。
@@ -3589,7 +6195,7 @@ impl LightAgent {
     /// 选中指定机器人（切换工作区、草稿与视图）。
     /// Selects the bot at index, switching workspace, drafts and views.
     fn select_bot(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.user_action(&format!(
+        self.user_action(format!(
             "切换到机器人「{}」",
             self.bots
                 .get(index)
@@ -3606,6 +6212,8 @@ impl LightAgent {
                 // Keep the draft typed for the bot being left, then show the
                 // newly selected bot's own draft in the composer.
                 self.save_composer_draft(cx);
+                self.workspace_create_open = false;
+                self.workspace_create_error = None;
             }
             self.selected = index;
             self.view = View::Chat;
@@ -3626,21 +6234,18 @@ impl LightAgent {
             self.global_status.clear();
             self.global_error = false;
             self.delete_armed = None;
-            self.thinking_copied = None;
             self.user_copied = None;
+            self.assistant_copied = None;
+            self.assistant_log_copied = None;
             if changed {
                 self.load_composer_draft(window, cx);
             }
             if switched {
                 self.reset_workspace_for_selected(cx);
             }
-            // Each bot keeps its own transcript / thinking scroll handles, so
+            // Each bot keeps its own transcript scroll handle, so
             // switching restores that bot's own position instead of forcing a
             // shared offset on every dialog.
-            cx.notify();
-        } else if self.bots[index].provider.is_leader() {
-            // Re-selecting the current Leader reloads its Markdown transcript.
-            self.refresh_group_chat_view(true);
             cx.notify();
         }
         let handle = self.prompt_input.read(cx).focus_handle();
@@ -3655,10 +6260,12 @@ impl LightAgent {
         }
         self.reset_chat_skills(bot_index);
         self.user_copied = None;
-        if let Some(bot) = self.bots.get(bot_index) {
-            if let Some(handle) = self.transcript_scrolls.get(&bot.id) {
-                handle.set_offset(point(px(0.0), px(0.0)));
-            }
+        self.assistant_copied = None;
+        self.assistant_log_copied = None;
+        if let Some(bot) = self.bots.get(bot_index)
+            && let Some(handle) = self.transcript_scrolls.get(&bot.id)
+        {
+            handle.set_offset(point(px(0.0), px(0.0)));
         }
         self.composer_error = None;
         self.persist_histories();
@@ -3668,7 +6275,8 @@ impl LightAgent {
     /// 构建干净的只读一次性调用，仅用于 Skill 精炼。
     /// Builds a clean, read-only, one-shot invocation used only for skill distillation.
     fn build_distill_invocation(&self, bot: &BotConfig) -> Result<runner::Invocation, String> {
-        let mut temp = self.effective_bot(bot)?;
+        let base = self.internal_bot_for(bot);
+        let mut temp = self.effective_bot(&base)?;
         temp.system_prompt.clear();
         temp.role.clear();
         temp.skill_ids = None;
@@ -3685,7 +6293,7 @@ impl LightAgent {
             }
             Provider::Codex => temp.permission_mode = "read-only".to_string(),
             Provider::Gemini | Provider::Qwen => temp.permission_mode = "plan".to_string(),
-            Provider::Cursor => temp.permission_mode = "ask".to_string(),
+            Provider::Lac => temp.permission_mode = "strict".to_string(),
             _ => {}
         }
         runner::build_invocation_plain(&temp)
@@ -3700,13 +6308,6 @@ impl LightAgent {
         }
         let bot_index = self.selected;
         if self.histories[bot_index].is_empty() {
-            return;
-        }
-        if self.bots[bot_index].provider.is_leader() {
-            self.finish_clear_without_skill(bot_index, cx);
-            self.composer_notice =
-                Some(i18n::t("已清空 Leader 对话；分组 Markdown 记录文件未改动。").to_string());
-            cx.notify();
             return;
         }
         self.composer_error = None;
@@ -3775,20 +6376,23 @@ impl LightAgent {
             cx.notify();
             return;
         }
-        let started = self.build_distill_invocation(&bot).and_then(|invocation| {
-            let prompt = skills::build_distill_prompt(&bot.name, bot.provider, &messages);
-            runner::spawn_run(&invocation, &prompt)
-        });
+        let prompt = skills::build_distill_prompt_budgeted(&bot.name, bot.provider, &messages);
+        let started = self
+            .build_distill_invocation(&bot)
+            .and_then(|invocation| runner::spawn_run(&invocation, &prompt));
         match started {
             Ok((rx, control)) => {
                 if let Some(slot) = self.distill.get_mut(bot_index) {
                     *slot = Some(DistillJob { control });
                 }
                 cx.notify();
+                let executor = self.internal_bot_for(&bot);
+                let usage_prompt = prompt.clone();
                 cx.spawn(async move |this, cx| {
                     let mut stdout = String::new();
                     let mut stdout_truncated = false;
                     let mut outcome: Option<(Option<i32>, bool)> = None;
+                    let mut usage_sample = None;
                     while let Ok(event) = rx.recv().await {
                         match event {
                             RunEvent::Stdout(text) => append_capped(
@@ -3798,10 +6402,8 @@ impl LightAgent {
                                 &mut stdout_truncated,
                             ),
                             RunEvent::Stderr(_) => {}
-                            RunEvent::Thinking(_)
-                            | RunEvent::Rollback { .. }
-                            | RunEvent::Phase(_)
-                            | RunEvent::Activity(_) => {}
+                            RunEvent::Usage(sample) => usage_sample = Some(sample),
+                            RunEvent::Rollback { .. } => {}
                             RunEvent::Finished {
                                 code, cancelled, ..
                             } => {
@@ -3812,7 +6414,14 @@ impl LightAgent {
                     }
                     let _ = stdout_truncated;
                     let _ = this.update(cx, |this, cx| {
-                        this.finish_distill(bot_index, bot, messages, stdout, outcome, cx)
+                        this.record_internal_usage(&executor, usage_sample, &usage_prompt, &stdout);
+                        this.finish_distill(
+                            bot_index,
+                            bot,
+                            messages,
+                            CliOutcome { stdout, outcome },
+                            cx,
+                        )
                     });
                 })
                 .detach();
@@ -3824,9 +6433,11 @@ impl LightAgent {
                     bot_index,
                     &bot,
                     &messages,
-                    draft,
-                    "local",
-                    i18n::t("（本地精炼：CLI 不可用）"),
+                    SkillRefine {
+                        draft,
+                        refined_by: "local",
+                        suffix: i18n::t("（本地精炼：CLI 不可用）"),
+                    },
                     cx,
                 );
             }
@@ -3835,16 +6446,15 @@ impl LightAgent {
 
     /// 精炼结束回调：解析输出并在必要时降级本地精炼。
     /// Finishes distillation: parses CLI output or falls back to local distillation.
-    #[allow(clippy::too_many_arguments)]
     fn finish_distill(
         &mut self,
         bot_index: usize,
         bot: BotConfig,
         messages: Vec<skills::TranscriptMessage>,
-        stdout: String,
-        outcome: Option<(Option<i32>, bool)>,
+        cli: CliOutcome,
         cx: &mut Context<Self>,
     ) {
+        let CliOutcome { stdout, outcome } = cli;
         if let Some(slot) = self.distill.get_mut(bot_index) {
             *slot = None;
         }
@@ -3858,16 +6468,28 @@ impl LightAgent {
             }
             Some((Some(0), false)) => {
                 if let Some(draft) = skills::parse_skill_draft(&stdout) {
-                    self.finalize_skill(bot_index, &bot, &messages, draft, "cli", "", cx);
+                    self.finalize_skill(
+                        bot_index,
+                        &bot,
+                        &messages,
+                        SkillRefine {
+                            draft,
+                            refined_by: "cli",
+                            suffix: "",
+                        },
+                        cx,
+                    );
                 } else {
                     let draft = skills::local_distill(&bot.name, bot.provider, &messages);
                     self.finalize_skill(
                         bot_index,
                         &bot,
                         &messages,
-                        draft,
-                        "local",
-                        i18n::t("（本地精炼：CLI 输出无法解析）"),
+                        SkillRefine {
+                            draft,
+                            refined_by: "local",
+                            suffix: i18n::t("（本地精炼：CLI 输出无法解析）"),
+                        },
                         cx,
                     );
                 }
@@ -3878,9 +6500,11 @@ impl LightAgent {
                     bot_index,
                     &bot,
                     &messages,
-                    draft,
-                    "local",
-                    i18n::t("（本地精炼：CLI 精炼失败）"),
+                    SkillRefine {
+                        draft,
+                        refined_by: "local",
+                        suffix: i18n::t("（本地精炼：CLI 精炼失败）"),
+                    },
                     cx,
                 );
             }
@@ -3889,17 +6513,19 @@ impl LightAgent {
 
     /// 生成并保存精炼出的 Skill，然后清空对话。
     /// Creates and persists the distilled skill, then clears the conversation.
-    #[allow(clippy::too_many_arguments)]
     fn finalize_skill(
         &mut self,
         bot_index: usize,
         bot: &BotConfig,
         messages: &[skills::TranscriptMessage],
-        draft: skills::SkillDraft,
-        refined_by: &str,
-        suffix: &str,
+        refine: SkillRefine<'_>,
         cx: &mut Context<Self>,
     ) {
+        let SkillRefine {
+            draft,
+            refined_by,
+            suffix,
+        } = refine;
         let skill = skills::make_skill(&bot.name, bot.provider, messages, draft, refined_by);
         let skill_name = skill.name.clone();
         self.skills.push(skill);
@@ -3913,6 +6539,8 @@ impl LightAgent {
             handle.set_offset(point(px(0.0), px(0.0)));
         }
         self.user_copied = None;
+        self.assistant_copied = None;
+        self.assistant_log_copied = None;
         // Completion notices belong to the bot whose conversation was distilled;
         // never show them in another bot's composer after a switch.
         if self.selected == bot_index {
@@ -3983,11 +6611,7 @@ impl LightAgent {
         if command.trim().is_empty() || self.install_job.as_ref().is_some_and(|job| job.running) {
             return;
         }
-        self.user_action(&format!(
-            "一键安装 CLI：{}（{}）",
-            provider.label(),
-            command
-        ));
+        self.user_action(format!("一键安装 CLI：{}（{}）", provider.label(), command));
         self.install_job = Some(CliInstallJob {
             provider,
             running: true,
@@ -4036,9 +6660,572 @@ impl LightAgent {
         cx.notify();
     }
 
+    // ---------- CLI 版本更新监控 ----------
+
+    /// 收集已配置机器人使用的本地 CLI（去重），供启动检查与更新页使用。
+    /// Collects distinct local CLIs used by configured bots.
+    fn cli_update_targets(&self) -> Vec<UpdateTarget> {
+        let mut targets: Vec<UpdateTarget> = Vec::new();
+        for bot in &self.bots {
+            if bot.is_remote() {
+                continue;
+            }
+            if matches!(bot.provider, Provider::Custom | Provider::Dsh) {
+                continue;
+            }
+            let command = bot.command.trim();
+            if command.is_empty() {
+                continue;
+            }
+            let target = UpdateTarget {
+                provider: bot.provider,
+                command: command.to_string(),
+            };
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        targets
+    }
+
+    /// 返回某个 CLI 是否存在可用更新（用于机器人卡片角标）。
+    /// Returns whether an update is available for the given CLI (for bot badges).
+    fn cli_update_available_for(&self, provider: Provider, command: &str) -> bool {
+        self.cli_updates.iter().any(|status| {
+            status.update_available
+                && status.provider == provider
+                && status.command.trim() == command.trim()
+        })
+    }
+
+    /// 返回可更新的 CLI 数量（用于侧栏入口徽标）。
+    /// Returns the number of CLIs with an available update.
+    fn cli_update_available_count(&self) -> usize {
+        self.cli_updates
+            .iter()
+            .filter(|status| status.update_available)
+            .count()
+    }
+
+    /// 启动后台版本检查：启动时自动触发，也可在更新页手动刷新。
+    /// Starts background version checking on startup or on explicit refresh.
+    fn start_cli_update_check(&mut self, cx: &mut Context<Self>) {
+        let targets = self.cli_update_targets();
+        if targets.is_empty() || self.cli_update_checking {
+            return;
+        }
+        self.cli_update_checking = true;
+        self.cli_updates = targets.iter().map(UpdateStatus::pending).collect();
+        cx.notify();
+        let task = cx.background_spawn(async move { cli_update::check_targets(&targets) });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            let _ = this.update(cx, |this, cx| this.finish_cli_update_check(results, cx));
+        })
+        .detach();
+    }
+
+    /// 回填版本检查结果，并关联使用各 CLI 的机器人名称。
+    /// Merges version check results and attaches the bot names using each CLI.
+    fn finish_cli_update_check(&mut self, results: Vec<UpdateStatus>, cx: &mut Context<Self>) {
+        let mut results = results;
+        for status in &mut results {
+            for bot in &self.bots {
+                if bot.provider == status.provider
+                    && bot.command.trim() == status.command.trim()
+                    && !status.bot_names.contains(&bot.name)
+                {
+                    status.bot_names.push(bot.name.clone());
+                }
+            }
+        }
+        self.cli_updates = results;
+        self.cli_update_checking = false;
+        self.cli_update_checked_at = Some(tasks::unix_now());
+        cx.notify();
+    }
+
+    /// 打开合并工作台的 CLI 更新标签。
+    /// Opens the CLI updates tab of the combined studio window.
+    fn open_cli_updates(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_studio(StudioTab::CliUpdates, cx);
+    }
+
+    /// 点击「更新」按钮：后台执行对应 CLI 的升级命令。
+    /// Clicks the "更新" button: runs the CLI's upgrade command in the background.
+    fn start_cli_upgrade(&mut self, provider: Provider, command: String, cx: &mut Context<Self>) {
+        if self.cli_update_job.as_ref().is_some_and(|job| job.running)
+            || cli_update::version_source(provider) == cli_update::VersionSource::None
+        {
+            return;
+        }
+        self.user_action(format!(
+            "更新 CLI：{}（{}）",
+            provider.label(),
+            cli_update::update_command(provider, &command)
+        ));
+        self.cli_update_job = Some(CliUpdateJob {
+            provider,
+            running: true,
+        });
+        cx.notify();
+        let run_command = command.clone();
+        let task =
+            cx.background_spawn(async move { cli_update::run_upgrade(provider, &run_command) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_cli_upgrade(provider, command, result, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// 升级完成后刷新检测状态并重新检查该 CLI 的版本。
+    /// After an upgrade, refreshes detection and re-checks that CLI's version.
+    fn finish_cli_upgrade(
+        &mut self,
+        provider: Provider,
+        command: String,
+        result: Result<cli_update::UpgradeResult, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let success = match result {
+            Ok(done) => done.success,
+            Err(_) => false,
+        };
+        // 仅在启动日志记录成败，界面不展示升级命令与执行输出。
+        // Only log success/failure to the startup log; keep commands and output out of the UI.
+        startup_log(&format!(
+            "CLI 升级结束：{} · {}",
+            provider.label(),
+            if success { "成功" } else { "失败" }
+        ));
+        self.cli_update_job = None;
+        self.refresh_statuses();
+        cx.notify();
+        let target = UpdateTarget { provider, command };
+        let task = cx.background_spawn(async move { cli_update::check_one(&target) });
+        cx.spawn(async move |this, cx| {
+            let status = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(entry) = this.cli_updates.iter_mut().find(|entry| {
+                    entry.provider == status.provider && entry.command == status.command
+                }) {
+                    let names = std::mem::take(&mut entry.bot_names);
+                    *entry = status;
+                    entry.bot_names = names;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 切换启动自动检查 CLI 更新的开关并持久化到 global.json。
+    /// Toggles startup CLI update checking and persists it to global.json.
+    fn toggle_auto_cli_update_check(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_action("切换启动自动检查 CLI 更新");
+        self.global.auto_cli_update_check = !self.global.auto_cli_update_check;
+        if let Ok(dir) = config::config_dir() {
+            match config::save_global(&dir, &mut self.global) {
+                Ok(()) => {
+                    self.global_status = if self.global.auto_cli_update_check {
+                        i18n::t("已开启启动自动检查 CLI 更新。").to_string()
+                    } else {
+                        i18n::t("已关闭启动自动检查 CLI 更新。").to_string()
+                    };
+                    self.global_error = false;
+                }
+                Err(err) => {
+                    self.global_status = trf!("保存设置失败：{}", err);
+                    self.global_error = true;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 持久化即时生效的省 Token 全局开关。
+    /// Persists an immediately applied token-saving global toggle.
+    fn persist_global_toggle(&mut self, action: &str, status: String) {
+        self.user_action(action);
+        match config::config_dir().and_then(|dir| config::save_global(&dir, &mut self.global)) {
+            Ok(()) => {
+                self.global_status = status;
+                self.global_error = false;
+            }
+            Err(err) => {
+                self.global_status = trf!("保存设置失败：{}", err);
+                self.global_error = true;
+            }
+        }
+    }
+
+    fn toggle_lean_context(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.global.lean_context = !self.global.lean_context;
+        let status = if self.global.lean_context {
+            i18n::t("已开启精简上下文：Skills 只注入清单与路径，记忆只注入摘要。").to_string()
+        } else {
+            i18n::t("已关闭精简上下文：Skills 与记忆按全文注入。").to_string()
+        };
+        self.persist_global_toggle("切换精简上下文", status);
+        cx.notify();
+    }
+
+    fn toggle_dedupe_requests(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.global.dedupe_requests = !self.global.dedupe_requests;
+        let status = if self.global.dedupe_requests {
+            trf!(
+                "已开启重复提交去重（{} 秒内相同提交不重复执行）。",
+                budget::DEDUPE_WINDOW_SECS
+            )
+        } else {
+            i18n::t("已关闭重复提交去重。").to_string()
+        };
+        self.persist_global_toggle("切换重复提交去重", status);
+        cx.notify();
+    }
+
+    fn apply_recommended_budget(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_action("应用省 Token 推荐配置");
+        budget::apply_recommended(&mut self.global);
+        self.persist_global_toggle(
+            "应用省 Token 推荐配置",
+            i18n::t("已开启精简上下文与重复提交去重。").to_string(),
+        );
+        cx.notify();
+    }
+
+    fn cycle_internal_bot(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.user_action("切换内部任务机器人");
+        let ids: Vec<String> = self.bots.iter().map(|bot| bot.id.clone()).collect();
+        let next = if self.global.internal_bot_id.is_empty() {
+            ids.first().cloned().unwrap_or_default()
+        } else {
+            match ids.iter().position(|id| id == &self.global.internal_bot_id) {
+                Some(index) if index + 1 < ids.len() => ids[index + 1].clone(),
+                _ => String::new(),
+            }
+        };
+        self.global.internal_bot_id = next.clone();
+        let status = if next.is_empty() {
+            i18n::t("内部任务将沿用当前机器人。").to_string()
+        } else {
+            let name = self
+                .bots
+                .iter()
+                .find(|bot| bot.id == next)
+                .map(|bot| bot.name.clone())
+                .unwrap_or_else(|| next.clone());
+            trf!("内部任务（凝练精华、记忆合并）将使用机器人「{}」。", name)
+        };
+        self.persist_global_toggle("切换内部任务机器人", status);
+        cx.notify();
+    }
+
+    // ---------- CLI token 消耗 ----------
+
+    /// 持久化每日 token 消耗账本到 usage.json。
+    /// Persists the daily token usage ledger to usage.json.
+    fn persist_usage(&mut self) {
+        if let Err(err) = self.usage.save() {
+            append_warning(
+                &mut self.config_warning,
+                trf!("保存 token 消耗失败：{}", err),
+            );
+        }
+    }
+
+    /// 打开消耗小弹窗：从侧栏点击时定位到该机器人，从聊天页头部点击时默认看全部合计。
+    /// Opens the usage pop-up: scoped to a bot from the sidebar, or all bots from chat header.
+    /// 收集对话、凝练精华与任务中的搜索命中。
+    /// Collects search hits across chat histories, skills and tasks.
+    fn collect_search_hits(
+        bots: &[BotConfig],
+        histories: &[Vec<Message>],
+        groups: &[Group],
+        group_chat: Option<&GroupChatView>,
+        skills: &[Skill],
+        tasks: &tasks::TasksFile,
+        query: &str,
+    ) -> Vec<search::SearchHit> {
+        let mut hits = Vec::new();
+        let Some(query) = search::Query::new(query) else {
+            return hits;
+        };
+        for (index, history) in histories.iter().enumerate() {
+            let Some(bot) = bots.get(index) else { continue };
+            for message in history {
+                if hits.len() >= search::MAX_HITS {
+                    return hits;
+                }
+                if query.matches(&message.content) {
+                    let role = match message.role {
+                        Role::User => i18n::t("用户").to_string(),
+                        Role::Assistant => i18n::t("助手").to_string(),
+                    };
+                    hits.push(search::SearchHit {
+                        section: i18n::t("对话").to_string(),
+                        title: format!("{} · {}", bot.name, role),
+                        detail: search::preview(&message.content, 100),
+                        target: format!("bot:{}", bot.id),
+                    });
+                }
+            }
+        }
+        for group in groups {
+            if hits.len() >= search::MAX_HITS {
+                return hits;
+            }
+            let cached = group_chat.filter(|view| view.group_id == group.id);
+            let parsed_messages;
+            let messages: &[(String, String, String)] = if let Some(view) = cached {
+                &view.messages
+            } else {
+                let Ok(root) = config::chat_dir() else {
+                    continue;
+                };
+                let Ok((text, _)) = config::read_group_chat(&root, &group.name) else {
+                    continue;
+                };
+                parsed_messages = Self::parse_group_messages(&text);
+                &parsed_messages
+            };
+            let preview_last = messages
+                .iter()
+                .rev()
+                .map(|(_, _, body)| body.as_str())
+                .find(|body| !body.trim().is_empty());
+            if query.matches(&group.name) {
+                hits.push(search::SearchHit {
+                    section: i18n::t("群聊").to_string(),
+                    title: group.name.clone(),
+                    detail: preview_last
+                        .map(|body| search::preview(body, 100))
+                        .unwrap_or_else(|| i18n::t("群聊").to_string()),
+                    target: format!("group:{}", group.id),
+                });
+            }
+            for (_, speaker, body) in messages {
+                if hits.len() >= search::MAX_HITS {
+                    return hits;
+                }
+                if query.matches(body) || query.matches(speaker) {
+                    hits.push(search::SearchHit {
+                        section: i18n::t("群聊").to_string(),
+                        title: format!("{} · {}", group.name, speaker),
+                        detail: search::preview(body, 100),
+                        target: format!("group:{}", group.id),
+                    });
+                }
+            }
+        }
+        for skill in skills {
+            if hits.len() >= search::MAX_HITS {
+                return hits;
+            }
+            if query.matches(&skill.name)
+                || query.matches(&skill.description)
+                || query.matches(&skill.content)
+            {
+                hits.push(search::SearchHit {
+                    section: i18n::t("凝练精华").to_string(),
+                    title: skill.name.clone(),
+                    detail: search::preview(&skill.description, 100),
+                    target: "studio:skills".to_string(),
+                });
+            }
+        }
+        for task in tasks.tasks.iter().rev() {
+            if hits.len() >= search::MAX_HITS {
+                return hits;
+            }
+            if query.matches(&task.prompt)
+                || query.matches(&task.bot_name)
+                || query.matches(&task.error)
+            {
+                hits.push(search::SearchHit {
+                    section: i18n::t("任务").to_string(),
+                    title: format!("{} · {}", task.bot_name, task.source.label()),
+                    detail: search::preview(&task.prompt, 100),
+                    target: "studio:tasks".to_string(),
+                });
+            }
+        }
+        if query.matches("设置 settings 备份 费用 预算") || query.matches(i18n::t("设置"))
+        {
+            hits.push(search::SearchHit {
+                section: i18n::t("设置").to_string(),
+                title: i18n::t("全局设置与省 Token 策略").to_string(),
+                detail: i18n::t("主题、语言、默认目录、预算、费用与备份迁移").to_string(),
+                target: "global".to_string(),
+            });
+        }
+        hits
+    }
+
+    /// 打开或关闭全局搜索浮层。
+    /// Toggles the global search overlay.
+    fn toggle_search_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.user_action("切换全局搜索");
+        self.search_open = !self.search_open;
+        if self.search_open {
+            self.usage_popover = None;
+            self.refresh_search_hits_with_cx(cx);
+            let handle = self.search_input.read(cx).focus_handle();
+            defer_focus(handle, window, cx);
+        } else {
+            self.search_input
+                .update(cx, |input, cx| input.set_text("", window, cx));
+            self.search_hits.clear();
+        }
+        cx.notify();
+    }
+
+    /// 用当前 App 上下文刷新搜索命中（输入框订阅回调专用）。
+    /// Refreshes search hits with an App context for input subscriptions.
+    fn refresh_search_hits_with_cx(&mut self, cx: &App) {
+        let query = self.search_input.read(cx).text().to_string();
+        self.search_hits = Self::collect_search_hits(
+            &self.bots,
+            &self.histories,
+            &self.groups,
+            self.group_chat_view.as_ref(),
+            &self.skills,
+            &self.tasks,
+            &query,
+        );
+    }
+
+    /// 关闭全局搜索浮层。
+    /// Closes the global search overlay.
+    fn close_search_popover(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_open = false;
+        self.search_input
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.search_hits.clear();
+        cx.notify();
+    }
+
+    /// 应用一条搜索命中并跳转到对应页面。
+    /// Applies one search hit and navigates to its target.
+    fn apply_search_hit(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = false;
+        self.search_input
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.search_hits.clear();
+        if let Some(id) = target.strip_prefix("bot:")
+            && let Some(index) = self.bots.iter().position(|bot| bot.id == id)
+        {
+            self.view = View::Chat;
+            self.select_bot(index, window, cx);
+        } else if let Some(id) = target.strip_prefix("group:") {
+            self.open_group_chat(id, window, cx);
+        } else if let Some(tab) = target.strip_prefix("studio:") {
+            let tab = match tab {
+                "skills" => StudioTab::Skills,
+                "boss" => StudioTab::Boss,
+                "tasks" => StudioTab::Tasks,
+                "cli-updates" => StudioTab::CliUpdates,
+                "memory" => StudioTab::Memory,
+                _ => StudioTab::Skills,
+            };
+            self.enter_studio(tab, cx);
+        } else if target == "global" {
+            self.enter_global_settings(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_usage_popover(&mut self, bot_id: Option<String>, cx: &mut Context<Self>) {
+        self.user_action("查看 CLI token 消耗");
+        // 应用长期不重启时，打开弹窗也顺带清空超过 1 个月的旧记录。
+        // Also clear records older than one month when opening the pop-up in long-running sessions.
+        if self.usage.prune() {
+            self.persist_usage();
+        }
+        self.usage_popover = Some(match bot_id {
+            Some(id) => UsageScope::Bot(id),
+            None => UsageScope::All,
+        });
+        self.refresh_usage_cells();
+        self.usage_selected_day = Some(usage::today_key());
+        cx.notify();
+    }
+
+    /// 重算消耗弹窗当前范围的 30 天数据。
+    /// Recomputes the 30-day cells for the current pop-up scope.
+    fn refresh_usage_cells(&mut self) {
+        self.usage_popover_cells = match self.usage_popover.as_ref() {
+            Some(UsageScope::All) => self.usage.recent_days(usage::POPUP_DAYS),
+            Some(UsageScope::Bot(bot_id)) => self.usage.bot_daily_totals(bot_id, usage::POPUP_DAYS),
+            None => Vec::new(),
+        };
+    }
+
+    /// 关闭消耗小弹窗。
+    /// Closes the usage pop-up.
+    fn close_usage_popover(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_action("关闭 CLI token 消耗弹窗");
+        self.usage_popover = None;
+        self.usage_popover_cells.clear();
+        self.usage_selected_day = None;
+        cx.notify();
+    }
+
+    /// 切换消耗弹窗的统计范围（全部合计 / 单个机器人）。
+    /// Switches the usage pop-up scope (all bots / one bot).
+    fn switch_usage_scope(&mut self, scope: UsageScope, cx: &mut Context<Self>) {
+        self.user_action(match &scope {
+            UsageScope::All => "切换到全部 CLI 消耗",
+            UsageScope::Bot(_) => "切换到单个机器人消耗",
+        });
+        self.usage_popover = Some(scope);
+        self.refresh_usage_cells();
+        cx.notify();
+    }
+
+    /// 选中消耗弹窗中的某一天以查看详情。
+    /// Selects one day in the usage pop-up to show details.
+    fn select_usage_day(&mut self, date: String, cx: &mut Context<Self>) {
+        self.usage_selected_day = Some(date);
+        cx.notify();
+    }
+
     // ---------- Groups & group chat logging ----------
 
-    /// 返回机器人所属的分组。
+    /// 返回机器人所属的群聊。
     /// Returns the group that owns the bot at bot_index.
     fn group_for_bot(&self, bot_index: usize) -> Option<&Group> {
         let group_id = self.bots.get(bot_index)?.group_id.as_str();
@@ -4048,45 +7235,583 @@ impl LightAgent {
         self.groups.iter().find(|group| group.id == group_id)
     }
 
-    /// 按 id 查找分组。
+    /// 按 id 查找群聊。
     /// Looks up a group by its id.
     fn group_for_id(&self, group_id: &str) -> Option<&Group> {
         self.groups.iter().find(|group| group.id == group_id)
     }
 
-    /// 把一条发言追加到所属分组的记录文件。
+    /// 把一条发言追加到所属群聊的记录文件。
     /// Appends one turn to the owning group's ~/.isme/chat/<name>.md.
     fn record_group_chat(&mut self, bot_index: usize, speaker: &str, content: &str) {
-        let Some(group) = self.group_for_bot(bot_index) else {
+        let Some(group) = self.group_for_bot(bot_index).cloned() else {
             return;
         };
-        let group_id = group.id.clone();
+        self.record_group_chat_in(&group.id, &group.name, speaker, content);
+    }
+
+    /// 按群聊 id 追加一条发言（群任务派活与完成回复共用）。
+    /// Appends one turn to a group transcript by id (used by group task dispatch and replies).
+    fn record_group_chat_in(
+        &mut self,
+        group_id: &str,
+        group_name: &str,
+        speaker: &str,
+        content: &str,
+    ) {
         let root = match config::chat_dir() {
             Ok(root) => root,
             Err(err) => {
                 append_warning(
                     &mut self.config_warning,
-                    trf!("定位分组记录目录失败：{}", err),
+                    trf!("定位群聊记录目录失败：{}", err),
                 );
                 return;
             }
         };
-        if let Err(err) = config::append_group_chat(&root, &group.name, speaker, content) {
-            append_warning(&mut self.config_warning, trf!("写入分组记录失败：{}", err));
+        if let Err(err) = config::append_group_chat(&root, group_name, speaker, content) {
+            append_warning(&mut self.config_warning, trf!("写入群聊记录失败：{}", err));
         }
-        self.refresh_group_chat_view_if_current(&group_id);
+        self.refresh_group_chat_view_if_current(group_id);
+    }
+
+    /// 按群聊名追加一条完整任务记忆到 `~/.isme/memory/<群名>/<群名>.md`（只增不减）。
+    /// Appends one complete task memory entry to `~/.isme/memory/<group>/<group>.md` (append-only).
+    fn record_group_memory_in(&mut self, group_name: &str, entry: group_context::ContextEntry) {
+        match group_context::groupchat_dir() {
+            Ok(root) => {
+                if let Err(err) = group_context::append_entry(&root, group_name, &entry) {
+                    append_warning(
+                        &mut self.config_warning,
+                        trf!("写入群聊思维沉淀失败：{}", err),
+                    );
+                }
+            }
+            Err(err) => append_warning(
+                &mut self.config_warning,
+                trf!("定位群聊思维沉淀目录失败：{}", err),
+            ),
+        }
+    }
+
+    // ---------- 机器人聊天群：广播、@派活与空闲抢单 ----------
+
+    /// 把「我」发出的消息放入该「我」专属执行队列（上限 1000），再由队列保证派发执行。
+    /// Queues one "Me" message into its dedicated execution queue (max 1000) for guaranteed dispatch.
+    fn enqueue_me_message(
+        &mut self,
+        mut req: group_task::NewMeQueueItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let role_id = match config::me_role_for_group(&self.me_roles, &req.group_id) {
+            Some(role) => role.id.clone(),
+            None => {
+                let role = config::make_me_role(&req.group_id);
+                let id = role.id.clone();
+                self.me_roles.push(role);
+                self.persist_me_roles();
+                id
+            }
+        };
+        req.me_role_id = role_id;
+        req.speaker = config::ME_ROLE_NAME.to_string();
+        match group_task::enqueue_me_item(&mut self.me_queues, req) {
+            Ok(_) => {
+                self.persist_me_queues();
+                self.pump_me_queues(cx);
+                true
+            }
+            Err(err) => {
+                self.composer_error = Some(err.clone());
+                append_warning(
+                    &mut self.config_warning,
+                    trf!("「我」的执行队列入队失败：{}", err),
+                );
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    /// 把「我」队列中未执行的消息按 FIFO 投入群任务池，并在有就绪机器人时立即抢单。
+    /// Dispatches pending "Me" queue items in FIFO order into the group task pool.
+    fn pump_me_queues(&mut self, cx: &mut Context<Self>) {
+        if self.me_queues.items.is_empty() {
+            return;
+        }
+        let now = tasks::unix_now();
+        let live_ids: HashSet<String> = self
+            .group_tasks
+            .tasks
+            .iter()
+            .filter(|job| {
+                matches!(
+                    job.status,
+                    group_task::GroupTaskStatus::Queued | group_task::GroupTaskStatus::Claimed
+                )
+            })
+            .map(|job| job.id.clone())
+            .collect();
+        let mut changed = false;
+        // 重启或取消导致关联群任务消失时，退回待派发并按退避重试，保证最终执行。
+        for item in &mut self.me_queues.items {
+            if !item.linked_group_task_id.is_empty()
+                && !live_ids.contains(&item.linked_group_task_id)
+            {
+                item.linked_group_task_id.clear();
+                item.dispatched_at = None;
+                item.attempts = item.attempts.saturating_add(1);
+                item.retry_at = Some(now + group_task::me_retry_backoff_secs(item.attempts));
+                changed = true;
+            }
+        }
+        let indices: Vec<usize> = self
+            .me_queues
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                item.linked_group_task_id.is_empty() && item.retry_at.is_none_or(|at| now >= at)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for idx in indices {
+            let Some(group) = self
+                .group_for_id(&self.me_queues.items[idx].group_id)
+                .cloned()
+            else {
+                continue;
+            };
+            let has_ready = self
+                .bots
+                .iter()
+                .enumerate()
+                .any(|(bot_index, bot)| bot.group_id == group.id && !self.bot_busy(bot_index));
+            if !has_ready {
+                continue;
+            }
+            let item = self.me_queues.items[idx].clone();
+            let job = group_task::enqueue(
+                &mut self.group_tasks,
+                group_task::NewGroupTask {
+                    group_id: group.id.clone(),
+                    group_name: group.name.clone(),
+                    message: item.message,
+                    prompt: item.prompt,
+                    speaker: item.speaker,
+                    target_bot_id: item.target_bot_id,
+                    target_bot_name: item.target_bot_name,
+                    chain_used: item.chain_used,
+                    exclude_bot_id: item.exclude_bot_id,
+                },
+            );
+            self.me_queues.items[idx].linked_group_task_id = job.id;
+            self.me_queues.items[idx].dispatched_at = Some(now);
+            changed = true;
+        }
+        if changed {
+            self.persist_me_queues();
+            self.persist_group_tasks();
+            self.pump_group_tasks(cx);
+            cx.notify();
+        }
+    }
+
+    /// 二次确认删除「我」队列中的一条未执行消息；若已派发则同步取消关联群任务。
+    /// Arms or confirms deletion of one pending "Me" queue item.
+    fn arm_delete_me_queue_item(&mut self, item_id: String, cx: &mut Context<Self>) {
+        if self.me_queue_delete_armed.as_deref() == Some(item_id.as_str()) {
+            if let Some(removed) = group_task::remove_me_item(&mut self.me_queues, &item_id) {
+                if !removed.linked_group_task_id.is_empty() {
+                    if let Some(job) = self
+                        .group_tasks
+                        .tasks
+                        .iter_mut()
+                        .find(|job| job.id == removed.linked_group_task_id)
+                        && job.status == group_task::GroupTaskStatus::Queued
+                    {
+                        job.status = group_task::GroupTaskStatus::Cancelled;
+                        job.finished_at = Some(tasks::unix_now());
+                    }
+                    self.persist_group_tasks();
+                }
+                self.persist_me_queues();
+            }
+            self.me_queue_delete_armed = None;
+        } else {
+            self.me_queue_delete_armed = Some(item_id);
+        }
+        cx.notify();
+    }
+
+    /// 把用户在群聊输入的消息写入群记录，并投入群任务池等待空闲机器人接单。
+    /// Records the user's message in the group transcript and queues it for idle bots.
+    fn submit_group_message(
+        &mut self,
+        group_id: &str,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_composer_draft(cx);
+        let Some(group) = self.groups.iter().find(|g| g.id == group_id).cloned() else {
+            return;
+        };
+        let members: Vec<(String, String)> = self
+            .bots
+            .iter()
+            .filter(|bot| bot.group_id == group.id)
+            .map(|bot| (bot.id.clone(), bot.name.clone()))
+            .collect();
+        let (task_prompt, mention) = group_task::parse_mention(&prompt, &members);
+        let (target_bot_id, target_bot_name) = mention.unwrap_or_default();
+        let has_unknown_mention = target_bot_id.is_empty() && prompt.contains('@');
+        self.record_group_chat_in(&group.id, &group.name, config::ME_ROLE_NAME, &prompt);
+        let receipt = if members.is_empty() {
+            i18n::t("群内暂无可执行机器人，消息已记录。").to_string()
+        } else {
+            let base = if target_bot_id.is_empty() {
+                i18n::t("已发到群里，等待空闲机器人接单").to_string()
+            } else {
+                trf!("已定向派给 {}", target_bot_name)
+            };
+            if has_unknown_mention {
+                format!("{} · {}", base, i18n::t("未找到群内机器人，已按广播派活"))
+            } else {
+                base
+            }
+        };
+        self.enqueue_me_message(
+            group_task::NewMeQueueItem {
+                me_role_id: String::new(),
+                group_id: group.id.clone(),
+                group_name: group.name.clone(),
+                message: prompt,
+                prompt: task_prompt,
+                speaker: config::ME_ROLE_NAME.to_string(),
+                target_bot_id,
+                target_bot_name,
+                chain_used: Vec::new(),
+                exclude_bot_id: String::new(),
+            },
+            cx,
+        );
+        self.finish_group_composer(window, cx);
+        self.composer_notice = Some(receipt);
+        cx.notify();
+    }
+
+    /// 把机器人转发给本群「我」的消息按用户消息派发到群聊，供其他空闲机器人抢单执行。
+    /// Dispatches a bot-to-"Me" forwarded message as a user group message for idle bots to claim.
+    fn dispatch_group_message_as_me(
+        &mut self,
+        group: &config::Group,
+        prompt: String,
+        exclude_bot_id: &str,
+        chain_used: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if prompt.trim().is_empty() {
+            return;
+        }
+        self.record_group_chat_in(&group.id, &group.name, config::ME_ROLE_NAME, &prompt);
+        let has_other_members = self
+            .bots
+            .iter()
+            .any(|bot| bot.group_id == group.id && bot.id != exclude_bot_id);
+        if !has_other_members {
+            return;
+        }
+        let members: Vec<(String, String)> = self
+            .bots
+            .iter()
+            .filter(|bot| bot.group_id == group.id)
+            .map(|bot| (bot.id.clone(), bot.name.clone()))
+            .collect();
+        let Some((task_prompt, target_bot_id, target_bot_name)) =
+            group_task::prepare_forwarded_message(&prompt, &members, exclude_bot_id)
+        else {
+            return;
+        };
+        let mut chain_used = chain_used;
+        chain_used.truncate(config::NOTIFY_MAX_CHAIN);
+        self.enqueue_me_message(
+            group_task::NewMeQueueItem {
+                me_role_id: String::new(),
+                group_id: group.id.clone(),
+                group_name: group.name.clone(),
+                message: prompt,
+                prompt: task_prompt,
+                speaker: config::ME_ROLE_NAME.to_string(),
+                target_bot_id,
+                target_bot_name,
+                chain_used,
+                exclude_bot_id: exclude_bot_id.to_string(),
+            },
+            cx,
+        );
+    }
+
+    /// 清空群聊输入框并移除群聊草稿。
+    /// Clears the group composer and its saved draft.
+    fn finish_group_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_input
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        if let Some(key) = self.composer_draft_key() {
+            self.composer_drafts.remove(&key);
+            self.composer_attachments.remove(&key);
+        }
+        self.composer_error = None;
+        self.composer_notice = None;
+    }
+
+    /// 为群任务池中的排队消息寻找空闲成员并启动 CLI 运行。
+    /// Claims queued group messages for idle bots and launches their CLI runs.
+    fn pump_group_tasks(&mut self, cx: &mut Context<Self>) {
+        if self.group_tasks.tasks.is_empty() {
+            return;
+        }
+        let mut cursor = self.group_claim_cursor;
+        let mut changed = false;
+        let mut idx = 0;
+        while idx < self.group_tasks.tasks.len() {
+            if self.group_tasks.tasks[idx].status != group_task::GroupTaskStatus::Queued {
+                idx += 1;
+                continue;
+            }
+            let job = self.group_tasks.tasks[idx].clone();
+            let Some(group) = self.group_for_id(&job.group_id).cloned() else {
+                self.group_tasks.tasks[idx].status = group_task::GroupTaskStatus::Cancelled;
+                self.group_tasks.tasks[idx].finished_at = Some(tasks::unix_now());
+                group_task::release_me_item_for_group_task(&mut self.me_queues, &job.id);
+                changed = true;
+                idx += 1;
+                continue;
+            };
+            let members: Vec<group_task::Claimant> = self
+                .bots
+                .iter()
+                .enumerate()
+                .filter(|(_, bot)| bot.group_id == group.id)
+                .map(|(bot_index, bot)| group_task::Claimant {
+                    bot_id: bot.id.clone(),
+                    bot_name: bot.name.clone(),
+                    busy: self.bot_busy(bot_index),
+                })
+                .collect();
+            let Some(chosen) = group_task::pick_claimant_excluding(
+                &members,
+                &job.target_bot_id,
+                cursor,
+                &job.exclude_bot_id,
+            ) else {
+                idx += 1;
+                continue;
+            };
+            cursor = cursor.wrapping_add(1);
+            let bot_index = self
+                .bots
+                .iter()
+                .position(|bot| bot.id == members[chosen].bot_id);
+            let Some(bot_index) = bot_index else {
+                idx += 1;
+                continue;
+            };
+            let bot_id = members[chosen].bot_id.clone();
+            let bot_name = members[chosen].bot_name.clone();
+            let prompt = job.prompt.clone();
+            let speaker = format!("群任务 · {}", job.speaker);
+            // 单机器人周期读取：累计达到群聊配置的轮次，或距上次读取达到时间阈值时读取一次；
+            // 读取成功后该机器人在本群的计数归零并重新统计。
+            let now = tasks::unix_now();
+            let memory_due = self.memory_reads.should_read(
+                &group.id,
+                &bot_id,
+                now,
+                group.memory_rounds,
+                group.memory_interval_secs,
+            );
+            let group_context_text = if memory_due {
+                group_context::groupchat_dir()
+                    .ok()
+                    .and_then(|root| group_context::recent_context_block(&root, &group.name).ok())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let estimated_input = if group_context_text.is_empty() {
+                prompt.clone()
+            } else {
+                format!("{group_context_text}\n\n---\n\n{prompt}")
+            };
+            let estimate = self.estimate_run_text_budget(bot_index, &estimated_input, &[]);
+            if let Err(err) = budget::check_auto_budget(&self.global, &self.usage, estimate)
+                .and_then(|()| budget::check_auto_cost_budget(&self.global, &self.usage))
+            {
+                self.group_tasks.tasks[idx].status = group_task::GroupTaskStatus::Failed;
+                self.group_tasks.tasks[idx].result_summary =
+                    config::clip_chars(&err, group_task::FAIL_SUMMARY_CHARS);
+                self.group_tasks.tasks[idx].finished_at = Some(tasks::unix_now());
+                if group_task::me_item_by_group_task(&self.me_queues, &job.id).is_some() {
+                    // 「我」的队列项退避重试，避免预算恢复后消息丢失或反复刷屏。
+                    group_task::release_me_item_for_group_task(&mut self.me_queues, &job.id);
+                } else {
+                    self.record_group_chat_in(
+                        &group.id,
+                        &group.name,
+                        &bot_name,
+                        &trf!("执行失败 · {}", err),
+                    );
+                }
+                changed = true;
+                idx += 1;
+                continue;
+            }
+            let record = tasks::enqueue(
+                &mut self.tasks,
+                tasks::NewTask {
+                    bot_id: bot_id.clone(),
+                    bot_name: bot_name.clone(),
+                    prompt: prompt.clone(),
+                    speaker: speaker.clone(),
+                    source: tasks::TaskSource::Group,
+                    chain_used: job.chain_used.clone(),
+                    max_retries: 0,
+                },
+            );
+            match self.launch_run(
+                bot_index,
+                RunSubmission {
+                    prompt,
+                    speaker,
+                    chain_used: job.chain_used,
+                    memory_refs: Vec::new(),
+                    task_id: Some(record.id.clone()),
+                    group_context: group_context_text,
+                },
+                cx,
+            ) {
+                Ok(()) => {
+                    self.group_tasks.tasks[idx].status = group_task::GroupTaskStatus::Claimed;
+                    self.group_tasks.tasks[idx].claimed_bot_id = bot_id;
+                    self.record_group_chat_in(
+                        &group.id,
+                        &group.name,
+                        &bot_name,
+                        i18n::t(group_task::CLAIM_REPLY),
+                    );
+                    self.group_tasks.tasks[idx].claimed_bot_name = bot_name;
+                    self.group_tasks.tasks[idx].linked_task_id = record.id;
+                    self.group_tasks.tasks[idx].claimed_at = Some(tasks::unix_now());
+                    if memory_due && !self.group_tasks.tasks[idx].claimed_bot_id.is_empty() {
+                        let claimed_id = self.group_tasks.tasks[idx].claimed_bot_id.clone();
+                        self.memory_reads.mark_read(&group.id, &claimed_id, now);
+                        self.persist_memory_reads();
+                    }
+                    // 机器人已接单执行，从「我」的未执行队列移除。
+                    group_task::complete_me_item_for_group_task(&mut self.me_queues, &job.id);
+                }
+                Err(err) => {
+                    tasks::finish_by_id(
+                        &mut self.tasks,
+                        &record.id,
+                        tasks::TaskStatus::Failed,
+                        &err,
+                    );
+                    self.group_tasks.tasks[idx].status = group_task::GroupTaskStatus::Failed;
+                    self.group_tasks.tasks[idx].result_summary =
+                        config::clip_chars(&err, group_task::FAIL_SUMMARY_CHARS);
+                    self.group_tasks.tasks[idx].finished_at = Some(tasks::unix_now());
+                    if group_task::me_item_by_group_task(&self.me_queues, &job.id).is_some() {
+                        group_task::release_me_item_for_group_task(&mut self.me_queues, &job.id);
+                    } else {
+                        self.record_group_chat_in(
+                            &group.id,
+                            &group.name,
+                            &bot_name,
+                            &trf!("执行失败 · {}", err),
+                        );
+                    }
+                }
+            }
+            changed = true;
+            idx += 1;
+        }
+        self.group_claim_cursor = cursor;
+        if changed {
+            self.persist_tasks();
+            self.persist_group_tasks();
+            self.persist_me_queues();
+        }
+    }
+
+    /// 群任务结束时在群里回复「执行完毕」或「执行失败」并附结果短摘要。
+    /// 完整记忆另由 `append_group_memory` 追加到群聊思维沉淀，不写聊天话术。
+    /// Posts a completion/failure reply with a short result summary to the group transcript.
+    fn finish_group_task_reply(&mut self, linked_task_id: &str, done: bool, answer: &str) {
+        let Some(pos) = self.group_tasks.tasks.iter().position(|job| {
+            job.status == group_task::GroupTaskStatus::Claimed
+                && job.linked_task_id == linked_task_id
+        }) else {
+            return;
+        };
+        let job = self.group_tasks.tasks[pos].clone();
+        let limit = if done {
+            group_task::DONE_SUMMARY_CHARS
+        } else {
+            group_task::FAIL_SUMMARY_CHARS
+        };
+        let summary = group_task::short_summary(answer, limit);
+        // 群里展示完整结果（保留换行与 Markdown）；`result_summary` 只存短摘要用于元数据。
+        let reply = group_task::completion_reply(done, answer);
+        self.group_tasks.tasks[pos].status = if done {
+            group_task::GroupTaskStatus::Done
+        } else {
+            group_task::GroupTaskStatus::Failed
+        };
+        self.group_tasks.tasks[pos].result_summary = summary;
+        self.group_tasks.tasks[pos].finished_at = Some(tasks::unix_now());
+        self.record_group_chat_in(
+            &job.group_id,
+            &job.group_name,
+            &job.claimed_bot_name,
+            &reply,
+        );
+        self.persist_group_tasks();
+        group_task::complete_me_item_for_group_task(&mut self.me_queues, &job.id);
+        self.persist_me_queues();
+        // 转发给「我」只由该机器人自己在「完成后通知（自我对话）」里绑定的规则触发
+        // （enqueue_notify_for 按 from_bot_id 匹配），不再根据回复文本自动转发。
     }
 
     // ---------- 机器人通知 / 自我对话 ----------
 
-    /// 返回可作为通知目标的其他非 Leader 机器人。
-    /// Non-Leader bots (excluding source_id) that can receive notifications.
+    /// 返回可作为通知目标的其他机器人与各群聊的「我」。
+    /// Other bots (excluding source_id) and group "Me" identities that can receive notifications.
     fn notify_target_options(&self, source_id: &str) -> Vec<(String, String)> {
-        self.bots
+        let mut options: Vec<(String, String)> = self
+            .bots
             .iter()
-            .filter(|bot| !bot.provider.is_leader() && bot.id != source_id)
+            .filter(|bot| bot.id != source_id)
             .map(|bot| (bot.id.clone(), bot.name.clone()))
-            .collect()
+            .collect();
+        for role in &self.me_roles {
+            let role_name = config::clean_me_role_name(&role.name);
+            let group_name = self
+                .groups
+                .iter()
+                .find(|group| group.id == role.group_id)
+                .map(|group| format!("{} · {}", group.name, role_name))
+                .unwrap_or(role_name);
+            options.push((role.id.clone(), group_name));
+        }
+        options
+    }
+
+    /// 判断目标 ID 是否指向「我」而非机器人。
+    /// Checks whether a target ID refers to a "Me" identity instead of a bot.
+    fn is_me_role_target(&self, id: &str) -> bool {
+        self.me_roles.iter().any(|role| role.id == id)
     }
 
     /// 创建通知模板输入框并订阅变更。
@@ -4114,15 +7839,16 @@ impl LightAgent {
         input
     }
 
-    /// 创建停止条件输入框并订阅变更。
-    /// Builds a subscribed input for a rule's stop-condition keywords.
-    fn make_notify_stop_input(
+    /// 创建触发 / 停止条件输入框并订阅变更。
+    /// Builds a subscribed input for a rule's trigger / stop keywords.
+    fn make_notify_keyword_input(
         &mut self,
+        placeholder: &str,
         initial: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextInput> {
-        let input = make_input(cx, "本次拦截关键词，例如：通过（多个用 | 分隔）", initial);
+        let input = make_input(cx, placeholder, initial);
         let handle = input.read(cx).focus_handle();
         self._subs.push(cx.subscribe(
             &input,
@@ -4138,9 +7864,11 @@ impl LightAgent {
     /// 把选中机器人的通知规则装入编辑区。
     /// Loads the selected bot's outgoing rules into the settings editor.
     fn sync_notify_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.notify_target_menu = None;
         if self.bots.is_empty() {
             self.notify_draft.clear();
             self.notify_inputs.clear();
+            self.notify_trigger_inputs.clear();
             self.notify_stop_inputs.clear();
             return;
         }
@@ -4152,11 +7880,17 @@ impl LightAgent {
             .cloned()
             .collect();
         self.notify_inputs.clear();
+        self.notify_trigger_inputs.clear();
         self.notify_stop_inputs.clear();
         let templates: Vec<String> = self
             .notify_draft
             .iter()
             .map(|rule| rule.template.clone())
+            .collect();
+        let triggers: Vec<String> = self
+            .notify_draft
+            .iter()
+            .map(|rule| rule.trigger_keyword.clone())
             .collect();
         let stops: Vec<String> = self
             .notify_draft
@@ -4167,8 +7901,22 @@ impl LightAgent {
             let input = self.make_notify_input(&template, window, cx);
             self.notify_inputs.push(input);
         }
+        for trigger in triggers {
+            let input = self.make_notify_keyword_input(
+                "命中任一关键词才通知，例如：通过（多个用 | 分隔）",
+                &trigger,
+                window,
+                cx,
+            );
+            self.notify_trigger_inputs.push(input);
+        }
         for stop in stops {
-            let input = self.make_notify_stop_input(&stop, window, cx);
+            let input = self.make_notify_keyword_input(
+                "本次拦截关键词，例如：通过（多个用 | 分隔）",
+                &stop,
+                window,
+                cx,
+            );
             self.notify_stop_inputs.push(input);
         }
     }
@@ -4183,14 +7931,16 @@ impl LightAgent {
         let mut fresh: Vec<NotifyRule> = Vec::new();
         let mut seen_targets: HashSet<String> = HashSet::new();
         for (index, rule) in self.notify_draft.iter().enumerate() {
-            let target_id = rule.to_bot_id.trim().to_string();
+            let target_id = if !rule.to_me_id.trim().is_empty() {
+                rule.to_me_id.trim().to_string()
+            } else {
+                rule.to_bot_id.trim().to_string()
+            };
             if target_id.is_empty() || target_id == source_id {
                 continue;
             }
-            let target_ok = self
-                .bots
-                .iter()
-                .any(|bot| bot.id == target_id && !bot.provider.is_leader());
+            let is_me = self.is_me_role_target(&target_id);
+            let target_ok = is_me || self.bots.iter().any(|bot| bot.id == target_id);
             if !target_ok || !seen_targets.insert(target_id.clone()) {
                 continue;
             }
@@ -4199,6 +7949,11 @@ impl LightAgent {
                 .get(index)
                 .map(|input| input.read(cx).text().trim().to_string())
                 .unwrap_or_else(|| rule.template.clone());
+            let raw_trigger = self
+                .notify_trigger_inputs
+                .get(index)
+                .map(|input| input.read(cx).text().trim().to_string())
+                .unwrap_or_else(|| rule.trigger_keyword.clone());
             let raw_stop = self
                 .notify_stop_inputs
                 .get(index)
@@ -4207,9 +7962,15 @@ impl LightAgent {
             fresh.push(NotifyRule {
                 id: rule.id.clone(),
                 from_bot_id: source_id.clone(),
-                to_bot_id: target_id,
+                to_bot_id: if is_me {
+                    String::new()
+                } else {
+                    target_id.clone()
+                },
+                to_me_id: if is_me { target_id } else { String::new() },
                 template: config::sanitize_notify_template(&raw),
                 enabled: rule.enabled,
+                trigger_keyword: config::sanitize_notify_trigger(&raw_trigger),
                 stop_keyword: config::sanitize_notify_stop(&raw_stop),
             });
         }
@@ -4217,12 +7978,19 @@ impl LightAgent {
             .retain(|rule| rule.from_bot_id != source_id);
         self.notify_rules.extend(fresh.iter().cloned());
         self.notify_draft = fresh;
+        self.notify_target_menu = None;
         self.notify_inputs.truncate(self.notify_draft.len());
+        self.notify_trigger_inputs.truncate(self.notify_draft.len());
         self.notify_stop_inputs.truncate(self.notify_draft.len());
         let templates: Vec<String> = self
             .notify_draft
             .iter()
             .map(|rule| rule.template.clone())
+            .collect();
+        let triggers: Vec<String> = self
+            .notify_draft
+            .iter()
+            .map(|rule| rule.trigger_keyword.clone())
             .collect();
         let stops: Vec<String> = self
             .notify_draft
@@ -4234,6 +8002,11 @@ impl LightAgent {
                 input.update(cx, |input, cx| input.set_text(&template, window, cx));
             }
         }
+        for (index, trigger) in triggers.into_iter().enumerate() {
+            if let Some(input) = self.notify_trigger_inputs.get(index) {
+                input.update(cx, |input, cx| input.set_text(&trigger, window, cx));
+            }
+        }
         for (index, stop) in stops.into_iter().enumerate() {
             if let Some(input) = self.notify_stop_inputs.get(index) {
                 input.update(cx, |input, cx| input.set_text(&stop, window, cx));
@@ -4241,41 +8014,62 @@ impl LightAgent {
         }
     }
 
-    /// 切换某条草稿规则的目标机器人。
-    /// Cycles one draft rule's target through the other non-Leader bots.
-    fn cycle_notify_target(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// 返回某条草稿规则可选的通知目标（排除自身与其他规则已占用的目标）。
+    /// Returns the available target options for one draft notification rule.
+    fn notify_target_choices(&self, index: usize) -> Vec<(String, String)> {
         let Some(rule) = self.notify_draft.get(index) else {
-            return;
+            return Vec::new();
         };
-        let source_id = rule.from_bot_id.clone();
-        let current = rule.to_bot_id.clone();
-        let used: Vec<String> = self
+        let used: HashSet<String> = self
             .notify_draft
             .iter()
             .enumerate()
             .filter(|(other, _)| *other != index)
-            .map(|(_, item)| item.to_bot_id.clone())
+            .map(|(_, item)| {
+                if !item.to_me_id.is_empty() {
+                    item.to_me_id.clone()
+                } else {
+                    item.to_bot_id.clone()
+                }
+            })
             .collect();
-        let options: Vec<String> = self
-            .notify_target_options(&source_id)
+        self.notify_target_options(&rule.from_bot_id)
             .into_iter()
-            .map(|(id, _)| id)
-            .filter(|id| !used.contains(id))
-            .collect();
-        if options.is_empty() {
-            self.settings_status =
-                i18n::t("没有其他可切换的通知目标（同一目标不能重复通知）。").to_string();
-            self.settings_error = true;
-            cx.notify();
+            .filter(|(id, _)| !used.contains(id))
+            .collect()
+    }
+
+    /// 展开或收起某条通知规则的目标下拉菜单。
+    /// Toggles the target dropdown for one draft notification rule.
+    fn toggle_notify_target_menu(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.notify_target_menu = if self.notify_target_menu == Some(index) {
+            None
+        } else {
+            Some(index)
+        };
+        cx.notify();
+    }
+
+    /// 从下拉菜单中选择某条通知规则的目标。
+    /// Selects the target for one draft notification rule from its dropdown.
+    fn select_notify_target(&mut self, index: usize, target_id: String, cx: &mut Context<Self>) {
+        if !self
+            .notify_target_choices(index)
+            .iter()
+            .any(|(id, _)| *id == target_id)
+        {
             return;
         }
-        let next = match options.iter().position(|id| *id == current) {
-            Some(pos) => options[(pos + 1) % options.len()].clone(),
-            None => options[0].clone(),
-        };
+        let is_me = self.is_me_role_target(&target_id);
         if let Some(rule) = self.notify_draft.get_mut(index) {
-            rule.to_bot_id = next;
+            rule.to_bot_id = if is_me {
+                String::new()
+            } else {
+                target_id.clone()
+            };
+            rule.to_me_id = if is_me { target_id } else { String::new() };
         }
+        self.notify_target_menu = None;
         self.mark_dirty(cx);
     }
 
@@ -4289,34 +8083,59 @@ impl LightAgent {
         let used: Vec<String> = self
             .notify_draft
             .iter()
-            .map(|rule| rule.to_bot_id.clone())
+            .map(|rule| {
+                if !rule.to_me_id.is_empty() {
+                    rule.to_me_id.clone()
+                } else {
+                    rule.to_bot_id.clone()
+                }
+            })
             .collect();
         let Some((target_id, _)) = self
             .notify_target_options(&source_id)
             .into_iter()
             .find(|(id, _)| !used.contains(id))
         else {
-            self.settings_status = i18n::t(
-                "没有可添加的通知目标：需要另一个非 Leader 机器人，且同一目标不能重复添加。",
-            )
-            .to_string();
+            self.settings_status =
+                i18n::t("没有可添加的通知目标：需要另一个机器人，且同一目标不能重复添加。")
+                    .to_string();
             self.settings_error = true;
             cx.notify();
             return;
         };
+        let is_me = self.is_me_role_target(&target_id);
         let template = config::default_notify_template();
         let input = self.make_notify_input(&template, window, cx);
-        let stop_input = self.make_notify_stop_input("", window, cx);
+        let trigger_input = self.make_notify_keyword_input(
+            "命中任一关键词才通知，例如：通过（多个用 | 分隔）",
+            "",
+            window,
+            cx,
+        );
+        let stop_input = self.make_notify_keyword_input(
+            "本次拦截关键词，例如：通过（多个用 | 分隔）",
+            "",
+            window,
+            cx,
+        );
         self.notify_draft.push(NotifyRule {
             id: config::new_session_id(),
             from_bot_id: source_id,
-            to_bot_id: target_id,
+            to_bot_id: if is_me {
+                String::new()
+            } else {
+                target_id.clone()
+            },
+            to_me_id: if is_me { target_id } else { String::new() },
             template,
             enabled: true,
+            trigger_keyword: String::new(),
             stop_keyword: String::new(),
         });
         self.notify_inputs.push(input);
+        self.notify_trigger_inputs.push(trigger_input);
         self.notify_stop_inputs.push(stop_input);
+        self.notify_target_menu = None;
         self.mark_dirty(cx);
     }
 
@@ -4326,9 +8145,13 @@ impl LightAgent {
         if index >= self.notify_draft.len() {
             return;
         }
+        self.notify_target_menu = None;
         self.notify_draft.remove(index);
         if index < self.notify_inputs.len() {
             self.notify_inputs.remove(index);
+        }
+        if index < self.notify_trigger_inputs.len() {
+            self.notify_trigger_inputs.remove(index);
         }
         if index < self.notify_stop_inputs.len() {
             self.notify_stop_inputs.remove(index);
@@ -4362,16 +8185,19 @@ impl LightAgent {
 
     /// 机器人成功完成后按规则排队后续通知。
     /// Queues follow-up notifications after bot_index finished successfully.
-    fn enqueue_notify_for(&mut self, bot_index: usize, msg_idx: usize, chain_used: Vec<String>) {
+    fn enqueue_notify_for(
+        &mut self,
+        bot_index: usize,
+        msg_idx: usize,
+        chain_used: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         if chain_used.len() >= config::NOTIFY_MAX_CHAIN {
             return;
         }
         let Some(source) = self.bots.get(bot_index) else {
             return;
         };
-        if source.provider.is_leader() {
-            return;
-        }
         let source_id = source.id.clone();
         let source_name = source.name.clone();
         let task = if msg_idx > 0 {
@@ -4403,7 +8229,7 @@ impl LightAgent {
                 rule.enabled
                     && rule.from_bot_id == source_id
                     && !chain_used.contains(&rule.id)
-                    && !rule.to_bot_id.trim().is_empty()
+                    && (!rule.to_bot_id.trim().is_empty() || !rule.to_me_id.trim().is_empty())
             })
             .cloned()
             .collect();
@@ -4411,19 +8237,81 @@ impl LightAgent {
         // notification; the rule stays enabled so later runs are judged again
         // on their own results.
         let mut stopped: Vec<(String, String)> = Vec::new();
+        let mut untriggered: Vec<(String, String)> = Vec::new();
         for rule in rules {
-            let Some(target) = self
-                .bots
-                .iter()
-                .find(|bot| bot.id == rule.to_bot_id && !bot.provider.is_leader())
-            else {
+            if !rule.to_me_id.trim().is_empty() {
+                let Some(role) = self
+                    .me_roles
+                    .iter()
+                    .find(|role| role.id == rule.to_me_id)
+                    .cloned()
+                else {
+                    continue;
+                };
+                if let Some(keyword) = config::match_notify_stop(&rule.stop_keyword, &result) {
+                    stopped.push((role.name.clone(), keyword));
+                    continue;
+                }
+                if !config::notify_trigger_matches(&rule.trigger_keyword, &result) {
+                    untriggered.push((role.name.clone(), rule.trigger_keyword.clone()));
+                    continue;
+                }
+                let Some(group) = self
+                    .groups
+                    .iter()
+                    .find(|group| group.id == role.group_id)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let prompt = config::render_notify_message(
+                    &rule.template,
+                    &source_name,
+                    &role.name,
+                    &task,
+                    &result,
+                    &detail,
+                );
+                if prompt.trim().is_empty() {
+                    continue;
+                }
+                let mut chain = chain_used.clone();
+                chain.push(rule.id.clone());
+                if chain.len() <= config::NOTIFY_MAX_CHAIN {
+                    self.dispatch_group_message_as_me(
+                        &group,
+                        prompt.clone(),
+                        &source_id,
+                        chain,
+                        cx,
+                    );
+                }
+                if role.webhook_enabled && !role.webhook_url.trim().is_empty() {
+                    let payload = webhook::build_payload(
+                        &role.id,
+                        &group.id,
+                        &group.name,
+                        &source_name,
+                        &task,
+                        &result,
+                        &prompt,
+                    );
+                    webhook::send_async(&role.webhook_url, payload);
+                }
+                continue;
+            }
+            let Some(target) = self.bots.iter().find(|bot| bot.id == rule.to_bot_id) else {
                 continue;
             };
-            if target.id == source_id {
+            if target.id == source_id || self.retiring_bot_ids.contains(&target.id) {
                 continue;
             }
             if let Some(keyword) = config::match_notify_stop(&rule.stop_keyword, &result) {
                 stopped.push((target.name.clone(), keyword));
+                continue;
+            }
+            if !config::notify_trigger_matches(&rule.trigger_keyword, &result) {
+                untriggered.push((target.name.clone(), rule.trigger_keyword.clone()));
                 continue;
             }
             let prompt = config::render_notify_message(
@@ -4439,12 +8327,28 @@ impl LightAgent {
             }
             let mut used = chain_used.clone();
             used.push(rule.id.clone());
+            let record = tasks::enqueue(
+                &mut self.tasks,
+                tasks::NewTask {
+                    bot_id: target.id.clone(),
+                    bot_name: target.name.clone(),
+                    prompt: prompt.clone(),
+                    speaker: format!("通知 · {}", source_name),
+                    source: tasks::TaskSource::Notify,
+                    chain_used: used.clone(),
+                    max_retries: 0,
+                },
+            );
             self.notify_queue.push_back(NotifyJob {
+                task_id: record.id,
                 target_bot_id: target.id.clone(),
                 source_name: source_name.clone(),
                 prompt,
                 chain_used: used,
             });
+        }
+        if !self.notify_queue.is_empty() {
+            self.persist_tasks();
         }
         if !stopped.is_empty() {
             let notes: Vec<String> = stopped
@@ -4459,6 +8363,24 @@ impl LightAgent {
             }
             append_warning(&mut self.config_warning, message);
         }
+        if !untriggered.is_empty() {
+            let notes: Vec<String> = untriggered
+                .iter()
+                .map(|(target_name, keywords)| {
+                    trf!(
+                        "「{} → {}」未命中触发条件「{}」，本次不通知（规则保持启用）",
+                        source_name,
+                        target_name,
+                        keywords
+                    )
+                })
+                .collect();
+            let message = trf!("本次通知未触发：{}", notes.join("；"));
+            if bot_index == self.selected {
+                self.composer_notice = Some(message.clone());
+            }
+            append_warning(&mut self.config_warning, message);
+        }
     }
 
     /// 为当前空闲的目标机器人启动下一条排队的通知（各机器人可并行独立运行）。
@@ -4466,15 +8388,23 @@ impl LightAgent {
     fn pump_notify_queue(&mut self, cx: &mut Context<Self>) {
         let mut cursor = 0;
         while cursor < self.notify_queue.len() {
-            let target_id = self.notify_queue[cursor].target_bot_id.clone();
-            let Some(index) = self.bots.iter().position(|bot| bot.id == target_id) else {
-                self.notify_queue.remove(cursor);
+            let Some(index) = self
+                .bots
+                .iter()
+                .position(|bot| bot.id == self.notify_queue[cursor].target_bot_id)
+            else {
+                let Some(front) = self.notify_queue.remove(cursor) else {
+                    break;
+                };
+                tasks::finish_by_id(
+                    &mut self.tasks,
+                    &front.task_id,
+                    tasks::TaskStatus::Failed,
+                    "目标机器人不存在",
+                );
+                self.persist_tasks();
                 continue;
             };
-            if self.bots[index].provider.is_leader() {
-                self.notify_queue.remove(cursor);
-                continue;
-            }
             if self.bot_busy(index) {
                 cursor += 1;
                 continue;
@@ -4488,83 +8418,452 @@ impl LightAgent {
             let speaker = format!("通知 · {}", job.source_name);
             if let Err(err) = self.launch_run(
                 index,
-                job.prompt.clone(),
-                speaker,
-                job.chain_used.clone(),
-                Vec::new(),
+                RunSubmission {
+                    prompt: job.prompt.clone(),
+                    speaker,
+                    chain_used: job.chain_used.clone(),
+                    memory_refs: Vec::new(),
+                    task_id: Some(job.task_id.clone()),
+                    group_context: String::new(),
+                },
                 cx,
             ) {
+                tasks::finish_by_id(
+                    &mut self.tasks,
+                    &job.task_id,
+                    tasks::TaskStatus::Failed,
+                    &err,
+                );
+                self.persist_tasks();
                 self.push_failed_prompt(index, job.prompt, trf!("通知任务未能启动：{}", err));
             }
         }
         cx.notify();
     }
 
-    /// 重新加载当前 Leader 面板展示的分组记录。
-    /// Reloads the Markdown transcript shown in the selected Leader's main pane.
-    fn refresh_group_chat_view(&mut self, scroll_bottom: bool) {
-        let Some(bot) = self.bots.get(self.selected) else {
-            self.group_chat_view = None;
+    /// 打开指定群聊的微信群聊页并加载其 Markdown 记录。
+    /// Opens the WeChat-style group chat for a group and loads its transcript.
+    /// 把当前群聊「我」的名称与 webhook 地址装入设置弹窗输入框。
+    /// Loads the current group's "Me" fields into the settings modal inputs.
+    fn sync_me_role_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(role) = self
+            .group_chat_view
+            .as_ref()
+            .and_then(|view| config::me_role_for_group(&self.me_roles, &view.group_id))
+            .cloned()
+        {
+            let name = config::clean_me_role_name(&role.name);
+            let url = role.webhook_url.clone();
+            self.me_name_input
+                .update(cx, |input, cx| input.set_text(&name, window, cx));
+            self.me_webhook_url_input
+                .update(cx, |input, cx| input.set_text(&url, window, cx));
+        }
+    }
+
+    /// 打开或关闭当前群聊「我」的设置弹窗。
+    /// Opens or closes the settings modal for the current group's "Me".
+    fn toggle_me_role_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.me_role_settings_open = !self.me_role_settings_open;
+        if self.me_role_settings_open {
+            self.sync_me_role_inputs(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 关闭「我」设置弹窗。
+    /// Closes the "Me" settings modal.
+    fn close_me_role_settings(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.me_role_settings_open = false;
+        self.me_queue_delete_armed = None;
+        cx.notify();
+    }
+
+    /// 切换当前群聊「我」是否支持 webhook。
+    /// Toggles webhook support for the current group's "Me".
+    fn toggle_me_webhook(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(group_id) = self
+            .group_chat_view
+            .as_ref()
+            .map(|view| view.group_id.clone())
+        else {
             return;
         };
-        if !bot.provider.is_leader() {
-            self.group_chat_view = None;
+        let Some(role) = self
+            .me_roles
+            .iter_mut()
+            .find(|role| role.group_id == group_id)
+        else {
+            return;
+        };
+        if !role.webhook_enabled {
+            let raw = self.me_webhook_url_input.read(cx).text().trim().to_string();
+            match config::validate_webhook_url(&raw) {
+                Ok(url) if !url.is_empty() => {
+                    role.webhook_url = url;
+                    role.webhook_enabled = true;
+                }
+                _ => {
+                    self.composer_error = Some(
+                        i18n::t(
+                            "请先填写有效的 webhook 地址（http:// 或 https://），再开启 webhook。",
+                        )
+                        .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            role.webhook_enabled = false;
+        }
+        self.composer_error = None;
+        self.persist_me_roles();
+        cx.notify();
+    }
+
+    /// 切换当前群聊「我」是否允许通过本机入站 webhook 接收外部消息。
+    /// Toggles inbound webhook reception for the current group's "Me".
+    fn toggle_me_inbound_webhook(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group_id) = self
+            .group_chat_view
+            .as_ref()
+            .map(|view| view.group_id.clone())
+        else {
+            return;
+        };
+        let Some(role) = self
+            .me_roles
+            .iter_mut()
+            .find(|role| role.group_id == group_id)
+        else {
+            return;
+        };
+        role.inbound_enabled = !role.inbound_enabled;
+        self.composer_error = None;
+        self.persist_me_roles();
+        cx.notify();
+    }
+
+    /// 重置当前群聊「我」的入站 webhook 令牌，使旧地址立即失效。
+    /// Regenerates the inbound webhook token for the current group's "Me".
+    fn reset_me_inbound_token(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group_id) = self
+            .group_chat_view
+            .as_ref()
+            .map(|view| view.group_id.clone())
+        else {
+            return;
+        };
+        let Some(role) = self
+            .me_roles
+            .iter_mut()
+            .find(|role| role.group_id == group_id)
+        else {
+            return;
+        };
+        role.inbound_token = config::clean_inbound_token("");
+        self.persist_me_roles();
+        self.composer_notice = Some(i18n::t("已重置入站 Webhook 令牌。").to_string());
+        cx.notify();
+    }
+
+    /// 复制当前群聊「我」的入站 webhook 地址到剪贴板。
+    /// Copies the inbound webhook URL of the current group's "Me" to the clipboard.
+    fn copy_me_inbound_url(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(role) = self
+            .group_chat_view
+            .as_ref()
+            .and_then(|view| config::me_role_for_group(&self.me_roles, &view.group_id))
+        else {
+            return;
+        };
+        let url = config::me_inbound_url(webhook::inbound_port(), role);
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.composer_notice = Some(i18n::t("已复制入站 Webhook 地址。").to_string());
+        cx.notify();
+    }
+
+    /// 保存当前群聊「我」的显示名与 webhook 地址并关闭弹窗。
+    /// Saves the current group's "Me" name and webhook URL, then closes the modal.
+    fn save_me_role_settings(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group_id) = self
+            .group_chat_view
+            .as_ref()
+            .map(|view| view.group_id.clone())
+        else {
+            return;
+        };
+        let name = config::clean_me_role_name(self.me_name_input.read(cx).text());
+        let raw = self.me_webhook_url_input.read(cx).text().trim().to_string();
+        let url = match config::validate_webhook_url(&raw) {
+            Ok(url) => url,
+            Err(err) => {
+                self.composer_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let Some(role) = self
+            .me_roles
+            .iter_mut()
+            .find(|role| role.group_id == group_id)
+        else {
+            return;
+        };
+        role.name = name;
+        role.webhook_url = url;
+        if role.webhook_url.is_empty() {
+            role.webhook_enabled = false;
+        }
+        self.persist_me_roles();
+        self.me_role_settings_open = false;
+        self.composer_error = None;
+        self.composer_notice = Some(i18n::t("已保存「我」的设置。").to_string());
+        cx.notify();
+    }
+
+    /// 持久化「我」配置到 bots.json。
+    /// Persists "Me" settings into bots.json.
+    fn persist_me_roles(&mut self) {
+        let result = config::config_dir().and_then(|dir| config::save_to(&dir, &self.snapshot()));
+        if let Err(err) = result {
+            append_warning(
+                &mut self.config_warning,
+                trf!("保存「我」配置失败：{}", err),
+            );
+        }
+    }
+
+    fn open_group_chat(&mut self, group_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(group) = self.groups.iter().find(|g| g.id == group_id).cloned() else {
+            return;
+        };
+        self.user_action(format!("打开群聊「{}」", group.name));
+        self.save_composer_draft(cx);
+        self.view = View::GroupChat;
+        self.clear_choice = None;
+        self.composer_error = None;
+        self.composer_notice = None;
+        self.group_chat_follow = true;
+        self.group_chat_scroll_pending = false;
+        self.group_chat_copied = None;
+        self.load_group_chat(&group, true);
+        self.me_role_settings_open = false;
+        self.group_manage_open = false;
+        self.group_manage_notice = None;
+        self.group_manage_error = None;
+        self.sync_me_role_inputs(window, cx);
+        self.load_composer_draft(window, cx);
+        self.focus_prompt(window, cx);
+        cx.notify();
+    }
+
+    /// 从群聊成员条点击机器人：保存当前群聊草稿并切换到该机器人的对话页。
+    /// Opens the chat dialog of one group member from the member strip, saving the group draft first.
+    fn open_bot_chat_from_group(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.bots.len() {
             return;
         }
-        let bot_index = self.selected;
-        let group_id = bot.group_id.clone();
-        let (path, text, truncated, error) =
-            match (config::chat_dir(), self.group_for_bot(bot_index)) {
-                (Ok(root), Some(group)) => {
-                    let path = config::group_chat_path(&root, &group.name).ok();
-                    match config::read_group_chat(&root, &group.name) {
-                        Ok((text, truncated)) => (path, text, truncated, None),
-                        Err(err) => (path, String::new(), false, Some(err)),
-                    }
+        self.save_composer_draft(cx);
+        self.select_bot(index, window, cx);
+        self.load_composer_draft(window, cx);
+        self.focus_prompt(window, cx);
+    }
+
+    /// 加载群聊记录缓存。
+    /// Loads the cached Markdown transcript for a group.
+    fn load_group_chat(&mut self, group: &Group, scroll_bottom: bool) {
+        let (path, text, truncated, error) = match config::chat_dir() {
+            Ok(root) => {
+                let path = config::group_chat_path(&root, &group.name).ok();
+                match config::read_group_chat(&root, &group.name) {
+                    Ok((text, truncated)) => (path, text, truncated, None),
+                    Err(err) => (path, String::new(), false, Some(err)),
                 }
-                (Err(err), _) => (None, String::new(), false, Some(err)),
-                (_, None) => (
-                    None,
-                    String::new(),
-                    false,
-                    Some(i18n::t("该 Leader 未关联分组").to_string()),
-                ),
-            };
+            }
+            Err(err) => (None, String::new(), false, Some(err)),
+        };
+        let stamp = path.as_deref().and_then(transcript_file_stamp);
+        let messages = if error.is_none() {
+            Self::parse_group_messages(&text)
+        } else {
+            Vec::new()
+        };
         self.group_chat_view = Some(GroupChatView {
-            bot: bot_index,
-            group_id,
+            group_id: group.id.clone(),
+            group_name: group.name.clone(),
             path,
             text,
+            messages,
+            stamp,
             truncated,
             error,
         });
         if scroll_bottom {
+            self.group_chat_scroll_pending = true;
             self.group_chat_scroll.scroll_to_bottom();
         }
     }
 
-    /// 分组成员写入时刷新正在展示的记录。
-    /// Keeps the displayed transcript fresh when any member of the group writes a turn.
+    /// 群聊成员写入时刷新正在展示的群聊记录；自动跟随时锁定到最新消息，否则保持用户当前位置。
+    /// Keeps the displayed transcript fresh and pinned to the latest message.
     fn refresh_group_chat_view_if_current(&mut self, group_id: &str) {
-        let current_is_leader_of_group = self
+        let current = self
             .group_chat_view
             .as_ref()
-            .is_some_and(|view| view.bot == self.selected && view.group_id == group_id);
-        if current_is_leader_of_group {
-            // Background writes must not yank the user away while scrolling.
-            self.refresh_group_chat_view(false);
+            .is_some_and(|view| view.group_id == group_id);
+        if current && let Some(group) = self.groups.iter().find(|g| g.id == group_id).cloned() {
+            let follow = self.group_chat_follow;
+            self.load_group_chat(&group, follow);
         }
     }
 
-    /// 手动刷新分组记录面板。
-    /// Manual refresh of the group transcript pane.
-    fn reload_group_chat(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        self.user_action("刷新分组对话");
-        self.refresh_group_chat_view(false);
+    /// 200ms 轮询群聊记录文件：先用文件指纹跳过未变化的读取；内容有变化立即刷新，自动跟随时滚到底部；
+    /// 用户拖动滚动条 / 上滚后暂停强制贴底并显示回到底部箭头，点击箭头恢复跟随。
+    /// Polls the group transcript every 200ms via a metadata stamp; auto-scrolls only while following and pauses when the user scrolls away.
+    fn poll_group_chat_freshness(&mut self, cx: &mut Context<Self>) {
+        if self.view != View::GroupChat {
+            return;
+        }
+        let Some(view) = self.group_chat_view.as_ref() else {
+            return;
+        };
+        let stamp = view.path.as_deref().and_then(transcript_file_stamp);
+        let unchanged = stamp == view.stamp;
+        // 先检测用户是否已拖动滚动条 / 上滚离开底部，再决定本轮是否刷底，避免与用户滚动打架。
+        self.pin_group_chat_bottom(cx);
+        if unchanged {
+            return;
+        }
+        let Some(view) = self.group_chat_view.as_ref() else {
+            return;
+        };
+        let group_id = view.group_id.clone();
+        let Some(group) = self
+            .groups
+            .iter()
+            .find(|group| group.id == group_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Ok(root) = config::chat_dir() else {
+            return;
+        };
+        let (text, truncated, error) = match config::read_group_chat(&root, &group.name) {
+            Ok((text, truncated)) => (text, truncated, None),
+            Err(err) => (String::new(), false, Some(err)),
+        };
+        let changed = self.group_chat_view.as_ref().is_some_and(|view| {
+            view.text != text || view.truncated != truncated || view.error != error
+        });
+        if changed {
+            let messages = if error.is_none() {
+                Self::parse_group_messages(&text)
+            } else {
+                Vec::new()
+            };
+            self.group_chat_view = Some(GroupChatView {
+                group_id: group.id.clone(),
+                group_name: group.name.clone(),
+                path: config::group_chat_path(&root, &group.name).ok(),
+                text,
+                messages,
+                stamp,
+                truncated,
+                error,
+            });
+            if self.group_chat_follow {
+                self.group_chat_scroll_pending = true;
+                self.group_chat_scroll.scroll_to_bottom();
+            }
+            cx.notify();
+            return;
+        }
+        // 文件已变但展示内容一致（例如截断区间外的变化）：只更新指纹并保持贴底。
+        if let Some(view) = self.group_chat_view.as_mut() {
+            view.stamp = stamp;
+        }
+        self.pin_group_chat_bottom(cx);
+    }
+
+    /// 自动跟随时检测用户是否拖动滚动条 / 上滚离开底部；离开则关闭强制贴底并显示回到底部箭头。
+    /// Detects when the user scrolls away from the bottom while following and pauses auto-scroll.
+    fn pin_group_chat_bottom(&mut self, cx: &mut Context<Self>) {
+        if !self.group_chat_follow {
+            return;
+        }
+        let offset = self.group_chat_scroll.offset();
+        let max_offset = self.group_chat_scroll.max_offset();
+        let gap = group_chat_gap_to_bottom(offset.y.to_f64() as f32, max_offset.y.to_f64() as f32);
+        let at_bottom = max_offset.y <= px(1.0) || gap <= GROUP_CHAT_BOTTOM_TOLERANCE;
+        if self.group_chat_scroll_pending {
+            // 程序化滚底在下一帧才生效：等真正贴底后再清除，期间不视为用户滚动。
+            if at_bottom {
+                self.group_chat_scroll_pending = false;
+            }
+            return;
+        }
+        if !at_bottom {
+            self.group_chat_follow = false;
+            cx.notify();
+        }
+    }
+
+    /// 复制一条群聊消息（含机器人完整回复）到剪贴板。
+    /// Copies one group chat message (including full bot replies) to the clipboard.
+    fn copy_group_message(&mut self, key: String, text: String, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        self.user_action("复制群聊消息");
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.group_chat_copied = Some(key);
         cx.notify();
     }
 
-    /// 用系统默认应用打开分组记录文件。
+    /// 点击回到底部箭头：恢复自动跟随并滚到最新消息。
+    /// Restores auto-follow and scrolls the group transcript to the latest message.
+    fn jump_group_chat_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.user_action("群聊回到底部并恢复自动跟随");
+        self.group_chat_follow = true;
+        self.group_chat_scroll_pending = true;
+        self.group_chat_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// 用系统默认应用打开群聊记录文件。
     /// Opens the group transcript file with the system default application.
     fn open_group_chat_externally(
         &mut self,
@@ -4572,7 +8871,7 @@ impl LightAgent {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.user_action("在外部打开分组对话");
+        self.user_action("在外部打开群聊记录");
         let Some(path) = self
             .group_chat_view
             .as_ref()
@@ -4595,11 +8894,11 @@ impl LightAgent {
         cx.notify();
     }
 
-    /// 创建唯一命名的分组并生成其 Leader。
-    /// Creates a uniquely named group and its Leader bot.
+    /// 创建唯一命名的微信群聊，不生成伪机器人。
+    /// Creates a uniquely named group chat without creating any pseudo-bot.
     fn create_group(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.user_action(&format!(
-            "创建分组：{}",
+        self.user_action(format!(
+            "创建群聊：{}",
             action_summary(self.group_name_input.read(cx).text())
         ));
         let raw = self.group_name_input.read(cx).text().trim().to_string();
@@ -4617,60 +8916,40 @@ impl LightAgent {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let group_id = config::new_session_id();
-        let mut leader = BotConfig::default_for(Provider::Leader);
-        leader.name = format!("{name} · Leader");
-        leader.avatar = "L".to_string();
-        leader.group_id = group_id.clone();
         let group = Group {
             id: group_id.clone(),
             name: name.clone(),
-            leader_id: leader.id.clone(),
             created_at: now,
+            memory_rounds: config::DEFAULT_GROUP_MEMORY_ROUNDS,
+            memory_interval_secs: config::DEFAULT_GROUP_MEMORY_INTERVAL_SECS,
         };
-        let status = runner::detect_bot(&leader);
-        let index = self.bots.len();
         self.save_composer_draft(cx);
-        self.groups.push(group);
-        self.statuses.push(status);
-        let leader_id = leader.id.clone();
-        self.bots.push(leader);
-        self.histories.push(Vec::new());
-        self.active.push(None);
-        self.preparing.push(None);
-        self.distill.push(None);
-        self.chat_skill_off.push(BTreeSet::new());
-        let transcript_handle = ScrollHandle::new();
-        transcript_handle.scroll_to_bottom();
-        self.transcript_scrolls
-            .insert(leader_id.clone(), transcript_handle);
-        let thinking_handle = ScrollHandle::new();
-        thinking_handle.scroll_to_bottom();
-        self.thinking_scrolls.insert(leader_id, thinking_handle);
-        self.selected = index;
-        self.load_composer_draft(window, cx);
-        self.create_group_target = Some(group_id);
+        self.groups.push(group.clone());
+        self.me_roles.push(config::make_me_role(&group_id));
         self.group_name_input
             .update(cx, |input, cx| input.set_text("", window, cx));
         self.create_group_error = None;
         self.create_group_notice = Some(trf!(
-            "已创建分组「{}」及其 Leader 机器人；对话将记录到 ~/.isme/chat/{}.md。",
+            "已创建群聊「{}」；对话记录到 ~/.isme/chat/{}.md，思维沉淀记录到 ~/.isme/memory/{}/{}.md。",
+            name,
+            name,
             name,
             name
         ));
         self.composer_error = None;
         self.composer_notice = None;
-        self.clear_choice = None;
-        self.view = View::Chat;
-        self.reset_workspace_for_selected(cx);
+        self.view = View::GroupChat;
+        self.load_group_chat(&group, true);
+        self.load_composer_draft(window, cx);
         match config::config_dir().and_then(|dir| config::save_to(&dir, &self.snapshot())) {
             Ok(()) => self.config_warning = None,
-            Err(err) => append_warning(&mut self.config_warning, trf!("保存新分组失败：{}", err)),
+            Err(err) => append_warning(&mut self.config_warning, trf!("保存新群聊失败：{}", err)),
         }
         self.focus_prompt(window, cx);
         cx.notify();
     }
 
-    /// 分组删除的两步确认开关。
+    /// 群聊删除的两步确认开关。
     /// Two-step delete arm / disarm for a group.
     fn toggle_delete_group(
         &mut self,
@@ -4678,8 +8957,8 @@ impl LightAgent {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.user_action(&format!(
-            "删除分组 {group_id}（{}）",
+        self.user_action(format!(
+            "删除群聊 {group_id}（{}）",
             if self.group_delete_armed.as_deref() == Some(group_id.as_str()) {
                 i18n::t("确认")
             } else {
@@ -4689,7 +8968,7 @@ impl LightAgent {
         if self.group_busy(&group_id) {
             self.group_delete_armed = None;
             self.composer_error = Some(
-                i18n::t("分组内有任务正在运行或精炼，请先停止并等待结束后再删除分组。").to_string(),
+                i18n::t("群聊内有任务正在运行或精炼，请先停止并等待结束后再删除群聊。").to_string(),
             );
             cx.notify();
             return;
@@ -4700,7 +8979,9 @@ impl LightAgent {
         if self.group_delete_armed.as_deref() != Some(group_id.as_str()) {
             self.group_delete_armed = Some(group_id);
             self.composer_error = Some(trf!(
-                "再次点击分组「{}」的删除按钮，将移除该分组内的全部机器人、聊天记录以及 ~/.isme/chat/{}.md。",
+                "再次点击群聊「{}」的删除按钮，将移除该群聊、~/.isme/chat/{}.md 与 ~/.isme/memory/{}/{}.md；群内机器人会保留并回到「未加入群聊」。",
+                group.name,
+                group.name,
                 group.name,
                 group.name
             ));
@@ -4710,8 +8991,8 @@ impl LightAgent {
         self.delete_group(&group, window, cx);
     }
 
-    /// 删除分组及其机器人、历史和记录文件。
-    /// Deletes a group together with its bots, histories and transcript file.
+    /// 删除群聊与记录文件；成员机器人保留并回到「未加入群聊」。
+    /// Deletes the group chat and its transcript; member bots stay intact and return to "no group".
     fn delete_group(&mut self, group: &Group, window: &mut Window, cx: &mut Context<Self>) {
         if self.group_busy(&group.id) {
             return;
@@ -4719,60 +9000,76 @@ impl LightAgent {
         let root = match config::chat_dir() {
             Ok(root) => root,
             Err(err) => {
-                self.composer_error = Some(trf!("定位分组记录目录失败：{}", err));
+                self.composer_error = Some(trf!("定位群聊记录目录失败：{}", err));
                 return;
             }
         };
         if let Err(err) = config::delete_group_chat(&root, &group.name) {
             append_warning(
                 &mut self.config_warning,
-                trf!("删除分组记录文件失败：{}", err),
+                trf!("删除群聊记录文件失败：{}", err),
             );
         }
-        self.save_composer_draft(cx);
-        let mut indices: Vec<usize> = self
-            .bots
-            .iter()
-            .enumerate()
-            .filter(|(_, bot)| bot.group_id == group.id || bot.id == group.leader_id)
-            .map(|(index, _)| index)
-            .collect();
-        indices.sort_unstable_by(|a, b| b.cmp(a));
-        let mut removed_ids: Vec<String> = Vec::new();
-        for index in indices {
-            let removed_id = self.bots.remove(index).id;
-            removed_ids.push(removed_id.clone());
-            self.chat_memory_on.remove(&removed_id);
-            self.chat_memory_checked.remove(&removed_id);
-            self.chat_memory_open.remove(&removed_id);
-            self.thinking.remove(&removed_id);
-            self.transcript_scrolls.remove(&removed_id);
-            self.thinking_scrolls.remove(&removed_id);
-            self.composer_drafts.remove(&removed_id);
-            self.statuses.remove(index);
-            self.histories.remove(index);
-            self.active.remove(index);
-            self.preparing.remove(index);
-            self.distill.remove(index);
-            if index < self.chat_skill_off.len() {
-                self.chat_skill_off.remove(index);
+        match group_context::groupchat_dir() {
+            Ok(context_root) => {
+                if let Err(err) = group_context::delete_context(&context_root, &group.name) {
+                    append_warning(
+                        &mut self.config_warning,
+                        trf!("删除群聊思维沉淀失败：{}", err),
+                    );
+                }
             }
-            self.workspace_override = match self.workspace_override.take() {
-                Some((idx, _path)) if idx == index => None,
-                Some((idx, path)) if idx > index => Some((idx - 1, path)),
-                other => other,
-            };
+            Err(err) => append_warning(
+                &mut self.config_warning,
+                trf!("定位群聊思维沉淀目录失败：{}", err),
+            ),
+        }
+        self.save_composer_draft(cx);
+        let group_key = format!("group:{}", group.id);
+        self.composer_drafts.remove(&group_key);
+        self.composer_attachments.remove(&group_key);
+        let mut released = 0usize;
+        for bot in &mut self.bots {
+            if bot.group_id == group.id {
+                bot.group_id.clear();
+                released += 1;
+            }
         }
         self.groups.retain(|item| item.id != group.id);
-        if !removed_ids.is_empty() {
-            self.notify_rules.retain(|rule| {
-                !removed_ids.contains(&rule.from_bot_id) && !removed_ids.contains(&rule.to_bot_id)
-            });
-            self.notify_queue
-                .retain(|job| !removed_ids.contains(&job.target_bot_id));
+        self.me_roles.retain(|role| role.group_id != group.id);
+        group_task::remove_me_items_for_group(&mut self.me_queues, &group.id);
+        self.persist_me_queues();
+        let live_me_ids: HashSet<String> =
+            self.me_roles.iter().map(|role| role.id.clone()).collect();
+        self.notify_rules
+            .retain(|rule| rule.to_me_id.is_empty() || live_me_ids.contains(&rule.to_me_id));
+        let now = tasks::unix_now();
+        for job in &mut self.group_tasks.tasks {
+            if job.group_id == group.id
+                && matches!(
+                    job.status,
+                    group_task::GroupTaskStatus::Queued | group_task::GroupTaskStatus::Claimed
+                )
+            {
+                job.status = group_task::GroupTaskStatus::Cancelled;
+                job.finished_at = Some(now);
+            }
         }
+        self.persist_group_tasks();
         if self.create_group_target.as_deref() == Some(group.id.as_str()) {
             self.create_group_target = None;
+        }
+        self.memory_reads.remove_group(&group.id);
+        self.persist_memory_reads();
+        self.group_manage_open = false;
+        self.group_manage_notice = None;
+        self.group_manage_error = None;
+        if self
+            .group_chat_view
+            .as_ref()
+            .is_some_and(|view| view.group_id == group.id)
+        {
+            self.group_chat_view = None;
         }
         self.group_delete_armed = None;
         self.delete_armed = None;
@@ -4781,9 +9078,12 @@ impl LightAgent {
         self.view = View::Chat;
         self.composer_error = None;
         self.composer_notice = Some(trf!(
-            "已删除分组「{}」、组内机器人及 ~/.isme/chat/{}.md。",
+            "已删除群聊「{}」、~/.isme/chat/{}.md 与 ~/.isme/memory/{}/{}.md；{} 位机器人已回到「未加入群聊」。",
             group.name,
-            group.name
+            group.name,
+            group.name,
+            group.name,
+            released
         ));
         self.clear_choice = None;
         self.reset_workspace_for_selected(cx);
@@ -4792,7 +9092,7 @@ impl LightAgent {
             Err(err) => {
                 append_warning(
                     &mut self.config_warning,
-                    trf!("删除分组后保存失败：{}", err),
+                    trf!("删除群聊后保存失败：{}", err),
                 );
             }
         }
@@ -4808,7 +9108,213 @@ impl LightAgent {
         self.enter_create(window, cx);
     }
 
-    /// 在指定分组下打开创建页。
+    /// 打开独立创建群聊页。
+    /// Opens the standalone create-group page.
+    fn open_create_group(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.user_action("打开创建群聊页");
+        self.enter_create_group(cx);
+    }
+
+    /// 进入独立创建群聊页并重置表单反馈。
+    /// Enters the standalone create-group page and resets form feedback.
+    fn enter_create_group(&mut self, cx: &mut Context<Self>) {
+        self.view = View::CreateGroup;
+        self.create_group_error = None;
+        self.create_group_notice = None;
+        self.clear_choice = None;
+        self.group_delete_armed = None;
+        self.settings_status.clear();
+        self.settings_error = false;
+        self.delete_armed = None;
+        cx.notify();
+    }
+
+    /// 关闭独立创建群聊页并返回对话。
+    /// Closes the standalone create-group page and returns to chat.
+    fn close_create_group(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.user_action("关闭创建群聊页");
+        self.leave_create_group(window, cx);
+    }
+
+    /// 清理创建群聊页状态并返回对话。
+    /// Resets the create-group page state and returns to chat.
+    fn leave_create_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = View::Chat;
+        self.create_group_error = None;
+        self.create_group_notice = None;
+        self.composer_notice = None;
+        if !self.bots.is_empty() {
+            let handle = self.prompt_input.read(cx).focus_handle();
+            defer_focus(handle, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 打开群聊管理弹窗：查看绑定机器人并调整思维沉淀读取轮次与时间。
+    /// Opens the group management modal (bound bots and memory read thresholds).
+    fn open_group_manage(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(group) = self
+            .group_chat_view
+            .as_ref()
+            .and_then(|view| self.groups.iter().find(|g| g.id == view.group_id))
+            .cloned()
+        else {
+            return;
+        };
+        self.user_action(format!("查看群聊管理「{}」", group.name));
+        self.me_role_settings_open = false;
+        self.group_manage_notice = None;
+        self.group_manage_error = None;
+        self.group_memory_rounds_input.update(cx, |input, cx| {
+            input.set_text(&group.memory_rounds.to_string(), window, cx)
+        });
+        self.group_memory_secs_input.update(cx, |input, cx| {
+            input.set_text(&group.memory_interval_secs.to_string(), window, cx)
+        });
+        self.group_manage_open = true;
+        cx.notify();
+    }
+
+    /// 关闭群聊管理弹窗。
+    /// Closes the group management modal.
+    fn close_group_manage(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.group_manage_open = false;
+        self.group_manage_notice = None;
+        self.group_manage_error = None;
+        cx.notify();
+    }
+
+    /// 保存群聊管理中的思维沉淀读取轮次与时间阈值。
+    /// Saves the per-group memory read round threshold and interval.
+    fn save_group_manage(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(group_id) = self
+            .group_chat_view
+            .as_ref()
+            .map(|view| view.group_id.clone())
+        else {
+            return;
+        };
+        let rounds_raw = self
+            .group_memory_rounds_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let secs_raw = self
+            .group_memory_secs_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let rounds = match rounds_raw.parse::<u32>() {
+            Ok(value)
+                if (config::MIN_GROUP_MEMORY_ROUNDS..=config::MAX_GROUP_MEMORY_ROUNDS)
+                    .contains(&value) =>
+            {
+                value
+            }
+            _ => {
+                self.group_manage_error = Some(trf!(
+                    "轮次需为 {}–{} 的整数",
+                    config::MIN_GROUP_MEMORY_ROUNDS,
+                    config::MAX_GROUP_MEMORY_ROUNDS
+                ));
+                self.group_manage_notice = None;
+                cx.notify();
+                return;
+            }
+        };
+        let secs = match secs_raw.parse::<u64>() {
+            Ok(value)
+                if (config::MIN_GROUP_MEMORY_INTERVAL_SECS
+                    ..=config::MAX_GROUP_MEMORY_INTERVAL_SECS)
+                    .contains(&value) =>
+            {
+                value
+            }
+            _ => {
+                self.group_manage_error = Some(trf!(
+                    "时间（秒）需为 {}–{} 的整数",
+                    config::MIN_GROUP_MEMORY_INTERVAL_SECS,
+                    config::MAX_GROUP_MEMORY_INTERVAL_SECS
+                ));
+                self.group_manage_notice = None;
+                cx.notify();
+                return;
+            }
+        };
+        let Some(group) = self.groups.iter_mut().find(|group| group.id == group_id) else {
+            return;
+        };
+        group.memory_rounds = rounds;
+        group.memory_interval_secs = secs;
+        match config::config_dir().and_then(|dir| config::save_to(&dir, &self.snapshot())) {
+            Ok(()) => {
+                self.group_manage_error = None;
+                self.group_manage_notice = Some(trf!(
+                    "已保存：单机器人每 {} 轮对话或每 {} 秒读取一次思维沉淀记忆。",
+                    rounds,
+                    secs
+                ));
+            }
+            Err(err) => {
+                self.group_manage_error = Some(trf!("保存群聊设置失败：{}", err));
+                self.group_manage_notice = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 在群聊管理中打开某个绑定机器人的设置页。
+    /// Opens a bound bot's settings page from the group management modal.
+    fn manage_open_bot_settings(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.group_manage_open = false;
+        self.open_settings_for(index, window, cx);
+    }
+
+    /// 将某个机器人移出当前群聊（回到「未加入群聊」）。
+    /// Unbinds a bot from the current group chat.
+    fn unbind_bot_from_group(
+        &mut self,
+        bot_id: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.bots.iter().position(|bot| bot.id == bot_id) else {
+            return;
+        };
+        if self.bot_busy(index) {
+            self.group_manage_error =
+                Some(i18n::t("该机器人正在执行任务，请等待结束后再移出群聊。").to_string());
+            self.group_manage_notice = None;
+            cx.notify();
+            return;
+        }
+        let name = self.bots[index].name.clone();
+        self.bots[index].group_id.clear();
+        self.user_action(format!("将机器人「{}」移出群聊", name));
+        match config::config_dir().and_then(|dir| config::save_to(&dir, &self.snapshot())) {
+            Ok(()) => {
+                self.group_manage_error = None;
+                self.group_manage_notice = Some(trf!(
+                    "已将「{}」移出群聊，可在侧栏「未加入群聊」中找到。",
+                    name
+                ));
+            }
+            Err(err) => {
+                self.group_manage_error = Some(trf!("移出群聊后保存失败：{}", err));
+                self.group_manage_notice = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 在指定群聊下打开创建页。
     /// Opens the create-bot page with a preselected group.
     fn open_create_for_group(
         &mut self,
@@ -4816,7 +9322,7 @@ impl LightAgent {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.user_action(&format!("在分组下新建机器人（{group_id}）"));
+        self.user_action(format!("在群聊下新建机器人（{group_id}）"));
         self.enter_create(window, cx);
         self.create_group_target = Some(group_id.to_string());
         cx.notify();
@@ -4829,8 +9335,6 @@ impl LightAgent {
         self.view = View::Create;
         self.composer_error = None;
         self.composer_notice = None;
-        self.create_group_error = None;
-        self.create_group_notice = None;
         self.clear_choice = None;
         self.group_delete_armed = None;
         self.settings_status.clear();
@@ -4857,13 +9361,6 @@ impl LightAgent {
     /// Resets the create-page form state.
     fn leave_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.view = View::Chat;
-        if self
-            .bots
-            .get(self.selected)
-            .is_some_and(|bot| bot.provider.is_leader())
-        {
-            self.refresh_group_chat_view(true);
-        }
         self.composer_notice = None;
         if !self.bots.is_empty() {
             let handle = self.prompt_input.read(cx).focus_handle();
@@ -4875,7 +9372,7 @@ impl LightAgent {
     /// 为所选 CLI 创建机器人，立即保存并打开其设置页。
     /// Creates a new bot for the chosen CLI, persists it immediately and opens its settings page.
     fn create_bot(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
-        self.user_action(&format!("创建机器人（{}）", provider.label()));
+        self.user_action(format!("创建机器人（{}）", provider.label()));
         let mut bot = BotConfig::default_for(provider);
         bot.name = config::unique_default_name(&self.bots, provider);
         bot.group_id = self.create_group_target.clone().unwrap_or_default();
@@ -4894,21 +9391,25 @@ impl LightAgent {
         transcript_handle.scroll_to_bottom();
         self.transcript_scrolls
             .insert(bot_id.clone(), transcript_handle);
-        let thinking_handle = ScrollHandle::new();
-        thinking_handle.scroll_to_bottom();
-        self.thinking_scrolls.insert(bot_id, thinking_handle);
         self.selected = index;
         self.load_composer_draft(window, cx);
         self.banner_copied = false;
         self.composer_error = None;
         self.reset_workspace_for_selected(cx);
         self.enter_settings(window, cx);
+        let created_rounds = self.lifecycle_rounds_for_index(index);
         let saved = config::config_dir().and_then(|dir| config::save_to(&dir, &self.snapshot()));
         match saved {
             Ok(()) => {
                 self.config_warning = None;
-                self.settings_status =
-                    i18n::t("已创建机器人并保存到 bots.json；可按需修改后再次保存。").to_string();
+                self.settings_status = if created_rounds == 0 {
+                    i18n::t("已创建机器人并保存到 bots.json；当前已关闭自动销毁。").to_string()
+                } else {
+                    trf!(
+                        "已创建机器人并保存到 bots.json；每执行满 {} 轮任务将自动优化项目 AGENTS.md 并销毁该机器人。",
+                        created_rounds
+                    )
+                };
                 self.settings_error = false;
             }
             Err(err) => {
@@ -4937,7 +9438,7 @@ impl LightAgent {
     ) {
         let delete_log_index = target.unwrap_or(self.selected);
         let delete_log_armed = self.delete_armed == Some(delete_log_index);
-        self.user_action(&format!(
+        self.user_action(format!(
             "删除机器人「{}」（{}）",
             self.bots
                 .get(delete_log_index)
@@ -4952,18 +9453,6 @@ impl LightAgent {
         let from_sidebar = target.is_some();
         let index = target.unwrap_or(self.selected);
         if self.bots.is_empty() || index >= self.bots.len() {
-            return;
-        }
-        if self.bots[index].provider.is_leader() {
-            self.delete_armed = None;
-            let reason =
-                i18n::t("Leader 机器人属于分组，请在侧栏删除该分组（会同时删除记录文件）。");
-            self.settings_status = reason.to_string();
-            self.settings_error = true;
-            if from_sidebar {
-                self.composer_error = Some(reason.to_string());
-            }
-            cx.notify();
             return;
         }
         if self.bot_busy(index) {
@@ -4986,7 +9475,7 @@ impl LightAgent {
         if self.delete_armed != Some(index) {
             self.delete_armed = Some(index);
             let prompt = trf!(
-                "再次点击“{}”将移除「{}」以及它的聊天记录。",
+                "再次点击“{}”将移除「{}」、它的聊天记录、任务队列中的所有相关任务以及检查点与回滚快照。",
                 if from_sidebar {
                     i18n::t("确认")
                 } else {
@@ -5005,8 +9494,8 @@ impl LightAgent {
         self.delete_selected_bot(index, window, cx);
     }
 
-    /// 删除机器人及其历史、思考与通知规则。
-    /// Removes the bot and its stored histories, thinking and notification rules.
+    /// 删除机器人及其历史、思考、通知规则、全部相关任务与检查点快照。
+    /// Removes the bot, its histories, notification rules, related tasks and checkpoints.
     fn delete_selected_bot(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.bots.is_empty() {
             return;
@@ -5019,17 +9508,55 @@ impl LightAgent {
         let removed_id = self.bots.remove(index).id;
         self.notify_rules
             .retain(|rule| rule.from_bot_id != removed_id && rule.to_bot_id != removed_id);
-        self.notify_queue
-            .retain(|job| job.target_bot_id != removed_id);
+        let removed_task_ids: std::collections::BTreeSet<String> =
+            tasks::remove_for_bot(&mut self.tasks, &removed_id)
+                .into_iter()
+                .collect();
+        self.notify_queue.retain(|job| {
+            job.target_bot_id != removed_id && !removed_task_ids.contains(&job.task_id)
+        });
+        group_task::remove_for_bot_and_tasks(&mut self.group_tasks, &removed_id, &removed_task_ids);
+        self.memory_reads.remove_bot(&removed_id);
+        self.persist_memory_reads();
+        self.schedules
+            .schedules
+            .retain(|schedule| schedule.bot_id != removed_id);
+        self.schedule_draft_bot = self
+            .schedule_draft_bot
+            .min(self.bots.len().saturating_sub(1));
+        let (removed_checkpoint_ids, checkpoint_errors) =
+            checkpoint::remove_for_bot(&mut self.checkpoints, &removed_id);
+        if !removed_checkpoint_ids.is_empty() {
+            let removed_checkpoints: std::collections::BTreeSet<String> =
+                removed_checkpoint_ids.into_iter().collect();
+            if self
+                .checkpoint_armed
+                .as_deref()
+                .is_some_and(|id| removed_checkpoints.contains(id))
+            {
+                self.checkpoint_armed = None;
+            }
+            if self
+                .checkpoint_delete_armed
+                .as_deref()
+                .is_some_and(|id| removed_checkpoints.contains(id))
+            {
+                self.checkpoint_delete_armed = None;
+            }
+            self.persist_checkpoints();
+        }
+        self.persist_tasks();
+        self.persist_group_tasks();
+        self.persist_schedules();
         self.chat_memory_on.remove(&removed_id);
         self.chat_memory_checked.remove(&removed_id);
         self.chat_memory_open.remove(&removed_id);
-        self.thinking.remove(&removed_id);
         self.transcript_scrolls.remove(&removed_id);
-        self.thinking_scrolls.remove(&removed_id);
         self.composer_drafts.remove(&removed_id);
-        self.thinking_copied = None;
+        self.composer_attachments.remove(&removed_id);
         self.user_copied = None;
+        self.assistant_copied = None;
+        self.assistant_log_copied = None;
         self.statuses.remove(index);
         self.histories.remove(index);
         self.active.remove(index);
@@ -5068,8 +9595,13 @@ impl LightAgent {
                 self.composer_error = Some(trf!("已删除机器人，但保存到磁盘失败：{}", err));
             }
         }
+        for err in checkpoint_errors {
+            append_warning(
+                &mut self.config_warning,
+                trf!("删除检查点快照失败：{}", err),
+            );
+        }
         self.persist_histories();
-        self.persist_thinking();
         self.refresh_statuses();
         if !self.bots.is_empty() {
             let handle = self.prompt_input.read(cx).focus_handle();
@@ -5084,7 +9616,12 @@ impl LightAgent {
     /// Loads the selected bot's fields into the settings form inputs.
     fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self.draft.clone();
-        let pairs: [(&Entity<TextInput>, &str); 15] = [
+        let timeout_text = draft.timeout_secs.to_string();
+        let lifecycle_text = draft
+            .lifecycle_rounds
+            .map(|rounds| rounds.to_string())
+            .unwrap_or_default();
+        let pairs: [(&Entity<TextInput>, &str); 17] = [
             (&self.fields.name, &draft.name),
             (&self.fields.avatar, &draft.avatar),
             (&self.fields.command, &draft.command),
@@ -5096,6 +9633,8 @@ impl LightAgent {
             (&self.fields.system_prompt, &draft.system_prompt),
             (&self.fields.role, &draft.role),
             (&self.fields.max_turns, &draft.max_turns),
+            (&self.fields.timeout_secs, &timeout_text),
+            (&self.fields.lifecycle_rounds, &lifecycle_text),
             (&self.fields.ssh_host, &draft.ssh_host),
             (&self.fields.ssh_port, &draft.ssh_port),
             (&self.fields.ssh_key, &draft.ssh_key),
@@ -5109,7 +9648,7 @@ impl LightAgent {
     /// 打开指定机器人的设置页（头像入口）。
     /// Opens the settings page for the bot at index (used by avatars in the sidebar, rail and chat header).
     fn open_settings_for(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.user_action(&format!(
+        self.user_action(format!(
             "打开机器人「{}」设置",
             self.bots
                 .get(index)
@@ -5134,7 +9673,7 @@ impl LightAgent {
         self.draft = self.bots[self.selected].clone();
         self.model_menu_open = false;
         self.model_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.refresh_model_options();
+        self.refresh_model_options(cx);
         self.sync_fields(window, cx);
         self.sync_notify_draft(window, cx);
         self.view = View::Settings;
@@ -5166,13 +9705,6 @@ impl LightAgent {
             return;
         }
         self.view = View::Chat;
-        if self
-            .bots
-            .get(self.selected)
-            .is_some_and(|bot| bot.provider.is_leader())
-        {
-            self.refresh_group_chat_view(true);
-        }
         self.model_menu_open = false;
         self.settings_status.clear();
         self.settings_error = false;
@@ -5197,12 +9729,7 @@ impl LightAgent {
     /// Fills the settings form with default values.
     fn restore_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_boss {
-            let provider = if self.draft.provider.is_leader() {
-                Provider::Claude
-            } else {
-                self.draft.provider
-            };
-            let mut draft = BotConfig::default_for(provider);
+            let mut draft = BotConfig::default_for(self.draft.provider);
             draft.name = i18n::t("展示自我").to_string();
             draft.id = if self.draft.id.trim().is_empty() {
                 config::new_session_id()
@@ -5212,7 +9739,7 @@ impl LightAgent {
             draft.skill_ids = Some(Vec::new());
             self.draft = draft;
             self.model_menu_open = false;
-            self.refresh_model_options();
+            self.refresh_model_options(cx);
             self.sync_fields(window, cx);
             self.settings_status =
                 i18n::t("已填入默认值，点击“保存模块机器人”后生效。").to_string();
@@ -5228,6 +9755,8 @@ impl LightAgent {
         let mut draft = BotConfig::default_for(provider);
         // Keep the stable id so resetting defaults never orphans persisted history.
         draft.id = self.bots[self.selected].id.clone();
+        // Keep the group membership so resetting defaults never moves the bot out.
+        draft.group_id = self.bots[self.selected].group_id.clone();
         self.draft = draft;
         self.model_menu_open = false;
         self.sync_fields(window, cx);
@@ -5251,6 +9780,8 @@ impl LightAgent {
         let system_prompt = read_field(&self.fields.system_prompt, cx);
         let role = read_field(&self.fields.role, cx);
         let max_turns = read_field(&self.fields.max_turns, cx);
+        let timeout_secs = read_field(&self.fields.timeout_secs, cx);
+        let lifecycle_rounds = read_field(&self.fields.lifecycle_rounds, cx);
         let ssh_host = read_field(&self.fields.ssh_host, cx);
         let ssh_port = read_field(&self.fields.ssh_port, cx);
         let ssh_key = read_field(&self.fields.ssh_key, cx);
@@ -5267,6 +9798,14 @@ impl LightAgent {
         self.draft.system_prompt = system_prompt;
         self.draft.role = role;
         self.draft.max_turns = max_turns;
+        self.draft.timeout_secs = timeout_secs
+            .parse::<u64>()
+            .unwrap_or(0)
+            .min(config::MAX_BOT_TIMEOUT_SECS);
+        self.draft.lifecycle_rounds = lifecycle_rounds
+            .parse::<u32>()
+            .ok()
+            .map(|rounds| rounds.min(config::MAX_BOT_LIFECYCLE_ROUNDS));
         self.draft.ssh_host = ssh_host;
         self.draft.ssh_port = ssh_port;
         self.draft.ssh_key = ssh_key;
@@ -5304,6 +9843,19 @@ impl LightAgent {
         if self.draft.name.is_empty() {
             self.draft.name = provider.default_name().to_string();
         }
+        self.draft.name = match config::validate_bot_name(
+            &self.draft.name,
+            &self.bots,
+            Some(self.bots[self.selected].id.as_str()),
+        ) {
+            Ok(name) => name,
+            Err(err) => {
+                self.settings_status = trf!("无法保存：{}", err);
+                self.settings_error = true;
+                cx.notify();
+                return;
+            }
+        };
         let avatar: String = self.draft.avatar.chars().take(2).collect();
         self.draft.avatar = if avatar.is_empty() {
             provider.default_avatar().to_string()
@@ -5321,24 +9873,22 @@ impl LightAgent {
         if self.draft.tools_preset.is_empty() {
             self.draft.tools_preset = "default".to_string();
         }
-        if !provider.is_leader() {
-            // Validate the effective config: an empty local cwd resolves to the
-            // global default project directory and global env is merged in.
-            let checked = match self.effective_bot(&self.draft) {
-                Ok(bot) => bot,
-                Err(err) => {
-                    self.settings_status = trf!("无法保存：{}", err);
-                    self.settings_error = true;
-                    cx.notify();
-                    return;
-                }
-            };
-            if let Err(err) = runner::validate_bot(&checked) {
+        // Validate the effective config: an empty local cwd resolves to the
+        // global default project directory and global env is merged in.
+        let checked = match self.effective_bot(&self.draft) {
+            Ok(bot) => bot,
+            Err(err) => {
                 self.settings_status = trf!("无法保存：{}", err);
                 self.settings_error = true;
                 cx.notify();
                 return;
             }
+        };
+        if let Err(err) = runner::validate_bot(&checked) {
+            self.settings_status = trf!("无法保存：{}", err);
+            self.settings_error = true;
+            cx.notify();
+            return;
         }
         if self.draft.id.trim().is_empty() {
             self.draft.id = self.bots[self.selected].id.clone();
@@ -5346,28 +9896,37 @@ impl LightAgent {
                 self.draft.id = config::new_session_id();
             }
         }
+        let previous_group = self.bots[self.selected].group_id.clone();
+        let target_group = self.draft.group_id.clone();
+        if let Err(err) = config::reassign_bot_group(&mut self.draft, &target_group, &self.groups) {
+            self.settings_status = trf!("无法调整所属群聊：{}", err);
+            self.settings_error = true;
+            cx.notify();
+            return;
+        }
+        let group_changed = previous_group != self.draft.group_id;
         let index = self.selected;
         self.bots[index] = self.draft.clone();
-        if !provider.is_leader() {
-            self.commit_notify_rules(window, cx);
-        }
+        self.commit_notify_rules(window, cx);
         self.sync_fields(window, cx);
         let saved = config::config_dir().and_then(|dir| config::save_to(&dir, &self.snapshot()));
-        match saved {
+        let saved_ok = match saved {
             Ok(()) => {
                 self.config_warning = None;
-                self.settings_status = if provider.is_leader() {
-                    i18n::t("已保存 Leader 的名称与头像。").to_string()
+                self.settings_status = if group_changed {
+                    i18n::t("已保存到磁盘，并已调整所属群聊。").to_string()
                 } else {
                     i18n::t("已保存到磁盘，并已重新检测 CLI。").to_string()
                 };
                 self.settings_error = false;
+                true
             }
             Err(err) => {
                 self.settings_status = trf!("已更新当前会话，但保存到磁盘失败：{}", err);
                 self.settings_error = true;
+                false
             }
-        }
+        };
         self.refresh_statuses();
         self.banner_copied = false;
         if !self.bot_busy(index) {
@@ -5385,18 +9944,83 @@ impl LightAgent {
                 self.reset_workspace_for_selected(cx);
             }
         }
+        if saved_ok {
+            // 保存成功后自动返回对话（展示自我模块机器人则返回工作台）。
+            // Return to chat automatically after a successful save (boss bot returns to studio).
+            self.leave_settings(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// 在机器人设置页选择所属群聊（草稿，保存后生效）。
+    /// Selects the bot's group in the settings draft (persisted on save).
+    fn choose_settings_group(&mut self, group_id: &str, cx: &mut Context<Self>) {
+        self.user_action(if group_id.is_empty() {
+            i18n::t("机器人设置：不加入群聊").to_string()
+        } else {
+            trf!("机器人设置：选择群聊 {}", group_id)
+        });
+        if let Err(err) = config::reassign_bot_group(&mut self.draft, group_id, &self.groups) {
+            self.settings_status = trf!("无法调整所属群聊：{}", err);
+            self.settings_error = true;
+        } else {
+            self.settings_status.clear();
+            self.settings_error = false;
+        }
         cx.notify();
     }
 
-    /// 重新读取正在编辑机器人对应 CLI 的本地模型配置。
-    /// Re-reads models configured in the CLI's local config files for the bot being edited.
-    fn refresh_model_options(&mut self) {
-        if self.draft.is_remote() {
+    /// 重新读取正在编辑机器人对应 CLI 的模型：动态调用 CLI 命令 + 扫描本地配置。
+    /// Re-reads models by probing the CLI's own commands and scanning local config files.
+    fn refresh_model_options(&mut self, cx: &mut Context<Self>) {
+        if self.draft.is_remote() || !self.draft.provider.supports_model() {
             self.model_options.clear();
+            self.cli_models.clear();
+            self.model_probe_key.clear();
             return;
         }
         let root = bot_root(&self.draft, &self.global.default_cwd);
         self.model_options = config::configured_models(self.draft.provider, Some(root.as_path()));
+        let command = self.draft.command.trim().to_string();
+        let key = format!("{:?}|{}|{}", self.draft.provider, command, root.display());
+        if let Some(cached) = self.cli_model_cache.get(&key) {
+            self.cli_models = cached.clone();
+            self.model_probe_key.clear();
+            return;
+        }
+        self.cli_models.clear();
+        self.model_probe_seq += 1;
+        let seq = self.model_probe_seq;
+        self.model_probe_key = key.clone();
+        let provider = self.draft.provider;
+        let cwd = root.clone();
+        let task =
+            cx.background_spawn(async move { cli_models::probe(provider, &command, Some(&cwd)) });
+        cx.spawn(async move |this, cx| {
+            let models = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_model_probe(seq, key, models, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 回填后台 CLI 模型探测结果；过期或与当前机器人不匹配的结果直接丢弃。
+    /// Merges a finished background CLI model probe, discarding stale results.
+    fn finish_model_probe(
+        &mut self,
+        seq: u64,
+        key: String,
+        models: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cli_model_cache.insert(key.clone(), models.clone());
+        if seq != self.model_probe_seq || key != self.model_probe_key {
+            return;
+        }
+        self.cli_models = models;
+        cx.notify();
     }
 
     /// 展开或收起模型下拉菜单。
@@ -5410,7 +10034,7 @@ impl LightAgent {
         self.model_menu_open = !self.model_menu_open;
         if self.model_menu_open {
             self.model_scroll.set_offset(point(px(0.0), px(0.0)));
-            self.refresh_model_options();
+            self.refresh_model_options(cx);
         }
         cx.notify();
     }
@@ -5418,10 +10042,24 @@ impl LightAgent {
     /// 从下拉中选择模型。
     /// Selects a model from the dropdown.
     fn choose_model(&mut self, model: String, cx: &mut Context<Self>) {
-        self.user_action(&format!("选择模型：{model}"));
+        self.user_action(format!("选择模型：{model}"));
         self.draft.model = model;
         self.model_menu_open = false;
         self.mark_dirty(cx);
+    }
+
+    /// 应用成本档位预设到当前机器人草稿。
+    /// Applies a cost preset to the current bot draft.
+    fn apply_cost_preset(
+        &mut self,
+        preset: &'static str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_action("应用成本档位");
+        if budget::apply_cost_preset(&mut self.draft, preset) {
+            self.mark_dirty(cx);
+        }
     }
 
     /// 循环切换思考强度。
@@ -5485,10 +10123,25 @@ impl LightAgent {
         self.mark_dirty(cx);
     }
 
+    /// 选择并持久化侧栏群聊框大小（紧凑 / 标准 / 宽松），立即生效。
+    /// Selects and persists the sidebar group box size (compact / standard / relaxed) with immediate effect.
+    fn choose_group_box_size(&mut self, size: &str, cx: &mut Context<Self>) {
+        let size = config::normalize_group_box_size(size);
+        self.user_action(format!("切换群聊框大小：{}", size));
+        if self.group_box_size == size {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.group_box_size, size);
+        if !self.save_ui_prefs() {
+            self.group_box_size = previous;
+        }
+        cx.notify();
+    }
+
     /// 选择并持久化全局主题。
     /// Selects and persists the global theme.
     fn choose_theme(&mut self, theme: config::Theme, cx: &mut Context<Self>) {
-        self.user_action(&format!("切换主题：{:?}", theme));
+        self.user_action(format!("切换主题：{:?}", theme));
         if self.theme == theme {
             return;
         }
@@ -5502,7 +10155,7 @@ impl LightAgent {
     /// Selects a draft UI language in the Settings language card (updates the selection only; “Save language” persists it and it applies on the next restart).
     fn choose_language(&mut self, lang: &str, cx: &mut Context<Self>) {
         let lang = config::normalize_lang(lang);
-        self.user_action(&format!("选择语言：{}", lang));
+        self.user_action(format!("选择语言：{}", lang));
         if self.ui_lang_draft == lang {
             return;
         }
@@ -5514,7 +10167,7 @@ impl LightAgent {
     /// Saves the selected language in the language card to ui.json; it applies automatically on the next restart while the current window keeps its language.
     fn save_language(&mut self, cx: &mut Context<Self>) {
         let next = config::normalize_lang(&self.ui_lang_draft);
-        self.user_action(&format!("保存语言：{}", next));
+        self.user_action(format!("保存语言：{}", next));
         if self.ui_lang_saved == next {
             cx.notify();
             return;
@@ -5539,6 +10192,7 @@ impl LightAgent {
                 version: config::UI_VERSION,
                 theme: self.theme,
                 lang: self.ui_lang_saved.clone(),
+                group_box_size: self.group_box_size.clone(),
             },
         ) {
             Ok(()) => true,
@@ -5552,7 +10206,7 @@ impl LightAgent {
     /// 选择草稿机器人的头像配色。
     /// Selects the avatar colour index for the draft bot.
     fn choose_avatar_color(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.user_action(&format!("选择头像颜色 #{}", index + 1));
+        self.user_action(format!("选择头像颜色 #{}", index + 1));
         if index < AVATAR_COLORS.len() {
             self.draft.avatar_color = index;
             self.mark_dirty(cx);
@@ -5568,7 +10222,7 @@ impl LightAgent {
             .find(|(key, _)| *key == style.as_str())
             .map(|(_, name)| *name)
             .unwrap_or(i18n::t("文字"));
-        self.user_action(&format!("选择头像样式：{label}"));
+        self.user_action(format!("选择头像样式：{label}"));
         self.draft.avatar_style = style;
         self.mark_dirty(cx);
     }
@@ -5582,6 +10236,11 @@ impl LightAgent {
         let global_env = self.global.global_env.clone();
         let lossless_prompt = self.global.merge_lossless_prompt.clone();
         let compact_prompt = self.global.merge_compact_prompt.clone();
+        let daily_budget = self.global.daily_budget_tokens.to_string();
+        let input_price = format_price_field(self.global.input_price_per_million);
+        let output_price = format_price_field(self.global.output_price_per_million);
+        let cost_budget = format_price_field(self.global.daily_cost_budget);
+        let lifecycle_rounds = self.global.bot_lifecycle_rounds.to_string();
         self.global_fields
             .default_cwd
             .update(cx, |input, cx| input.set_text(&default_cwd, window, cx));
@@ -5594,6 +10253,23 @@ impl LightAgent {
         self.global_fields
             .merge_compact_prompt
             .update(cx, |input, cx| input.set_text(&compact_prompt, window, cx));
+        self.global_fields
+            .daily_budget_tokens
+            .update(cx, |input, cx| input.set_text(&daily_budget, window, cx));
+        self.global_fields
+            .input_price_per_million
+            .update(cx, |input, cx| input.set_text(&input_price, window, cx));
+        self.global_fields
+            .output_price_per_million
+            .update(cx, |input, cx| input.set_text(&output_price, window, cx));
+        self.global_fields
+            .daily_cost_budget
+            .update(cx, |input, cx| input.set_text(&cost_budget, window, cx));
+        self.global_fields
+            .bot_lifecycle_rounds
+            .update(cx, |input, cx| {
+                input.set_text(&lifecycle_rounds, window, cx)
+            });
         self.global_merge_lossless_skills =
             self.global.merge_lossless_skills.iter().cloned().collect();
         self.global_merge_compact_skills =
@@ -5608,7 +10284,7 @@ impl LightAgent {
         skill_id: &str,
         cx: &mut Context<Self>,
     ) {
-        self.user_action(&format!(
+        self.user_action(format!(
             "切换设置合并提示词（{}）技能选择：{skill_id}",
             match mode {
                 memory::MergeMode::Lossless => i18n::t("无损"),
@@ -5655,6 +10331,132 @@ impl LightAgent {
         self.global_scroll.set_offset(point(px(0.0), px(0.0)));
         let handle = self.global_fields.default_cwd.read(cx).focus_handle();
         defer_focus(handle, window, cx);
+        cx.notify();
+    }
+
+    /// 切换备份包内容选项（思维沉淀 / 报告 / 检查点快照）。
+    /// Toggles one optional backup content flag.
+    fn toggle_backup_option(&mut self, which: &'static str, cx: &mut Context<Self>) {
+        match which {
+            "memory" => self.backup_include_memory = !self.backup_include_memory,
+            "reports" => self.backup_include_reports = !self.backup_include_reports,
+            "checkpoints" => self.backup_include_checkpoints = !self.backup_include_checkpoints,
+            _ => {}
+        }
+        self.backup_armed = false;
+        cx.notify();
+    }
+
+    /// 导出当前配置与数据到备份包。
+    /// Exports the current configuration and data to an archive.
+    fn export_backup_now(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.user_action("导出配置备份");
+        let dir = match config::config_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                self.backup_status = err;
+                self.backup_error = true;
+                cx.notify();
+                return;
+            }
+        };
+        let raw = read_field(&self.backup_export_path, cx);
+        let dest = if raw.is_empty() {
+            match backup::default_export_path() {
+                Ok(path) => path,
+                Err(err) => {
+                    self.backup_status = err;
+                    self.backup_error = true;
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            match config::expand_tilde(&raw) {
+                Ok(path) => path,
+                Err(err) => {
+                    self.backup_status = err;
+                    self.backup_error = true;
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let options = backup::BackupOptions {
+            include_memory: self.backup_include_memory,
+            include_reports: self.backup_include_reports,
+            include_checkpoints: self.backup_include_checkpoints,
+        };
+        match backup::export_backup(&dir, &dest, options) {
+            Ok(summary) => {
+                self.backup_status = trf!(
+                    "已导出 {} 个文件（{} 字节）到 {}",
+                    summary.files,
+                    summary.bytes,
+                    dest.display()
+                );
+                self.backup_error = false;
+                self.backup_export_path
+                    .update(cx, |input, cx| input.set_text("", window, cx));
+            }
+            Err(err) => {
+                self.backup_status = trf!("导出失败：{}", err);
+                self.backup_error = true;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 两步确认后导入备份包并覆盖同名配置与数据文件。
+    /// Imports an archive after two-step confirmation, overwriting matching files.
+    fn import_backup_now(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.user_action("导入配置备份");
+        if !self.backup_armed {
+            self.backup_armed = true;
+            self.backup_status = i18n::t(
+                "再次点击「确认导入」将覆盖同名配置与数据文件；现有顶层配置会自动留一份快照。",
+            )
+            .to_string();
+            self.backup_error = false;
+            cx.notify();
+            return;
+        }
+        self.backup_armed = false;
+        let raw = read_field(&self.backup_import_path, cx);
+        let archive = match config::expand_tilde(&raw) {
+            Ok(path) if !raw.is_empty() => path,
+            _ => {
+                self.backup_status = i18n::t("请先填写 .ismebak 备份包路径。").to_string();
+                self.backup_error = true;
+                cx.notify();
+                return;
+            }
+        };
+        let dir = match config::config_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                self.backup_status = err;
+                self.backup_error = true;
+                cx.notify();
+                return;
+            }
+        };
+        match backup::import_backup(&archive, &dir) {
+            Ok(summary) => {
+                self.backup_status = trf!(
+                    "已导入 {} 个文件（{} 字节）；重启应用后完整生效。",
+                    summary.files,
+                    summary.bytes
+                );
+                self.backup_error = false;
+                self.backup_import_path
+                    .update(cx, |input, cx| input.set_text("", window, cx));
+            }
+            Err(err) => {
+                self.backup_status = trf!("导入失败：{}", err);
+                self.backup_error = true;
+            }
+        }
         cx.notify();
     }
 
@@ -5745,6 +10547,23 @@ impl LightAgent {
         self.global_fields
             .merge_compact_prompt
             .update(cx, |input, cx| input.set_text("", window, cx));
+        self.global_fields
+            .daily_budget_tokens
+            .update(cx, |input, cx| input.set_text("0", window, cx));
+        self.global_fields
+            .input_price_per_million
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.global_fields
+            .output_price_per_million
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.global_fields
+            .daily_cost_budget
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.global_fields
+            .bot_lifecycle_rounds
+            .update(cx, |input, cx| {
+                input.set_text(&defaults.bot_lifecycle_rounds.to_string(), window, cx)
+            });
         self.global_merge_lossless_skills.clear();
         self.global_merge_compact_skills.clear();
         self.global_status = i18n::t("已填入默认值，点击“保存设置”后生效。").to_string();
@@ -5761,6 +10580,55 @@ impl LightAgent {
         cx: &mut Context<Self>,
     ) {
         self.user_action("保存设置");
+        let input_price = match read_f64_field(
+            &self.global_fields.input_price_per_million,
+            cx,
+            i18n::t("输入单价"),
+        ) {
+            Ok(value) => value,
+            Err(err) => {
+                self.global_status = err;
+                self.global_error = true;
+                cx.notify();
+                return;
+            }
+        };
+        let output_price = match read_f64_field(
+            &self.global_fields.output_price_per_million,
+            cx,
+            i18n::t("输出单价"),
+        ) {
+            Ok(value) => value,
+            Err(err) => {
+                self.global_status = err;
+                self.global_error = true;
+                cx.notify();
+                return;
+            }
+        };
+        let cost_budget = match read_f64_field(
+            &self.global_fields.daily_cost_budget,
+            cx,
+            i18n::t("每日费用预算"),
+        ) {
+            Ok(value) => value,
+            Err(err) => {
+                self.global_status = err;
+                self.global_error = true;
+                cx.notify();
+                return;
+            }
+        };
+        let lifecycle_rounds =
+            match read_lifecycle_rounds_field(&self.global_fields.bot_lifecycle_rounds, cx) {
+                Ok(value) => value,
+                Err(err) => {
+                    self.global_status = err;
+                    self.global_error = true;
+                    cx.notify();
+                    return;
+                }
+            };
         let mut next = config::GlobalFile {
             version: config::GLOBAL_VERSION,
             default_cwd: read_field(&self.global_fields.default_cwd, cx),
@@ -5769,6 +10637,28 @@ impl LightAgent {
             merge_compact_prompt: read_field(&self.global_fields.merge_compact_prompt, cx),
             merge_lossless_skills: self.global_merge_lossless_skills.iter().cloned().collect(),
             merge_compact_skills: self.global_merge_compact_skills.iter().cloned().collect(),
+            auto_cli_update_check: self.global.auto_cli_update_check,
+            lean_context: self.global.lean_context,
+            daily_budget_tokens: match read_u64_field(
+                &self.global_fields.daily_budget_tokens,
+                cx,
+                "每日总预算",
+            ) {
+                Ok(value) => value,
+                Err(err) => {
+                    self.global_status = err;
+                    self.global_error = true;
+                    cx.notify();
+                    return;
+                }
+            },
+            internal_bot_id: self.global.internal_bot_id.clone(),
+            dedupe_requests: self.global.dedupe_requests,
+            input_price_per_million: input_price,
+            output_price_per_million: output_price,
+            daily_cost_budget: cost_budget,
+            hide_dock_icon: self.global.hide_dock_icon,
+            bot_lifecycle_rounds: lifecycle_rounds,
         };
         if next.default_cwd.is_empty() {
             next.default_cwd = config::default_cwd();
@@ -5779,15 +10669,18 @@ impl LightAgent {
             cx.notify();
             return;
         }
-        match config::config_dir().and_then(|dir| config::save_global(&dir, &next)) {
+        let saved = config::config_dir().and_then(|dir| config::save_global(&dir, &mut next));
+        match saved {
             Ok(()) => {
-                self.global = config::sanitize_global(next);
+                self.global = next;
                 self.config_warning = None;
                 self.global_status = i18n::t("已保存设置到 global.json。").to_string();
                 self.global_error = false;
+                apply_dock_policy(self.global.hide_dock_icon, cx);
+                self.refresh_menus(cx);
             }
             Err(err) => {
-                self.global = config::sanitize_global(next);
+                self.global = next;
                 self.global_status = trf!("已更新当前会话，但保存到磁盘失败：{}", err);
                 self.global_error = true;
             }
@@ -5795,15 +10688,14 @@ impl LightAgent {
         self.sync_global_fields(window, cx);
         // Local bots with an empty cwd follow the default project directory, so
         // the project pane rescans when it changes. Runs in flight keep theirs.
-        if !self.bot_busy(self.selected) {
-            if let Some(bot) = self.bots.get(self.selected) {
-                let follows =
-                    !bot.provider.is_leader() && !bot.is_remote() && bot.cwd.trim().is_empty();
-                if follows {
-                    let root = bot_root(bot, &self.global.default_cwd);
-                    if self.workspace.bot != self.selected || self.workspace.root != root {
-                        self.reset_workspace_for_selected(cx);
-                    }
+        if !self.bot_busy(self.selected)
+            && let Some(bot) = self.bots.get(self.selected)
+        {
+            let follows = !bot.is_remote() && bot.cwd.trim().is_empty();
+            if follows {
+                let root = bot_root(bot, &self.global.default_cwd);
+                if self.workspace.bot != self.selected || self.workspace.root != root {
+                    self.reset_workspace_for_selected(cx);
                 }
             }
         }
@@ -5853,110 +10745,303 @@ impl LightAgent {
         }
     }
 
-    /// 打开 Skill 管理页。
-    /// Opens the skill manager page.
-    fn open_skills(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        self.user_action("打开技能页");
-        self.enter_skills(cx);
+    /// 打开侧栏合并工作台入口，保留上次标签。
+    /// Opens the combined studio entry in the sidebar, preserving the last tab.
+    fn open_studio(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.user_action("打开工作台");
+        self.enter_studio(self.studio_tab, cx);
     }
 
-    /// 进入 Skill 页并重新加载列表。
-    /// Enters the skills view and reloads the list.
-    fn enter_skills(&mut self, cx: &mut Context<Self>) {
-        self.view = View::Skills;
-        self.skill_delete_armed = None;
-        self.skills_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.skills_status.clear();
-        self.skills_error = false;
-        self.composer_error = None;
-        self.composer_notice = None;
-        self.clear_choice = None;
-        cx.notify();
-    }
-
-    /// 退出 Skill 管理页。
-    /// Leaves the skills view.
-    fn close_skills(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.user_action("关闭技能页");
-        self.leave_skills(window, cx);
-    }
-
-    /// 清理 Skill 页状态并返回聊天。
-    /// Resets skills-page state and returns to chat.
-    fn leave_skills(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.view = View::Chat;
-        if self
-            .bots
-            .get(self.selected)
-            .is_some_and(|bot| bot.provider.is_leader())
-        {
-            self.refresh_group_chat_view(true);
-        }
-        self.skill_delete_armed = None;
-        self.skills_status.clear();
-        self.skills_error = false;
-        self.clear_choice = None;
-        if !self.bots.is_empty() {
-            let handle = self.prompt_input.read(cx).focus_handle();
-            defer_focus(handle, window, cx);
-        }
-        cx.notify();
-    }
-
-    // ---------- 思维沉淀（每轮工程上下文） ----------
-
-    /// 打开思维沉淀页。
-    /// Opens the Memory Warehouse page.
-    fn open_memory(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        self.user_action("打开思维沉淀");
-        self.enter_memory(cx);
-    }
-
-    /// 进入思维沉淀的 memory 根层并加载。
-    /// Opens the Memory Warehouse at the memory root layer (~/.isme/memory).
-    fn enter_memory(&mut self, cx: &mut Context<Self>) {
-        self.view = View::Memory;
-        self.memory_dir.clear();
-        self.memory_selected = None;
-        self.memory_preview = None;
-        self.memory_status.clear();
-        self.memory_error = false;
-        self.memory_checked.clear();
-        self.memory_delete_armed = false;
-        self.memory_folder_delete_armed = None;
+    /// 进入合并工作台的指定标签，按需重置对应标签状态并刷新数据。
+    /// Enters the combined studio on the given tab, resetting state and reloading data.
+    fn enter_studio(&mut self, tab: StudioTab, cx: &mut Context<Self>) {
+        self.view = View::Studio;
+        self.studio_tab = tab;
+        self.clear_studio_arms();
         self.composer_error = None;
         self.composer_notice = None;
         self.clear_choice = None;
         self.delete_armed = None;
         self.model_menu_open = false;
-        self.memory_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.memory_preview_scroll
-            .set_offset(point(px(0.0), px(0.0)));
-        self.reload_memory(cx);
-    }
-
-    /// 退出思维沉淀。
-    /// Leaves the memory warehouse view.
-    fn close_memory(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.user_action("关闭思维沉淀");
-        self.leave_memory(window, cx);
-    }
-
-    /// 清理思维沉淀状态并返回聊天。
-    /// Resets memory warehouse state and returns to chat.
-    fn leave_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.view = View::Chat;
-        self.memory_status.clear();
-        self.memory_error = false;
-        self.memory_checked.clear();
-        self.memory_delete_armed = false;
-        self.memory_folder_delete_armed = None;
-        self.clear_choice = None;
-        if !self.bots.is_empty() {
-            let handle = self.prompt_input.read(cx).focus_handle();
-            defer_focus(handle, window, cx);
+        match tab {
+            StudioTab::Skills => {
+                self.skills_scroll.set_offset(point(px(0.0), px(0.0)));
+            }
+            StudioTab::Boss => {
+                self.load_boss_view_data(cx);
+            }
+            StudioTab::CliUpdates => {
+                if self.global.auto_cli_update_check
+                    && self.cli_update_checked_at.is_none()
+                    && !self.cli_update_checking
+                {
+                    self.start_cli_update_check(cx);
+                }
+            }
+            StudioTab::Tasks => {}
+            StudioTab::Memory => {
+                self.memory_dir.clear();
+                self.memory_selected = None;
+                self.memory_preview = None;
+                self.memory_checked.clear();
+                self.memory_scroll.set_offset(point(px(0.0), px(0.0)));
+                self.memory_preview_scroll
+                    .set_offset(point(px(0.0), px(0.0)));
+                self.reload_memory(cx);
+            }
         }
         cx.notify();
+    }
+
+    /// 清除合并窗口内各标签的两步确认状态与临时提示。
+    /// Clears two-step confirmation arms and transient messages across all studio tabs.
+    fn clear_studio_arms(&mut self) {
+        self.skill_delete_armed = None;
+        self.skills_status.clear();
+        self.skills_error = false;
+        self.boss_report_delete_armed = None;
+        self.boss_candidate_delete_armed = None;
+        self.boss_status.clear();
+        self.boss_error = false;
+        self.memory_status.clear();
+        self.memory_error = false;
+        self.memory_delete_armed = false;
+        self.memory_folder_delete_armed = None;
+        self.checkpoint_armed = None;
+        self.checkpoint_delete_armed = None;
+    }
+
+    /// 返回对话：直接切回聊天页，不收拢工作台窗口。
+    /// Returns to chat directly without retracting the studio window.
+    fn return_to_chat(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.user_action("返回对话");
+        self.show_chat_view(cx);
+    }
+
+    /// 切回聊天视图并清理工作台临时状态。
+    /// Switches to the chat view and clears transient studio state.
+    fn show_chat_view(&mut self, cx: &mut Context<Self>) {
+        self.view = View::Chat;
+        self.clear_studio_arms();
+        self.clear_choice = None;
+        cx.notify();
+    }
+
+    /// 注册原生应用菜单与状态栏图标，并订阅状态栏菜单动作。
+    /// Installs the native application menu and status-bar icon, then subscribes to menu actions.
+    fn start_menubar(&mut self, cx: &mut Context<Self>) {
+        let rx = menubar::subscribe();
+        self.refresh_menus(cx);
+        if let Err(err) = menubar::install(&menubar_labels(self.global.hide_dock_icon)) {
+            startup_log(&format!("安装状态栏图标失败：{err}"));
+        }
+        cx.spawn(async move |this, cx| {
+            while let Ok(action) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| this.handle_menubar_action(action, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// 刷新原生应用菜单与状态栏菜单文案。
+    /// Refreshes native application and status-bar menu labels.
+    fn refresh_menus(&self, cx: &App) {
+        cx.set_menus(app_menus(self.global.hide_dock_icon));
+        menubar::refresh(&menubar_labels(self.global.hide_dock_icon));
+    }
+
+    /// 立即应用并持久化 Dock 图标显隐设置。
+    /// Applies and persists the Dock icon visibility setting immediately.
+    fn apply_hide_dock_icon(&mut self, hide: bool, cx: &mut Context<Self>) {
+        if self.global.hide_dock_icon == hide {
+            return;
+        }
+        self.global.hide_dock_icon = hide;
+        apply_dock_policy(hide, cx);
+        self.refresh_menus(cx);
+        let status = if hide {
+            i18n::t("已隐藏 Dock 图标，可通过顶部状态栏小图标访问应用。").to_string()
+        } else {
+            i18n::t("已显示 Dock 图标。").to_string()
+        };
+        self.persist_global_toggle(
+            if hide {
+                "隐藏 Dock 图标"
+            } else {
+                "显示 Dock 图标"
+            },
+            status,
+        );
+        cx.notify();
+    }
+
+    /// 处理状态栏下拉菜单触发的动作。
+    /// Handles actions triggered from the status-bar drop-down menu.
+    fn handle_menubar_action(&mut self, action: menubar::MenuAction, cx: &mut Context<Self>) {
+        self.user_action(format!("状态栏菜单：{action:?}"));
+        match action {
+            menubar::MenuAction::Chat => self.show_chat_view(cx),
+            menubar::MenuAction::Studio => self.enter_studio(self.studio_tab, cx),
+            menubar::MenuAction::Search => cx.dispatch_action(&ToggleSearch),
+            menubar::MenuAction::ExportChat => self.export_current_chat(cx),
+            menubar::MenuAction::Settings => cx.dispatch_action(&OpenSettings),
+            menubar::MenuAction::ToggleDockIcon => {
+                let hide = !self.global.hide_dock_icon;
+                self.apply_hide_dock_icon(hide, cx);
+            }
+            menubar::MenuAction::Quit => cx.quit(),
+        }
+    }
+
+    /// 原生菜单动作：切换 Dock 图标显隐。
+    /// Native menu action: toggles Dock icon visibility.
+    fn toggle_dock_icon_action(
+        &mut self,
+        _: &ToggleDockIcon,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hide = !self.global.hide_dock_icon;
+        self.apply_hide_dock_icon(hide, cx);
+    }
+
+    /// 原生菜单动作：打开工作台。
+    /// Native menu action: opens the studio workbench.
+    fn open_studio_action(&mut self, _: &OpenStudio, _window: &mut Window, cx: &mut Context<Self>) {
+        self.user_action("菜单打开工作台");
+        self.enter_studio(self.studio_tab, cx);
+    }
+
+    /// 原生菜单动作：打开对话。
+    /// Native menu action: opens the chat view.
+    fn open_chat_view_action(
+        &mut self,
+        _: &OpenChatView,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_action("菜单打开对话");
+        self.show_chat_view(cx);
+    }
+
+    /// 切换合并工作台内的标签；切到展示自我 / 思维沉淀 / CLI 更新时按需刷新数据。
+    /// Switches the studio tab, reloading data when entering Boss, Memory or CLI updates.
+    fn toggle_studio_tab(&mut self, tab: StudioTab, cx: &mut Context<Self>) {
+        self.user_action(match tab {
+            StudioTab::Skills => "切换凝练精华标签",
+            StudioTab::Boss => "切换展示自我标签",
+            StudioTab::Tasks => "切换任务队列标签",
+            StudioTab::CliUpdates => "切换 CLI 更新标签",
+            StudioTab::Memory => "切换思维沉淀标签",
+        });
+        self.enter_studio(tab, cx);
+    }
+
+    // ---------- 思维沉淀（每轮工程上下文） ----------
+
+    /// 取消一条排队或运行中的持久化任务。
+    /// Cancels a queued or running persisted task.
+    fn task_cancel(&mut self, id: &str, cx: &mut Context<Self>) {
+        let running_index = self
+            .active
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|active| active.task_id == id));
+        if let Some(index) = running_index {
+            if let Some(active) = self.active.get(index).and_then(|slot| slot.as_ref()) {
+                active.control.stop();
+            }
+            if let Some(slot) = self.active.get_mut(index) {
+                *slot = None;
+            }
+            if let Some(message) = self
+                .histories
+                .get_mut(index)
+                .and_then(|history| history.last_mut())
+                && matches!(message.status, RunStatus::Running | RunStatus::Stopping)
+            {
+                message.status = RunStatus::Cancelled;
+                message.detail = i18n::t("已取消").to_string();
+            }
+            self.persist_histories();
+        }
+        if tasks::cancel_by_id(&mut self.tasks, id) {
+            for job in &mut self.group_tasks.tasks {
+                if job.linked_task_id == id
+                    && matches!(
+                        job.status,
+                        group_task::GroupTaskStatus::Queued | group_task::GroupTaskStatus::Claimed
+                    )
+                {
+                    job.status = group_task::GroupTaskStatus::Cancelled;
+                    job.finished_at = Some(tasks::unix_now());
+                }
+            }
+            self.persist_group_tasks();
+            self.persist_tasks();
+            self.pump_notify_queue(cx);
+            self.pump_persisted_tasks(cx);
+            self.pump_group_tasks(cx);
+            cx.notify();
+        }
+    }
+
+    /// 把失败或已取消的任务重新放回队列。
+    /// Requeues a failed or cancelled task.
+    fn task_retry(&mut self, id: &str, cx: &mut Context<Self>) {
+        let is_group = self
+            .tasks
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .is_some_and(|task| task.source == tasks::TaskSource::Group);
+        if tasks::retry_by_id(&mut self.tasks, id) {
+            if is_group {
+                for job in &mut self.group_tasks.tasks {
+                    if job.linked_task_id == id
+                        && matches!(
+                            job.status,
+                            group_task::GroupTaskStatus::Done
+                                | group_task::GroupTaskStatus::Failed
+                                | group_task::GroupTaskStatus::Cancelled
+                        )
+                    {
+                        job.status = group_task::GroupTaskStatus::Queued;
+                        job.claimed_bot_id.clear();
+                        job.claimed_bot_name.clear();
+                        job.linked_task_id.clear();
+                        job.claimed_at = None;
+                        job.result_summary.clear();
+                    }
+                }
+                self.persist_group_tasks();
+                self.pump_group_tasks(cx);
+            } else {
+                self.pump_persisted_tasks(cx);
+            }
+            self.persist_tasks();
+            cx.notify();
+        }
+    }
+
+    /// 移除一条已终止的任务记录。
+    /// Removes one terminal task record.
+    fn task_remove(&mut self, id: &str, cx: &mut Context<Self>) {
+        if tasks::remove_by_id(&mut self.tasks, id) {
+            self.persist_tasks();
+            cx.notify();
+        }
+    }
+
+    /// 清空所有已结束的任务记录。
+    /// Clears all terminal task records.
+    fn task_clear_finished(&mut self) {
+        self.tasks.tasks.retain(|task| {
+            matches!(
+                task.status,
+                tasks::TaskStatus::Queued | tasks::TaskStatus::Running
+            )
+        });
+        self.persist_tasks();
     }
 
     /// 刷新按钮：重读当前记忆文件夹。
@@ -6038,7 +11123,7 @@ impl LightAgent {
     /// 跳转到记忆根目录下的指定相对目录。
     /// Navigates the Memory Warehouse browser to a folder relative to the memory root (empty string returns to the root layer).
     fn navigate_memory(&mut self, rel: &str, cx: &mut Context<Self>) {
-        self.user_action(&format!(
+        self.user_action(format!(
             "切换思维沉淀目录：{}",
             if rel.is_empty() {
                 i18n::t("根目录")
@@ -6072,14 +11157,14 @@ impl LightAgent {
     /// 进入一个记忆子文件夹。
     /// Enters a memory sub-folder.
     fn open_memory_folder(&mut self, rel: String, cx: &mut Context<Self>) {
-        self.user_action(&format!("打开思维沉淀文件夹：{rel}"));
+        self.user_action(format!("打开思维沉淀文件夹：{rel}"));
         self.navigate_memory(&rel, cx);
     }
 
     /// 选中一份记忆文件并加载预览。
     /// Selects a memory file and loads its preview.
     fn open_memory_file(&mut self, rel: String, cx: &mut Context<Self>) {
-        self.user_action(&format!("预览思维沉淀文件：{rel}"));
+        self.user_action(format!("预览思维沉淀文件：{rel}"));
         let root = match memory::memory_dir() {
             Ok(root) => root,
             Err(err) => {
@@ -6125,15 +11210,15 @@ impl LightAgent {
         cx.notify();
     }
 
-    /// 查找与当前记忆文件夹同名的普通机器人。
-    /// Bot configured for the open memory folder; only non-Leader bots write memories and can merge them.
+    /// 查找与当前记忆文件夹同名的机器人。
+    /// Bot configured for the open memory folder that writes and merges memories.
     fn memory_folder_bot(&self, folder: &str) -> Option<usize> {
         if folder.is_empty() {
             return None;
         }
         self.bots
             .iter()
-            .position(|bot| !bot.provider.is_leader() && memory::folder_name(&bot.name) == folder)
+            .position(|bot| memory::folder_name(&bot.name) == folder)
     }
 
     /// 返回当前打开的机器人文件夹名。
@@ -6166,7 +11251,7 @@ impl LightAgent {
     /// 勾选或取消勾选一份记忆文件。
     /// Toggles the checkbox of one memory file.
     fn toggle_memory_check(&mut self, rel: String, cx: &mut Context<Self>) {
-        self.user_action(&format!("勾选/取消记忆文件：{rel}"));
+        self.user_action(format!("勾选/取消记忆文件：{rel}"));
         if let Some(pos) = self.memory_checked.iter().position(|item| item == &rel) {
             self.memory_checked.remove(pos);
         } else {
@@ -6212,7 +11297,7 @@ impl LightAgent {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.user_action(&format!(
+        self.user_action(format!(
             "删除所选记忆文件（{}）",
             if self.memory_delete_armed {
                 i18n::t("确认")
@@ -6281,11 +11366,11 @@ impl LightAgent {
         self.memory_checked.clear();
         self.memory_folder_delete_armed = None;
         self.clamp_memory_dir(&root);
-        if let Some(selected) = self.memory_selected.clone() {
-            if targets.iter().any(|rel| rel == &selected) {
-                self.memory_selected = None;
-                self.memory_preview = None;
-            }
+        if let Some(selected) = self.memory_selected.clone()
+            && targets.iter().any(|rel| rel == &selected)
+        {
+            self.memory_selected = None;
+            self.memory_preview = None;
         }
         // Deleted memories must not stay queued as chat attachments for any bot.
         for set in self.chat_memory_checked.values_mut() {
@@ -6355,7 +11440,7 @@ impl LightAgent {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.user_action(&format!(
+        self.user_action(format!(
             "删除空文件夹 {rel}（{}）",
             if self.memory_folder_delete_armed.as_deref() == Some(rel.as_str()) {
                 i18n::t("确认")
@@ -6589,9 +11674,12 @@ impl LightAgent {
             sources: sources.iter().map(|(name, _)| name.clone()).collect(),
             control,
         });
+        let executor = self.internal_bot_for(&bot);
+        let usage_bot = executor.clone();
+        let usage_prompt = prompt.clone();
         self.memory_status = trf!(
             "正在用机器人「{}」{} {} 份记忆…",
-            bot.name,
+            executor.name,
             mode.label(),
             sources.len()
         );
@@ -6601,6 +11689,7 @@ impl LightAgent {
             let mut stdout = String::new();
             let mut stdout_truncated = false;
             let mut outcome: Option<(Option<i32>, bool)> = None;
+            let mut usage_sample = None;
             while let Ok(event) = rx.recv().await {
                 match event {
                     RunEvent::Stdout(text) => append_capped(
@@ -6610,10 +11699,8 @@ impl LightAgent {
                         &mut stdout_truncated,
                     ),
                     RunEvent::Stderr(_) => {}
-                    RunEvent::Thinking(_)
-                    | RunEvent::Rollback { .. }
-                    | RunEvent::Phase(_)
-                    | RunEvent::Activity(_) => {}
+                    RunEvent::Usage(sample) => usage_sample = Some(sample),
+                    RunEvent::Rollback { .. } => {}
                     RunEvent::Finished {
                         code, cancelled, ..
                     } => {
@@ -6624,7 +11711,8 @@ impl LightAgent {
             }
             let _ = stdout_truncated;
             let _ = this.update(cx, |this, cx| {
-                this.finish_memory_merge(seq, bot, stdout, outcome, cx)
+                this.record_internal_usage(&usage_bot, usage_sample, &usage_prompt, &stdout);
+                this.finish_memory_merge(seq, bot, CliOutcome { stdout, outcome }, cx)
             });
         })
         .detach();
@@ -6651,15 +11739,14 @@ impl LightAgent {
 
     /// 合并完成回调：校验输出、写入合并文件并刷新预览。
     /// Finishes a memory merge: validates output, writes the merged file and refreshes the preview.
-    #[allow(clippy::too_many_arguments)]
     fn finish_memory_merge(
         &mut self,
         seq: u64,
         bot: BotConfig,
-        stdout: String,
-        outcome: Option<(Option<i32>, bool)>,
+        cli: CliOutcome,
         cx: &mut Context<Self>,
     ) {
+        let CliOutcome { stdout, outcome } = cli;
         if self.memory_merge.as_ref().map(|job| job.seq) != Some(seq) {
             return;
         }
@@ -6719,7 +11806,7 @@ impl LightAgent {
                     .unwrap_or_default();
                 self.memory_checked.clear();
                 self.memory_delete_armed = false;
-                if self.view == View::Memory {
+                if self.view == View::Studio && self.studio_tab == StudioTab::Memory {
                     if self.memory_dir == parent {
                         self.memory_selected = Some(rel.clone());
                         self.memory_preview_scroll
@@ -6789,7 +11876,7 @@ impl LightAgent {
     /// 切换单个思维沉淀文件的勾选状态。
     /// Toggles the checked state of one candidate memory file.
     fn toggle_boss_candidate(&mut self, key: String, cx: &mut Context<Self>) {
-        self.user_action(&format!("勾选/取消展示自我候选文件：{key}"));
+        self.user_action(format!("勾选/取消展示自我候选文件：{key}"));
         if !self.boss_checked.remove(&key) {
             self.boss_checked.insert(key);
         }
@@ -6808,7 +11895,7 @@ impl LightAgent {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.user_action(&format!(
+        self.user_action(format!(
             "删除候选文件 {key}（{}）",
             if self.boss_candidate_delete_armed.as_deref() == Some(key.as_str()) {
                 i18n::t("确认")
@@ -6896,7 +11983,7 @@ impl LightAgent {
     /// 在系统文件管理器中打开某个展示自我候选文件所在的目录。
     /// Opens the containing directory of one boss candidate file in the system file manager.
     fn open_boss_candidate_dir(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.user_action(&format!("在访达打开目录：{}", config::shorten_home(&path)));
+        self.user_action(format!("在访达打开目录：{}", config::shorten_home(&path)));
         let dir = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
@@ -6953,10 +12040,10 @@ impl LightAgent {
     /// Whether a candidate passes the active year / month filters.
     fn boss_candidate_matches_filter(&self, candidate: &report::MemoryCandidate) -> bool {
         let date = candidate.date;
-        self.boss_filter_year.map_or(true, |year| date.year == year)
+        self.boss_filter_year.is_none_or(|year| date.year == year)
             && self
                 .boss_filter_month
-                .map_or(true, |month| date.month == month)
+                .is_none_or(|month| date.month == month)
     }
 
     /// 展开或收起思维沉淀文件列表（下拉框）。
@@ -6982,7 +12069,7 @@ impl LightAgent {
     /// 展开或收起思维沉淀文件的某个日期筛选下拉菜单。
     /// Toggles one date-filter dropdown menu for candidate memory files.
     fn toggle_boss_filter_menu(&mut self, kind: BossFilterMenu, cx: &mut Context<Self>) {
-        self.user_action(&format!(
+        self.user_action(format!(
             "切换展示自我筛选菜单：{}",
             match kind {
                 BossFilterMenu::Year => i18n::t("年"),
@@ -7005,7 +12092,7 @@ impl LightAgent {
         value: Option<i64>,
         cx: &mut Context<Self>,
     ) {
-        self.user_action(&format!(
+        self.user_action(format!(
             "选择展示自我筛选：{} = {}",
             match kind {
                 BossFilterMenu::Year => i18n::t("年"),
@@ -7023,26 +12110,15 @@ impl LightAgent {
         cx.notify();
     }
 
-    /// 打开展示自我模块页面。
-    /// Opens the 展示自我 module page.
-    fn open_boss(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.user_action("打开展示自我");
-        self.enter_boss(window, cx);
+    /// 进入合并窗口的展示自我标签：同步模块机器人草稿、默认选中今天并加载已有报告列表与预览。
+    /// Enters the combined studio window on the Boss tab: selects today and loads reports.
+    fn enter_boss(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_studio(StudioTab::Boss, cx);
     }
 
-    /// 进入展示自我视图：同步模块机器人草稿、默认选中今天并加载已有报告列表与预览。
-    /// Enters the 展示自我 view: syncs drafts, selects today and loads existing reports and preview.
-    fn enter_boss(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.view = View::Boss;
-        self.boss_status.clear();
-        self.boss_error = false;
-        self.boss_report_delete_armed = None;
-        self.boss_candidate_delete_armed = None;
-        self.composer_error = None;
-        self.composer_notice = None;
-        self.clear_choice = None;
-        self.delete_armed = None;
-        self.model_menu_open = false;
+    /// 加载展示自我标签的日历默认范围、候选文件与报告列表预览。
+    /// Loads the Boss tab's default date range, memory candidates and report preview.
+    fn load_boss_view_data(&mut self, _cx: &mut Context<Self>) {
         let today = Date::today();
         self.boss_month = (today.year, today.month);
         self.boss_range_start = Some(today);
@@ -7058,29 +12134,9 @@ impl LightAgent {
             let text = report::read_report(dir, &name).ok()?;
             Some((name, text))
         });
+        self.boss_preview_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.boss_preview_last_offset_y = 0.0;
         self.boss_scroll.set_offset(point(px(0.0), px(0.0)));
-        cx.notify();
-    }
-
-    /// 关闭展示自我页面。
-    /// Leaves the 展示自我 page.
-    fn close_boss(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.user_action("关闭展示自我");
-        self.leave_boss(window, cx);
-    }
-
-    /// 清理展示自我页面状态并返回聊天。
-    /// Resets 展示自我 page state and returns to chat.
-    fn leave_boss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.view = View::Chat;
-        self.boss_status.clear();
-        self.boss_error = false;
-        self.boss_report_delete_armed = None;
-        self.boss_candidate_delete_armed = None;
-        self.composer_notice = None;
-        self.clear_choice = None;
-        self.focus_prompt(window, cx);
-        cx.notify();
     }
 
     /// 打开完整机器人设置页编辑展示自我模块机器人（保存到 boss.json，不写入 bots.json）。
@@ -7088,10 +12144,6 @@ impl LightAgent {
     fn open_boss_settings(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.user_action("打开展示自我设置");
         let mut bot = self.boss_draft_bot();
-        if bot.provider.is_leader() {
-            bot.provider = Provider::Claude;
-            bot.command = Provider::Claude.default_command().to_string();
-        }
         if bot.id.trim().is_empty() {
             bot.id = config::new_session_id();
         }
@@ -7099,7 +12151,7 @@ impl LightAgent {
         self.settings_boss = true;
         self.model_menu_open = false;
         self.model_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.refresh_model_options();
+        self.refresh_model_options(cx);
         self.sync_fields(window, cx);
         self.view = View::Settings;
         self.settings_status.clear();
@@ -7122,17 +12174,14 @@ impl LightAgent {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.user_action(&format!("选择展示自我 CLI：{}", provider.label()));
-        if provider.is_leader() {
-            return;
-        }
+        self.user_action(format!("选择展示自我 CLI：{}", provider.label()));
         self.draft.provider = provider;
         let command = provider.default_command().to_string();
         self.draft.command = command.clone();
         self.fields
             .command
             .update(cx, |input, cx| input.set_text(&command, window, cx));
-        self.refresh_model_options();
+        self.refresh_model_options(cx);
         self.settings_status = trf!("已选择 CLI：{}（保存后生效）", provider.label());
         self.settings_error = false;
         cx.notify();
@@ -7144,13 +12193,6 @@ impl LightAgent {
         self.delete_armed = None;
         self.hydrate_draft_from_fields(cx);
         let provider = self.draft.provider;
-        if provider.is_leader() {
-            self.settings_status =
-                i18n::t("展示自我模块机器人不能是 Leader，请选择其它 CLI。").to_string();
-            self.settings_error = true;
-            cx.notify();
-            return;
-        }
         if self.draft.name.is_empty() {
             self.draft.name = i18n::t("展示自我").to_string();
         }
@@ -7189,26 +12231,36 @@ impl LightAgent {
             cx.notify();
             return;
         }
-        let next = config::BossFile {
+        let mut next = config::BossFile {
             version: config::BOSS_VERSION,
             bot: Some(self.draft.clone()),
         };
-        self.boss = config::sanitize_boss(next.clone());
-        match config::config_dir().and_then(|dir| config::save_boss(&dir, &next)) {
+        config::sanitize_boss_in_place(&mut next);
+        self.boss = next.clone();
+        let saved_ok = match config::config_dir().and_then(|dir| config::save_boss(&dir, &mut next))
+        {
             Ok(()) => {
                 self.settings_status =
                     i18n::t("已保存展示自我模块机器人配置到 boss.json（独立于 bots.json）。")
                         .to_string();
                 self.settings_error = false;
+                true
             }
             Err(err) => {
                 self.settings_status = trf!("已更新当前会话，但保存到磁盘失败：{}", err);
                 self.settings_error = true;
+                false
             }
-        }
+        };
         self.sync_fields(window, cx);
         self.banner_copied = false;
-        cx.notify();
+        if saved_ok {
+            // 保存成功后自动离开设置页（展示自我模块机器人返回工作台）。
+            // Leave settings automatically after a successful save (boss bot returns to studio).
+            self.leave_settings(window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// 日历切换到上一个月。
@@ -7252,7 +12304,7 @@ impl LightAgent {
     /// 在日历上点击一天：首次或已选双日时重新开始，起止都已选时形成 / 调整时间范围。
     /// Handles a calendar day click: starts a new range or extends / resets the selected range.
     fn boss_pick_day(&mut self, date: Date, cx: &mut Context<Self>) {
-        self.user_action(&format!(
+        self.user_action(format!(
             "展示自我日历：选择 {}-{:02}-{:02}",
             date.year, date.month, date.day
         ));
@@ -7265,14 +12317,9 @@ impl LightAgent {
                     self.boss_range_end = Some(start);
                 }
             }
-            (Some(start), Some(end)) => {
-                if date < start {
-                    self.boss_range_start = Some(date);
-                    self.boss_range_end = Some(end);
-                } else {
-                    self.boss_range_start = Some(date);
-                    self.boss_range_end = Some(date);
-                }
+            (Some(start), Some(end)) if date < start => {
+                self.boss_range_start = Some(date);
+                self.boss_range_end = Some(end);
             }
             _ => {
                 self.boss_range_start = Some(date);
@@ -7285,7 +12332,7 @@ impl LightAgent {
     /// 启动展示自我报告生成：校验日期范围、报告名称与模块机器人，收集材料并调用模块机器人 CLI。
     /// Starts generating a 展示自我 report: validates range, report name and bot, collects materials and spawns the CLI.
     fn start_boss_report(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.user_action(&format!("开始生成展示自我报告（名称={}）", {
+        self.user_action(format!("开始生成展示自我报告（名称={}）", {
             let text = self.boss_report_name_input.read(cx).text().to_string();
             if text.trim().is_empty() {
                 i18n::t("留空").to_string()
@@ -7340,13 +12387,6 @@ impl LightAgent {
             cx.notify();
             return;
         };
-        if bot.provider.is_leader() {
-            self.boss_status =
-                i18n::t("展示自我模块机器人不能是 Leader，请重新选择 CLI 并保存。").to_string();
-            self.boss_error = true;
-            cx.notify();
-            return;
-        }
         let memory_root = match memory::memory_dir() {
             Ok(root) => root,
             Err(err) => {
@@ -7444,10 +12484,13 @@ impl LightAgent {
         );
         self.boss_error = false;
         cx.notify();
+        let usage_bot = self.internal_bot_for(&bot);
+        let usage_prompt = full_prompt.clone();
         cx.spawn(async move |this, cx| {
             let mut stdout = String::new();
             let mut stdout_truncated = false;
             let mut outcome: Option<(Option<i32>, bool)> = None;
+            let mut usage_sample = None;
             while let Ok(event) = rx.recv().await {
                 match event {
                     RunEvent::Stdout(text) => append_capped(
@@ -7457,10 +12500,8 @@ impl LightAgent {
                         &mut stdout_truncated,
                     ),
                     RunEvent::Stderr(_) => {}
-                    RunEvent::Thinking(_)
-                    | RunEvent::Rollback { .. }
-                    | RunEvent::Phase(_)
-                    | RunEvent::Activity(_) => {}
+                    RunEvent::Usage(sample) => usage_sample = Some(sample),
+                    RunEvent::Rollback { .. } => {}
                     RunEvent::Finished {
                         code, cancelled, ..
                     } => {
@@ -7471,7 +12512,15 @@ impl LightAgent {
             }
             let _ = stdout_truncated;
             let _ = this.update(cx, |this, cx| {
-                this.finish_boss_report(seq, start, end, material_count, stdout, outcome, cx)
+                this.record_internal_usage(&usage_bot, usage_sample, &usage_prompt, &stdout);
+                this.finish_boss_report(
+                    seq,
+                    start,
+                    end,
+                    material_count,
+                    CliOutcome { stdout, outcome },
+                    cx,
+                )
             });
         })
         .detach();
@@ -7493,17 +12542,16 @@ impl LightAgent {
 
     /// 报告生成完成回调：校验输出、按用户指定的名称（重名时追加数字）写入 `~/.isme/report/sb/boss/<名称>.md`。
     /// Finishes report generation: validates output and writes `~/.isme/report/sb/boss/<name>.md` using the chosen name (with a numeric suffix on collision).
-    #[allow(clippy::too_many_arguments)]
     fn finish_boss_report(
         &mut self,
         seq: u64,
         start: Date,
         end: Date,
         material_count: usize,
-        stdout: String,
-        outcome: Option<(Option<i32>, bool)>,
+        cli: CliOutcome,
         cx: &mut Context<Self>,
     ) {
+        let CliOutcome { stdout, outcome } = cli;
         if self.boss_run.as_ref().map(|job| job.seq) != Some(seq) {
             return;
         }
@@ -7563,6 +12611,8 @@ impl LightAgent {
                 let shown = config::shorten_home(&path);
                 self.boss_reports = report::list_reports(&dir);
                 self.boss_preview = Some((file_name, document));
+                self.boss_preview_scroll.set_offset(point(px(0.0), px(0.0)));
+                self.boss_preview_last_offset_y = 0.0;
                 self.boss_status = trf!(
                     "已生成报告：{}（时间范围 {}，使用材料 {} 份）。",
                     shown,
@@ -7580,10 +12630,57 @@ impl LightAgent {
         cx.notify();
     }
 
+    /// 展示自我报告预览区的滚轮处理：预览还能朝该方向滚动时只滚预览并阻止冒泡，
+    /// 已到顶 / 到底（或内容不足一屏）时放行给外层页面，让页面仍能顺滑滚到底，
+    /// 不会因为指针停在预览上而卡住、让预览底部一直贴着窗口下沿。
+    /// 边界判断使用上一事件记录的真实偏移：GPUI 已把本次增量累加并 clamp 到 offset，
+    /// 用 `offset-delta` 反推会在 clamp 钉住边界后永远误判为「未到边」，吞掉全部滚轮。
+    /// Wheel handling for the 展示自我 report preview: keep the event inside while
+    /// the preview can still scroll that way; once it reaches its top / bottom (or
+    /// does not overflow), let it bubble so the outer page can still scroll to its end.
+    /// Edge detection uses the offset tracked from the previous event, because GPUI
+    /// clamps the offset and `offset - delta` reconstruction would then never see the edge.
+    fn handle_boss_preview_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta_y = f32::from(event.delta.pixel_delta(window.line_height()).y);
+        let max_y = f32::from(self.boss_preview_scroll.max_offset().y);
+        let before_y = self.boss_preview_last_offset_y;
+        let takes = boss_preview_takes_wheel(before_y, max_y, delta_y);
+        // 记录本次事件后（已被 GPUI clamp 过）的真实位置，供下一次边界判断使用。
+        self.boss_preview_last_offset_y = f32::from(self.boss_preview_scroll.offset().y);
+        if takes {
+            cx.stop_propagation();
+        }
+    }
+
+    /// 报告历史列表栏的滚轮处理：与预览区同样的边界放行策略。
+    /// 列表无溢出或已到边时放行给外层页面，避免列表栏吞掉页面滚动。
+    /// Wheel handling for the report list pane: same edge chaining as the preview box,
+    /// so a short (non-overflowing) list never swallows the outer page scroll.
+    fn handle_boss_report_list_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta_y = f32::from(event.delta.pixel_delta(window.line_height()).y);
+        let max_y = f32::from(self.boss_report_list_scroll.max_offset().y);
+        let before_y = self.boss_report_list_last_offset_y;
+        let takes = boss_preview_takes_wheel(before_y, max_y, delta_y);
+        self.boss_report_list_last_offset_y = f32::from(self.boss_report_list_scroll.offset().y);
+        if takes {
+            cx.stop_propagation();
+        }
+    }
+
     /// 在展示自我页面打开一份已有报告进行预览。
     /// Loads an existing report into the page preview.
     fn open_boss_report(&mut self, name: String, cx: &mut Context<Self>) {
-        self.user_action(&format!("预览展示自我报告：{name}"));
+        self.user_action(format!("预览展示自我报告：{name}"));
         self.boss_report_delete_armed = None;
         let Ok(dir) = report::boss_report_dir() else {
             return;
@@ -7591,10 +12688,52 @@ impl LightAgent {
         match report::read_report(&dir, &name) {
             Ok(text) => {
                 self.boss_preview = Some((name, text));
+                self.boss_preview_scroll.set_offset(point(px(0.0), px(0.0)));
+                self.boss_preview_last_offset_y = 0.0;
                 self.boss_error = false;
             }
             Err(err) => {
                 self.boss_status = err;
+                self.boss_error = true;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 在访达中定位并选中当前预览的报告文件（文件不存在时报错）。
+    /// Reveals the previewed report file in Finder, reporting an error when missing.
+    fn open_boss_report_location(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Ok(dir) = report::boss_report_dir() else {
+            self.boss_status = i18n::t("无法定位报告目录").to_string();
+            self.boss_error = true;
+            cx.notify();
+            return;
+        };
+        if !report::is_valid_report_name(name) {
+            self.boss_status = i18n::t("报告文件名不合法").to_string();
+            self.boss_error = true;
+            cx.notify();
+            return;
+        }
+        let path = dir.join(name);
+        if !path.is_file() {
+            self.boss_status = trf!("报告文件不存在：{}", config::shorten_home(&path));
+            self.boss_error = true;
+            cx.notify();
+            return;
+        }
+        self.user_action(format!("打开文件所在位置：{}", config::shorten_home(&path)));
+        match std::process::Command::new("open")
+            .arg("-R")
+            .arg(&path)
+            .spawn()
+        {
+            Ok(_) => {
+                self.boss_status = trf!("已在访达中定位报告：{}", config::shorten_home(&path));
+                self.boss_error = false;
+            }
+            Err(err) => {
+                self.boss_status = trf!("打开文件所在位置失败：{}", err);
                 self.boss_error = true;
             }
         }
@@ -7610,7 +12749,7 @@ impl LightAgent {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.user_action(&format!(
+        self.user_action(format!(
             "删除展示自我报告 {name}（{}）",
             if self.boss_report_delete_armed.as_deref() == Some(name.as_str()) {
                 i18n::t("确认")
@@ -7651,6 +12790,8 @@ impl LightAgent {
                             .ok()
                             .map(|t| (next.clone(), t))
                     });
+                    self.boss_preview_scroll.set_offset(point(px(0.0), px(0.0)));
+                    self.boss_preview_last_offset_y = 0.0;
                 }
                 self.boss_status = trf!("已删除报告「{}」。", name);
                 self.boss_error = false;
@@ -7693,7 +12834,7 @@ impl LightAgent {
     /// 读取所选凝练精华文件并合并进凝练精华库，随后同步缓存。
     /// Reads the selected *.md skill files, merges them into the skill library and syncs the cache.
     fn import_skills_from_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.user_action(&format!("导入技能文件：{} 个", paths.len()));
+        self.user_action(format!("导入技能文件：{} 个", paths.len()));
         let provider = self
             .bots
             .get(self.selected)
@@ -7777,7 +12918,7 @@ impl LightAgent {
     /// 切换某个已绑定 Skill 是否参与当前对话。
     /// Toggles whether an enabled, bound skill participates in the current bot's chat.
     fn toggle_chat_skill(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.user_action(&format!("切换对话技能：{id}"));
+        self.user_action(format!("切换对话技能：{id}"));
         if !self
             .skills
             .iter()
@@ -7817,7 +12958,7 @@ impl LightAgent {
     /// 切换设置草稿中的一个 Skill 绑定。
     /// Toggles one skill binding on the settings draft, turning an implicit follow-global draft into an explicit list on first click.
     fn toggle_draft_skill(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.user_action(&format!("切换新建机器人技能：{id}"));
+        self.user_action(format!("切换新建机器人技能：{id}"));
         if !self.skills.iter().any(|skill| skill.id == id) {
             return;
         }
@@ -8007,7 +13148,7 @@ impl LightAgent {
     /// 为当前机器人勾选或取消一份要喂给 AI 的记忆文件；首次勾选会自动开启该机器人的「喂给 AI」。
     /// Checks or unchecks one memory file for the selected bot only; checking also enables feeding for it.
     fn toggle_chat_memory_file(&mut self, rel: String, cx: &mut Context<Self>) {
-        self.user_action(&format!("勾选/取消对话记忆文件：{rel}"));
+        self.user_action(format!("勾选/取消对话记忆文件：{rel}"));
         let Some(bot_id) = self.bots.get(self.selected).map(|bot| bot.id.clone()) else {
             return;
         };
@@ -8036,7 +13177,7 @@ impl LightAgent {
         date_index: usize,
         cx: &mut Context<Self>,
     ) {
-        self.user_action(&format!(
+        self.user_action(format!(
             "勾选/取消对话记忆日期分组（第 {} 个机器人来源 / 第 {} 个日期）",
             memory_bot_index + 1,
             date_index + 1
@@ -8106,10 +13247,363 @@ impl LightAgent {
             .unwrap_or_default()
     }
 
+    /// 当前输入目标待发送的附件列表（单聊按 bot id、群聊按 `group:<id>` 保存）。
+    /// Pending attachments for the given composer key (bot id for chats, `group:<id>` for group chats).
+    fn composer_attachments_for(&self, key: &str) -> Vec<ChatAttachment> {
+        self.composer_attachments
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 当前输入目标是否全部通过 SSH 远程运行（不支持本机文件 / 图片附件）；返回对应提示。
+    /// Returns a translated warning when the current composer target runs only over SSH and
+    /// therefore cannot read local attachments.
+    fn composer_remote_block_message(&self) -> Option<&'static str> {
+        match self.view {
+            View::Chat => self
+                .bots
+                .get(self.selected)
+                .is_some_and(|bot| bot.is_remote())
+                .then(|| {
+                    i18n::t("当前机器人通过 SSH 在远程主机运行，暂不支持上传本机文件或图片。")
+                }),
+            View::GroupChat => {
+                let group_id = self
+                    .group_chat_view
+                    .as_ref()
+                    .map(|view| view.group_id.as_str())?;
+                let mut any = false;
+                for bot in &self.bots {
+                    if bot.group_id == group_id {
+                        any = true;
+                        if !bot.is_remote() {
+                            return None;
+                        }
+                    }
+                }
+                any.then(|| {
+                    i18n::t(
+                        "当前群聊的机器人都通过 SSH 在远程主机运行，暂不支持上传本机文件或图片。",
+                    )
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// 打开文件选择器为当前输入区添加文件 / 图片附件（可多选，单聊与群聊共用）。
+    /// Opens a file picker to attach files / images to the active composer (multi-select, chats and groups).
+    fn pick_composer_attachments(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_action("上传文件/图片");
+        let Some(key) = self.composer_draft_key() else {
+            return;
+        };
+        if let Some(message) = self.composer_remote_block_message() {
+            self.composer_error = Some(message.to_string());
+            self.composer_notice = None;
+            cx.notify();
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(i18n::t("选择要上传的文件或图片（可多选）").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let paths: Vec<PathBuf> = paths.into_iter().collect();
+                if !paths.is_empty() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.add_composer_attachments(key.clone(), paths, cx)
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 校验并追加所选附件到指定输入目标：仅接受普通文件，单个不超过 64 MB，去重且最多 10 个。
+    /// Validates and appends picked attachments for one composer target: regular files only,
+    /// ≤64 MB each, deduplicated and capped at 10.
+    fn validate_and_add_composer_attachments(
+        &mut self,
+        key: &str,
+        paths: Vec<PathBuf>,
+    ) -> (usize, Vec<String>) {
+        let mut added = 0usize;
+        let mut rejected: Vec<String> = Vec::new();
+        let list = self
+            .composer_attachments
+            .entry(key.to_string())
+            .or_default();
+        for path in paths {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(_) => {
+                    rejected.push(trf!("无法读取附件：{}", name));
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                rejected.push(trf!("不是普通文件：{}", name));
+                continue;
+            }
+            if meta.len() > MAX_CHAT_ATTACHMENT_BYTES {
+                rejected.push(trf!("附件超过 64 MB 上限：{}", name));
+                continue;
+            }
+            if list.iter().any(|attachment| attachment.path == path) {
+                continue;
+            }
+            if list.len() >= MAX_CHAT_ATTACHMENTS {
+                rejected.push(i18n::t("最多上传 10 个附件。").to_string());
+                break;
+            }
+            list.push(ChatAttachment {
+                is_image: is_chat_image_path(&path),
+                size: meta.len(),
+                path,
+            });
+            added += 1;
+        }
+        (added, rejected)
+    }
+
+    /// 写入一次附件校验结果：成功显示数量提示，失败显示错误原因并清除旧提示。
+    /// Records one attachment-validation outcome, updating error / notice state.
+    fn apply_composer_attachment_result(
+        &mut self,
+        added: usize,
+        rejected: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if rejected.is_empty() {
+            self.composer_error = None;
+            self.composer_notice = None;
+            self.composer_attachment_notice = added > 0;
+        } else {
+            self.composer_error = Some(rejected.join("；"));
+            self.composer_notice = None;
+            self.composer_attachment_notice = false;
+        }
+        cx.notify();
+    }
+
+    /// 每 200ms 检查一次「已添加附件」提示：以当前输入目标挂载的附件数量为准，为 0 时关闭提示。
+    /// Checks the attachment-added notice every 200ms: it follows the mounted attachment count
+    /// of the active composer target and turns off at zero.
+    fn poll_composer_attachment_notice(&mut self, cx: &mut Context<Self>) {
+        if !self.composer_attachment_notice {
+            return;
+        }
+        let empty = self
+            .composer_draft_key()
+            .map(|key| self.composer_attachments_for(&key).is_empty())
+            .unwrap_or(true);
+        if empty {
+            self.composer_attachment_notice = false;
+            cx.notify();
+        }
+    }
+
+    /// 校验并追加所选附件到指定输入目标。
+    /// Validates and appends picked attachments to the given composer target.
+    fn add_composer_attachments(
+        &mut self,
+        key: String,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let (added, rejected) = self.validate_and_add_composer_attachments(&key, paths);
+        self.apply_composer_attachment_result(added, rejected, cx);
+    }
+
+    /// 处理输入框粘贴的图片 / 文件：图片写入私有附件目录，再把保存路径加入当前输入目标。
+    /// Handles pasted images / files: images are saved into the private attachment directory and
+    /// every saved path is attached to the active composer target.
+    fn handle_composer_paste(
+        &mut self,
+        media: PastedMedia,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.view, View::Chat | View::GroupChat) {
+            return;
+        }
+        let Some(key) = self.composer_draft_key() else {
+            return;
+        };
+        if let Some(message) = self.composer_remote_block_message() {
+            self.composer_error = Some(message.to_string());
+            self.composer_notice = None;
+            cx.notify();
+            return;
+        }
+        self.user_action(format!(
+            "粘贴媒体（{} 张图片，{} 个文件）",
+            media.images.len(),
+            media.paths.len()
+        ));
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut rejected: Vec<String> = Vec::new();
+        for image in &media.images {
+            if image.bytes.len() as u64 > MAX_CHAT_ATTACHMENT_BYTES {
+                rejected.push(trf!("附件超过 64 MB 上限：{}", i18n::t("图片")));
+                continue;
+            }
+            let saved = match config::attachments_dir() {
+                Ok(dir) => config::save_pasted_image(&dir, &image.bytes, image.format.extension()),
+                Err(err) => Err(err),
+            };
+            match saved {
+                Ok(path) => paths.push(path),
+                Err(err) => rejected.push(trf!("保存粘贴图片失败：{}", err)),
+            }
+        }
+        paths.extend(media.paths);
+        if paths.is_empty() {
+            if !rejected.is_empty() {
+                self.composer_error = Some(rejected.join("；"));
+                self.composer_notice = None;
+                cx.notify();
+            }
+            return;
+        }
+        let (added, mut more) = self.validate_and_add_composer_attachments(&key, paths);
+        rejected.append(&mut more);
+        self.apply_composer_attachment_result(added, rejected, cx);
+    }
+
+    /// 移除指定下标的下一个待发送附件（不删除源文件）。
+    /// Removes the pending attachment at the given index (does not delete the source file).
+    fn remove_composer_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(key) = self.composer_draft_key() else {
+            return;
+        };
+        let mut now_empty = false;
+        let mut removed_name: Option<String> = None;
+        if let Some(list) = self.composer_attachments.get_mut(&key)
+            && index < list.len()
+        {
+            let removed = list.remove(index);
+            removed_name = Some(
+                removed
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| removed.path.to_string_lossy().into_owned()),
+            );
+            now_empty = list.is_empty();
+        }
+        if let Some(name) = removed_name {
+            self.user_action(format!("移除附件：{name}"));
+        }
+        if now_empty {
+            self.composer_attachment_notice = false;
+        }
+        self.composer_error = None;
+        cx.notify();
+    }
+
+    /// 渲染输入区上方的待发送附件标签行（单聊与群聊共用）。
+    /// Renders the pending attachment chip row above a composer (shared by chat and group chat).
+    fn render_composer_attachments(
+        &self,
+        attachments: &[ChatAttachment],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .w_full()
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(pal().faint))
+                    .child(i18n::t("附件")),
+            );
+        for (index, attachment) in attachments.iter().enumerate() {
+            let name = attachment
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| attachment.path.to_string_lossy().into_owned());
+            let icon = if attachment.is_image { "🖼" } else { "📄" };
+            row = row.child(
+                div()
+                    .id(format!("composer-attachment-{index}"))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .max_w(px(240.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(pal().line))
+                    .bg(rgb(pal().surface))
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .child(icon)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(pal().ink))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.0))
+                            .text_color(rgb(pal().faint))
+                            .child(format_memory_size(attachment.size)),
+                    )
+                    .child(
+                        div()
+                            .id(format!("composer-attachment-remove-{index}"))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .size(px(16.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(rgb(pal().muted))
+                            .hover(|style| {
+                                style
+                                    .bg(rgb(pal().danger_soft))
+                                    .text_color(rgb(pal().danger))
+                            })
+                            .child("×")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.remove_composer_attachment(index, cx);
+                            })),
+                    ),
+            );
+        }
+        row
+    }
+
     /// 启用或停用一个 Skill。
     /// Enables or disables one skill.
     fn toggle_skill_enabled(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.user_action(&format!("启用/停用技能：{id}"));
+        self.user_action(format!("启用/停用技能：{id}"));
         let Some(index) = self.skills.iter().position(|skill| skill.id == id) else {
             return;
         };
@@ -8132,7 +13626,7 @@ impl LightAgent {
     /// 复制某个 Skill 的正文到剪贴板。
     /// Copies a skill's content to the clipboard.
     fn copy_skill_content(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.user_action(&format!("复制技能内容：{id}"));
+        self.user_action(format!("复制技能内容：{id}"));
         let Some(skill) = self.skills.iter().find(|skill| skill.id == id) else {
             return;
         };
@@ -8148,7 +13642,7 @@ impl LightAgent {
     /// 删除 Skill 的两步确认。
     /// Two-step confirmation for deleting a skill.
     fn request_delete_skill(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.user_action(&format!("删除技能：{id}"));
+        self.user_action(format!("删除技能：{id}"));
         let Some(position) = self.skills.iter().position(|skill| skill.id == id) else {
             return;
         };
@@ -8189,33 +13683,39 @@ impl LightAgent {
 
     // ---------- Chat view ----------
 
-    /// 渲染侧栏「凝练精华」入口。
-    /// Sidebar entry for the skill manager (shows counts and distillation state).
-    fn render_skills_nav(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let active = self.view == View::Skills;
-        let enabled = self.skills.iter().filter(|skill| skill.enabled).count();
+    /// 渲染侧栏唯一的「工作台」入口（合并凝练精华、展示自我、任务队列、CLI 更新与思维沉淀）。
+    /// Sidebar entry for the unified studio workbench (skills, showcase, tasks, CLI updates and memory).
+    fn render_studio_nav(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let active = self.view == View::Studio;
         let distilling = self.any_distilling();
-        let summary = if distilling {
-            i18n::t("正在精炼对话…").to_string()
-        } else if self.skills.is_empty() {
-            i18n::t("暂无").to_string()
-        } else if enabled > 0 {
-            trf!("{} 个 · {} 启用", self.skills.len(), enabled)
+        let available = self.cli_update_available_count();
+        let (summary, tint, soft) = if distilling {
+            (
+                i18n::t("正在精炼对话…").to_string(),
+                pal().amber,
+                pal().amber_soft,
+            )
+        } else if self.cli_update_checking {
+            (
+                i18n::t("正在检查 CLI 版本…").to_string(),
+                pal().accent,
+                pal().accent_soft,
+            )
+        } else if available > 0 {
+            (
+                trf!("{} 个 CLI 可更新", available),
+                pal().amber,
+                pal().amber_soft,
+            )
         } else {
-            trf!("{} 个", self.skills.len())
-        };
-        let (title, tint) = if distilling {
-            (i18n::t("Skill 精炼中…").to_string(), pal().amber)
-        } else {
-            (i18n::t("凝练精华").to_string(), pal().accent)
-        };
-        let soft = if distilling {
-            pal().amber_soft
-        } else {
-            pal().accent_soft
+            (
+                i18n::t("凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀").to_string(),
+                pal().accent,
+                pal().accent_soft,
+            )
         };
         div()
-            .id("open-skills")
+            .id("open-studio")
             .flex()
             .items_center()
             .gap(px(10.0))
@@ -8237,7 +13737,7 @@ impl LightAgent {
                     style.bg(rgb(pal().soft))
                 }
             })
-            .on_click(cx.listener(Self::open_skills))
+            .on_click(cx.listener(Self::open_studio))
             .child(
                 div()
                     .flex()
@@ -8249,12 +13749,8 @@ impl LightAgent {
                     .bg(rgb(if active { tint } else { pal().soft }))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(if active {
-                        if pal().light { 0xFFFFFF } else { 0x06241A }
-                    } else {
-                        tint
-                    }))
-                    .child(i18n::t("技")),
+                    .text_color(rgb(if active { pal().accent_ink } else { tint }))
+                    .child(i18n::t("台")),
             )
             .child(
                 div()
@@ -8269,12 +13765,16 @@ impl LightAgent {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(if active { tint } else { pal().ink }))
                             .truncate()
-                            .child(title),
+                            .child(i18n::t("工作台")),
                     )
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(rgb(pal().muted))
+                            .text_color(rgb(if available > 0 || distilling {
+                                tint
+                            } else {
+                                pal().muted
+                            }))
                             .truncate()
                             .child(summary),
                     ),
@@ -8282,168 +13782,19 @@ impl LightAgent {
     }
 
     /// 渲染侧栏「思维沉淀」入口。
-    /// Sidebar entry for the Memory Warehouse.
-    fn render_memory_nav(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let active = self.view == View::Memory;
-        let tint = pal().accent;
-        div()
-            .id("open-memory")
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .w_full()
-            .px(px(8.0))
-            .py(px(8.0))
-            .mb(px(6.0))
-            .rounded_xl()
-            .cursor_pointer()
-            .bg(if active {
-                rgb(pal().accent_soft)
-            } else {
-                rgb(pal().sidebar)
-            })
-            .hover(move |style| {
-                if active {
-                    style.bg(rgb(pal().accent_soft))
-                } else {
-                    style.bg(rgb(pal().soft))
-                }
-            })
-            .on_click(cx.listener(Self::open_memory))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .size(px(28.0))
-                    .rounded_lg()
-                    .bg(rgb(if active { tint } else { pal().soft }))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(if active {
-                        if pal().light { 0xFFFFFF } else { 0x06241A }
-                    } else {
-                        tint
-                    }))
-                    .child(i18n::t("记")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(if active { tint } else { pal().ink }))
-                            .truncate()
-                            .child(i18n::t("思维沉淀")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(pal().muted))
-                            .truncate()
-                            .child(i18n::t("回看每轮工程记忆")),
-                    ),
-            )
-    }
-
-    /// 渲染侧栏「展示自我」入口。
-    /// Renders the sidebar 展示自我 entry.
-    fn render_boss_nav(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let active = self.view == View::Boss;
-        let tint = pal().amber;
-        div()
-            .id("open-boss")
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .w_full()
-            .px(px(8.0))
-            .py(px(8.0))
-            .mb(px(6.0))
-            .rounded_xl()
-            .cursor_pointer()
-            .bg(if active {
-                rgb(pal().amber_soft)
-            } else {
-                rgb(pal().sidebar)
-            })
-            .hover(move |style| {
-                if active {
-                    style.bg(rgb(pal().amber_soft))
-                } else {
-                    style.bg(rgb(pal().soft))
-                }
-            })
-            .on_click(cx.listener(Self::open_boss))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .size(px(28.0))
-                    .rounded_lg()
-                    .bg(rgb(if active { tint } else { pal().soft }))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(if active {
-                        if pal().light { 0xFFFFFF } else { 0x06241A }
-                    } else {
-                        tint
-                    }))
-                    .child(i18n::t("应")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(if active { tint } else { pal().ink }))
-                            .truncate()
-                            .child(i18n::t("展示自我")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(pal().muted))
-                            .truncate()
-                            .child(i18n::t("按天生成汇报报告")),
-                    ),
-            )
-    }
-
-    /// 渲染一张侧栏机器人卡片（分组与未分组共用）。
+    /// 渲染一张侧栏机器人卡片（群聊与未加入群聊共用）。
     /// One sidebar bot card, used by both grouped and ungrouped sections.
     fn bot_sidebar_row(&self, index: usize, cx: &mut Context<Self>) -> Div {
         let bot = &self.bots[index];
+        let bot_id = bot.id.clone();
         let selected = index == self.selected;
         let status = &self.statuses[index];
-        let is_leader = bot.provider.is_leader();
         let running = self.bot_running(index);
+        let update_ready = self.cli_update_available_for(bot.provider, &bot.command);
         let (dot, state) = if running {
             (pal().amber, i18n::t("运行中…"))
         } else if status.found {
-            (
-                if is_leader { LEADER_GOLD } else { pal().accent },
-                if is_leader {
-                    i18n::t("只记对话")
-                } else {
-                    i18n::t("已就绪")
-                },
-            )
+            (pal().accent, i18n::t("已就绪"))
         } else {
             (pal().danger, i18n::t("未安装"))
         };
@@ -8458,25 +13809,19 @@ impl LightAgent {
             .py(px(8.0))
             .rounded_xl()
             .cursor_pointer()
-            .bg(if is_leader {
-                rgb(LEADER_BG)
-            } else if selected {
+            .bg(if selected {
                 rgb(pal().surface)
             } else {
                 rgb(pal().sidebar)
             })
             .border_1()
-            .border_color(if is_leader {
-                rgb(if selected { LEADER_GOLD } else { LEADER_BORDER })
-            } else if selected {
+            .border_color(if selected {
                 rgb(pal().line)
             } else {
                 rgb(pal().sidebar)
             })
             .hover(move |style| {
-                if is_leader {
-                    style.bg(rgb(LEADER_BG)).border_color(rgb(LEADER_GOLD))
-                } else if selected {
+                if selected {
                     style.bg(rgb(pal().surface)).border_color(rgb(pal().line))
                 } else {
                     style.bg(rgb(pal().soft)).border_color(rgb(pal().soft))
@@ -8496,13 +13841,7 @@ impl LightAgent {
                     .p(px(2.0))
                     .rounded_xl()
                     .cursor_pointer()
-                    .hover(move |style| {
-                        if is_leader {
-                            style.bg(rgb(LEADER_BG))
-                        } else {
-                            style.bg(rgb(pal().soft))
-                        }
-                    })
+                    .hover(move |style| style.bg(rgb(pal().soft)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.open_settings_for(index, window, cx);
@@ -8519,11 +13858,11 @@ impl LightAgent {
                             .size(px(13.0))
                             .rounded_full()
                             .border_1()
-                            .border_color(rgb(if is_leader { LEADER_GOLD } else { pal().line }))
-                            .bg(rgb(if is_leader { LEADER_BG } else { pal().surface }))
+                            .border_color(rgb(pal().line))
+                            .bg(rgb(pal().surface))
                             .text_size(px(8.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if is_leader { LEADER_GOLD } else { pal().muted }))
+                            .text_color(rgb(pal().muted))
                             .child(i18n::t("设")),
                     ),
             )
@@ -8538,7 +13877,7 @@ impl LightAgent {
                         div()
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(if is_leader { LEADER_INK } else { pal().ink }))
+                            .text_color(rgb(pal().ink))
                             .truncate()
                             .child(bot.name.clone()),
                     )
@@ -8551,15 +13890,59 @@ impl LightAgent {
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(rgb(if is_leader {
-                                        LEADER_MUTED
-                                    } else {
-                                        pal().muted
-                                    }))
+                                    .text_color(rgb(pal().muted))
                                     .truncate()
                                     .child(format!("{} · {}", bot.provider.label(), state)),
-                            ),
+                            )
+                            .when(update_ready, |this| {
+                                this.child(
+                                    div()
+                                        .id(format!("bot-update-badge-{index}"))
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(rgb(pal().amber))
+                                        .bg(rgb(pal().amber_soft))
+                                        .text_size(px(9.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal().amber_ink))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, _window, cx| {
+                                                cx.stop_propagation();
+                                                this.user_action("打开 CLI 更新");
+                                                this.enter_studio(StudioTab::CliUpdates, cx);
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(i18n::t("可更新")),
+                                )
+                            }),
                     ),
+            )
+            .child(
+                div()
+                    .id(format!("usage-bot-{index}"))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(22.0))
+                    .flex_shrink_0()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(pal().line_soft))
+                    .bg(rgb(pal().surface))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(pal().muted))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(pal().soft)).text_color(rgb(pal().ink)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                        this.open_usage_popover(Some(bot_id.clone()), cx);
+                    }))
+                    .child(i18n::t("耗")),
             );
         div().flex().items_center().w_full().mb(px(4.0)).child(card)
     }
@@ -8584,11 +13967,43 @@ impl LightAgent {
             .pb(px(12.0))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .px(px(6.0))
                     .pb(px(18.0))
+                    .when(pal().dawn, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .bottom_0()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .child(dawn_horizon("sidebar-dawn-bar")),
+                        )
+                    })
+                    .when(pal().warp, |this| {
+                        this.rounded_xl()
+                            .overflow_hidden()
+                            .child(warp_starfield("sidebar-warp-stars"))
+                    })
+                    .when(pal().rainbow, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .bottom_0()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .child(rainbow_ribbon("sidebar-rainbow-bar")),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -8608,7 +14023,7 @@ impl LightAgent {
                                     .shadow(soft_shadow(0.24, 12.0, 4.0))
                                     .text_size(px(16.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(if pal().light { 0xFFFFFF } else { 0x06241A }))
+                                    .text_color(rgb(pal().accent_ink))
                                     .child("I"),
                             )
                             .child(
@@ -8677,29 +14092,63 @@ impl LightAgent {
             let group_id = group.id.clone();
             let name = group.name.clone();
             let armed = self.group_delete_armed.as_deref() == Some(group_id.as_str());
+            let active = self.view == View::GroupChat
+                && self
+                    .group_chat_view
+                    .as_ref()
+                    .is_some_and(|view| view.group_id == group.id);
+            let counts = self
+                .group_status_counts
+                .get(&group.id)
+                .copied()
+                .unwrap_or((0, 0));
             let count = self
                 .bots
                 .iter()
                 .filter(|bot| bot.group_id == group.id)
                 .count();
+            let open_id = group_id.clone();
+            let metrics = group_box_metrics(&self.group_box_size);
+            // 选中群聊的底色随主题变化（accent_soft 在各主题下分别为淡蓝 / 深青 / 淡紫，不使用纯白 surface）。
             let header = div()
                 .id(format!("group-header-{group_id}"))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(metrics.gap))
                 .w_full()
-                .px(px(6.0))
-                .pt(px(8.0))
-                .pb(px(4.0))
+                .px(px(metrics.pad_x))
+                .py(px(metrics.pad_y))
+                .mb(px(2.0))
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(if active {
+                    pal().accent
+                } else {
+                    pal().line_soft
+                }))
+                .bg(rgb(if active {
+                    pal().accent_soft
+                } else {
+                    pal().sidebar
+                }))
                 .child(
                     div()
+                        .id(format!("group-chat-open-{group_id}"))
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.0))
+                        .cursor_pointer()
+                        .text_size(px(metrics.font))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(pal().muted))
-                        .child(format!("{name} · {count}")),
+                        .text_color(rgb(if active { pal().accent } else { pal().muted }))
+                        .hover(|style| style.text_color(rgb(pal().accent)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.open_group_chat(&open_id, window, cx);
+                        }))
+                        .child(format!(
+                            "{name} · {count} · w {} / r {}",
+                            counts.0, counts.1
+                        )),
                 )
                 .child({
                     let add_id = group_id.clone();
@@ -8708,10 +14157,10 @@ impl LightAgent {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(20.0))
+                        .size(px(metrics.action))
                         .rounded_lg()
                         .cursor_pointer()
-                        .text_size(px(12.0))
+                        .text_size(px(metrics.action_font))
                         .text_color(rgb(pal().accent))
                         .hover(|style| style.bg(rgb(pal().soft)))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -8725,18 +14174,20 @@ impl LightAgent {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .px(px(6.0))
-                        .py(px(2.0))
+                        .px(px(metrics.chip_px))
+                        .py(px(metrics.chip_py))
                         .rounded_lg()
                         .cursor_pointer()
                         .border_1()
                         .border_color(rgb(if armed { pal().danger } else { pal().line }))
                         .bg(rgb(if armed {
                             pal().danger_soft
+                        } else if active {
+                            pal().accent_soft
                         } else {
                             pal().sidebar
                         }))
-                        .text_size(px(9.5))
+                        .text_size(px(metrics.chip_font))
                         .text_color(rgb(pal().danger))
                         .hover(|style| style.bg(rgb(pal().danger_soft)))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -8749,25 +14200,8 @@ impl LightAgent {
                         }),
                 );
             sections = sections.child(header);
-            let mut indices: Vec<usize> = self
-                .bots
-                .iter()
-                .enumerate()
-                .filter(|(_, bot)| bot.group_id == group.id)
-                .map(|(index, _)| index)
-                .collect();
-            indices.sort_by_key(|&index| !self.bots[index].provider.is_leader());
-            for index in indices {
-                sections = sections.child(self.bot_sidebar_row(index, cx));
-            }
         }
-        let ungrouped: Vec<usize> = self
-            .bots
-            .iter()
-            .enumerate()
-            .filter(|(_, bot)| bot.group_id.is_empty())
-            .map(|(index, _)| index)
-            .collect();
+        let ungrouped = rail_ungrouped_bots(&self.bots);
         if !ungrouped.is_empty() {
             sections = sections.child(
                 div()
@@ -8777,7 +14211,7 @@ impl LightAgent {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(pal().faint))
-                    .child(i18n::t("未分组")),
+                    .child(i18n::t("未加入群聊")),
             );
             for index in ungrouped {
                 sections = sections.child(self.bot_sidebar_row(index, cx));
@@ -8793,35 +14227,62 @@ impl LightAgent {
                     .text_size(px(11.5))
                     .line_height(px(17.0))
                     .text_color(rgb(pal().muted))
-                    .child(i18n::t("还没有机器人。点击下方按钮，可先创建分组（自动生成 Leader），或选择 CLI 创建机器人。")),
+                    .child(i18n::t(
+                        "还没有机器人。点击下方按钮，可先创建群聊，或选择 CLI 创建机器人。",
+                    )),
             );
         }
-        list = list.child(
-            div()
-                .id("new-bot")
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .w_full()
-                .py(px(9.0))
-                .mb(px(6.0))
-                .rounded_xl()
-                .border_1()
-                .border_color(rgb(pal().ok_line))
-                .bg(rgb(pal().accent_soft))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(pal().accent))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(pal().ok_soft)).border_color(rgb(pal().accent)))
-                .on_click(cx.listener(Self::open_create))
-                .child(i18n::t("＋ 新建机器人")),
-        );
+        list = list
+            .child(
+                div()
+                    .id("new-bot")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .w_full()
+                    .py(px(9.0))
+                    .mb(px(6.0))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(pal().ok_line))
+                    .bg(rgb(pal().accent_soft))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(pal().accent))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(pal().ok_soft)).border_color(rgb(pal().accent)))
+                    .on_click(cx.listener(Self::open_create))
+                    .child(i18n::t("＋ 新建机器人")),
+            )
+            .child(
+                div()
+                    .id("new-group")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .w_full()
+                    .py(px(9.0))
+                    .mb(px(6.0))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(pal().line))
+                    .bg(rgb(pal().soft))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(pal().ink))
+                    .cursor_pointer()
+                    .hover(|style| {
+                        style
+                            .bg(rgb(pal().brand_bg))
+                            .border_color(rgb(pal().accent))
+                    })
+                    .on_click(cx.listener(Self::open_create_group))
+                    .child(i18n::t("＋ 创建群聊")),
+            );
         sidebar = sidebar.child(list);
-        sidebar = sidebar.child(self.render_skills_nav(cx));
-        sidebar = sidebar.child(self.render_memory_nav(cx));
-        sidebar = sidebar.child(self.render_boss_nav(cx));
+        sidebar = sidebar.child(self.render_studio_nav(cx));
         sidebar.child(
             div()
                 .border_t_1()
@@ -8844,6 +14305,12 @@ impl LightAgent {
                                 .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                         )
                         .child(
+                            btn_subtle(div().id("open-global-search").child(i18n::t("搜索")))
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.toggle_search_popover(window, cx)
+                                })),
+                        )
+                        .child(
                             btn_subtle(div().id("open-global-settings").child(i18n::t("设置")))
                                 .on_click(cx.listener(Self::open_global_settings)),
                         ),
@@ -8860,7 +14327,7 @@ impl LightAgent {
     }
 
     /// 渲染折叠状态的侧栏窄条。
-    /// Renders the collapsed sidebar rail (brand, bot avatars, key actions).
+    /// Renders the collapsed sidebar rail (brand, group entries, ungrouped bots, key actions).
     fn render_sidebar_rail(&self, cx: &mut Context<Self>) -> Div {
         let rail_button = |id: &'static str, label: &'static str, active: bool| {
             div()
@@ -8926,7 +14393,7 @@ impl LightAgent {
                     .my(px(2.0)),
             );
 
-        let mut bots = div()
+        let mut entries = div()
             .id("bot-rail")
             .flex()
             .flex_col()
@@ -8936,27 +14403,100 @@ impl LightAgent {
             .min_h_0()
             .w_full()
             .overflow_y_scroll();
-        for (index, bot) in self.bots.iter().enumerate() {
+        // 收起时先显示群聊入口：取群名首字作为群标，正在查看的群聊高亮，执行中有小圆点提示。
+        // When collapsed, group entries come first: first char of the group name as the badge,
+        // highlighted while its chat is open, with a running dot when any member is running.
+        let mut has_groups = false;
+        for group in &self.groups {
+            let group_id = group.id.clone();
+            let active = self.view == View::GroupChat
+                && self
+                    .group_chat_view
+                    .as_ref()
+                    .is_some_and(|view| view.group_id == group.id);
+            let running = self
+                .group_status_counts
+                .get(&group.id)
+                .copied()
+                .unwrap_or((0, 0))
+                .1;
+            let initial = group.name.chars().next().unwrap_or('群').to_string();
+            has_groups = true;
+            entries = entries.child(
+                div()
+                    .id(format!("group-mini-{group_id}"))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(40.0))
+                    .flex_shrink_0()
+                    .rounded_xl()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgb(if active {
+                        pal().accent
+                    } else {
+                        pal().line_soft
+                    }))
+                    .bg(rgb(if active {
+                        pal().accent_soft
+                    } else {
+                        pal().sidebar
+                    }))
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(if active { pal().accent } else { pal().muted }))
+                    .hover(|style| style.bg(rgb(pal().soft)).border_color(rgb(pal().line)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        let id = group_id.clone();
+                        this.open_group_chat(&id, window, cx);
+                    }))
+                    .child(initial)
+                    .when(running > 0, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(px(1.0))
+                                .right(px(1.0))
+                                .size(px(9.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgb(pal().sidebar))
+                                .bg(rgb(pal().amber)),
+                        )
+                    }),
+            );
+        }
+        // 群聊下面显示未加入群聊的机器人；群内机器人不重复出现在窄条里。
+        // Ungrouped bots follow the group entries; grouped bots are not duplicated in the rail.
+        let ungrouped = rail_ungrouped_bots(&self.bots);
+        if has_groups && !ungrouped.is_empty() {
+            entries = entries.child(
+                div()
+                    .w(px(26.0))
+                    .h(px(1.0))
+                    .bg(rgb(pal().line_soft))
+                    .my(px(2.0)),
+            );
+        }
+        for index in ungrouped {
+            let bot = &self.bots[index];
             let selected = index == self.selected;
             let running = self.bot_running(index);
-            let is_leader = bot.provider.is_leader();
             let border = if running {
                 rgb(pal().amber)
-            } else if is_leader {
-                rgb(if selected { LEADER_GOLD } else { LEADER_BORDER })
             } else if selected {
                 rgb(pal().line)
             } else {
                 rgb(pal().sidebar)
             };
-            let mini_bg = if is_leader {
-                rgb(LEADER_BG)
-            } else if selected {
+            let mini_bg = if selected {
                 rgb(pal().surface)
             } else {
                 rgb(pal().sidebar)
             };
-            bots = bots.child(
+            entries = entries.child(
                 div()
                     .id(("bot-mini", index))
                     .relative()
@@ -8970,17 +14510,27 @@ impl LightAgent {
                     .border_1()
                     .border_color(border)
                     .bg(mini_bg)
-                    .hover(move |style| {
-                        if is_leader {
-                            style.bg(rgb(LEADER_BG)).border_color(rgb(LEADER_GOLD))
-                        } else {
-                            style.bg(rgb(pal().soft)).border_color(rgb(pal().line))
-                        }
-                    })
+                    .hover(move |style| style.bg(rgb(pal().soft)).border_color(rgb(pal().line)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.open_settings_for(index, window, cx);
                     }))
                     .child(bot_avatar_tile(bot, 30.0, 14.0))
+                    .when(
+                        self.cli_update_available_for(bot.provider, &bot.command),
+                        |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .top(px(1.0))
+                                    .right(px(1.0))
+                                    .size(px(9.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(rgb(pal().sidebar))
+                                    .bg(rgb(pal().amber)),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .absolute()
@@ -8992,16 +14542,16 @@ impl LightAgent {
                             .size(px(12.0))
                             .rounded_full()
                             .border_1()
-                            .border_color(rgb(if is_leader { LEADER_GOLD } else { pal().line }))
-                            .bg(rgb(if is_leader { LEADER_BG } else { pal().surface }))
+                            .border_color(rgb(pal().line))
+                            .bg(rgb(pal().surface))
                             .text_size(px(7.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if is_leader { LEADER_GOLD } else { pal().muted }))
+                            .text_color(rgb(pal().muted))
                             .child(i18n::t("设")),
                     ),
             );
         }
-        bots = bots.child(
+        entries = entries.child(
             div()
                 .id("new-bot-mini")
                 .flex()
@@ -9020,18 +14570,21 @@ impl LightAgent {
                 .on_click(cx.listener(Self::open_create))
                 .child("＋"),
         );
-        rail = rail.child(bots);
+        entries = entries.child(
+            rail_button("new-group-mini", i18n::t("群"), false)
+                .on_click(cx.listener(Self::open_create_group)),
+        );
+        rail = rail.child(entries);
         rail = rail.child(
-            rail_button("open-skills-mini", i18n::t("技"), self.view == View::Skills)
-                .on_click(cx.listener(Self::open_skills)),
+            rail_button("open-studio-mini", i18n::t("台"), self.view == View::Studio)
+                .on_click(cx.listener(Self::open_studio)),
         );
         rail = rail.child(
-            rail_button("open-memory-mini", i18n::t("记"), self.view == View::Memory)
-                .on_click(cx.listener(Self::open_memory)),
-        );
-        rail = rail.child(
-            rail_button("open-boss-mini", i18n::t("应"), self.view == View::Boss)
-                .on_click(cx.listener(Self::open_boss)),
+            rail_button("open-global-search-mini", i18n::t("搜"), self.search_open).on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.toggle_search_popover(window, cx)
+                }),
+            ),
         );
         rail.child(
             rail_button(
@@ -9056,7 +14609,7 @@ impl LightAgent {
             .shadow(soft_shadow(0.26, 24.0, 10.0))
             .text_size(px(30.0))
             .font_weight(FontWeight::BOLD)
-            .text_color(rgb(if pal().light { 0xFFFFFF } else { 0x06241A }))
+            .text_color(rgb(pal().accent_ink))
             .child("I");
         div()
             .flex()
@@ -9088,6 +14641,48 @@ impl LightAgent {
                             .border_color(rgb(pal().line_soft))
                             .bg(rgb(pal().surface))
                             .shadow(soft_shadow(0.07, 36.0, 14.0))
+                            .when(pal().dawn, |this| {
+                                this.child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(40.0))
+                                        .mb(px(6.0))
+                                        .rounded_xl()
+                                        .overflow_hidden()
+                                        .border_1()
+                                        .border_color(rgb(0xCFDFEE))
+                                        .child(dawn_horizon("welcome-dawn-ribbon")),
+                                )
+                            })
+                            .when(pal().warp, |this| {
+                                this.child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(96.0))
+                                        .mb(px(6.0))
+                                        .rounded_xl()
+                                        .overflow_hidden()
+                                        .border_1()
+                                        .border_color(rgb(0x3C4B85))
+                                        .child(warp_starfield("welcome-warp-stars")),
+                                )
+                            })
+                            .when(pal().rainbow, |this| {
+                                this.child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(40.0))
+                                        .mb(px(6.0))
+                                        .rounded_xl()
+                                        .overflow_hidden()
+                                        .border_1()
+                                        .border_color(rgb(0xE3D9F0))
+                                        .child(rainbow_ribbon("welcome-rainbow-ribbon")),
+                                )
+                            })
                             .child(brand)
                             .child(
                                 div()
@@ -9106,15 +14701,149 @@ impl LightAgent {
                                     ),
                             )
                             .child(
-                                btn_primary(div().id("new-bot-empty").child(i18n::t("＋ 新建机器人")))
-                                    .on_click(cx.listener(Self::open_create)),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        btn_primary(
+                                            div().id("new-bot-empty").child(i18n::t("＋ 新建机器人")),
+                                        )
+                                        .on_click(cx.listener(Self::open_create)),
+                                    )
+                                    .child(
+                                        btn_ghost(
+                                            div()
+                                                .id("create-group-empty")
+                                                .child(i18n::t("＋ 创建群聊")),
+                                        )
+                                        .on_click(cx.listener(Self::open_create_group)),
+                                    ),
                             ),
                     ),
             )
     }
 
-    /// 渲染创建机器人 / 创建分组页。
-    /// Renders the create-bot / create-group page.
+    /// 渲染独立创建群聊页。
+    /// Renders the standalone create-group page.
+    fn render_create_group(&self, cx: &mut Context<Self>) -> Div {
+        let back = btn_ghost(div().id("close-create-group").child(i18n::t("← 返回")))
+            .on_click(cx.listener(Self::close_create_group));
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .px(px(24.0))
+            .py(px(12.0))
+            .border_b_1()
+            .border_color(rgb(pal().line_soft))
+            .bg(rgb(pal().paper))
+            .child(back)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(i18n::t("创建群聊")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(pal().muted))
+                            .truncate()
+                            .child(i18n::t(
+                                "独立创建微信群聊，创建后自动进入群聊页；与新建机器人互不共享。",
+                            )),
+                    ),
+            );
+        let feedback = if let Some(err) = &self.create_group_error {
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(pal().danger))
+                .child(err.clone())
+        } else if let Some(notice) = &self.create_group_notice {
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(pal().accent))
+                .child(notice.clone())
+        } else {
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(pal().muted))
+                .child(i18n::t("群聊名称必须唯一；创建群聊即建立一个微信群聊，群内对话写入 ~/.isme/chat/「群聊名称.md」。"))
+        };
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .w_full()
+            .p(px(20.0))
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(pal().line))
+            .bg(rgb(pal().surface))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(i18n::t("群聊名称")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(pal().line))
+                            .bg(rgb(pal().paper))
+                            .child(self.group_name_input.clone()),
+                    )
+                    .child(
+                        btn_primary(div().id("create-group").child(i18n::t("创建群聊")))
+                            .on_click(cx.listener(Self::create_group)),
+                    ),
+            )
+            .child(feedback)
+            .child(hint_para(
+                i18n::t("每个群聊自动创建「我」身份，群聊对话记录到 ~/.isme/chat/<群名>.md，思维沉淀追加到 ~/.isme/memory/<群名>/<群名>.md；创建后可从群成员条「＋」添加机器人，或在新建机器人页选择所属群聊。"),
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(rgb(pal().paper))
+            .child(header)
+            .child(
+                div()
+                    .id("create-group-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(24.0))
+                    .pt(px(24.0))
+                    .pb(px(PAGE_SCROLL_BOTTOM_PAD))
+                    .child(card),
+            )
+    }
+
+    /// 渲染创建机器人页。
+    /// Renders the create-bot page.
     fn render_create(&self, cx: &mut Context<Self>) -> Div {
         let back = btn_ghost(div().id("close-create").child(i18n::t("← 返回")))
             .on_click(cx.listener(Self::close_create));
@@ -9146,11 +14875,13 @@ impl LightAgent {
                             .text_size(px(11.5))
                             .text_color(rgb(pal().muted))
                             .truncate()
-                            .child(i18n::t("可先创建分组（自动生成不连接 CLI 的 Leader），再选择新机器人所属分组与 CLI。")),
+                            .child(i18n::t(
+                                "选择要调用的 CLI 并指定所属群聊；也可稍后在机器人设置中调整群聊。",
+                            )),
                     ),
             );
 
-        // Group creation + target group picker.
+        // Target group chat picker for the new bot (independent from group creation).
         let mut group_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
         {
             let none_active = self.create_group_target.is_none();
@@ -9181,11 +14912,11 @@ impl LightAgent {
                         pal().muted
                     }))
                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        this.user_action("新建机器人：选择不分组");
+                        this.user_action("新建机器人：不加入群聊");
                         this.create_group_target = None;
                         cx.notify();
                     }))
-                    .child(i18n::t("不分组")),
+                    .child(i18n::t("不加入群聊")),
             );
             for group in &self.groups {
                 let group_id = group.id.clone();
@@ -9209,9 +14940,9 @@ impl LightAgent {
                             let choosing =
                                 this.create_group_target.as_deref() != Some(group_id.as_str());
                             this.user_action(if choosing {
-                                trf!("新建机器人：选择分组 {}", group_id)
+                                trf!("新建机器人：选择群聊 {}", group_id)
                             } else {
-                                i18n::t("新建机器人：取消选择分组").to_string()
+                                i18n::t("新建机器人：取消选择群聊").to_string()
                             });
                             if choosing {
                                 this.create_group_target = Some(group_id.clone());
@@ -9224,22 +14955,6 @@ impl LightAgent {
                 );
             }
         }
-        let group_feedback = if let Some(err) = &self.create_group_error {
-            div()
-                .text_size(px(11.0))
-                .text_color(rgb(pal().danger))
-                .child(err.clone())
-        } else if let Some(notice) = &self.create_group_notice {
-            div()
-                .text_size(px(11.0))
-                .text_color(rgb(pal().accent))
-                .child(notice.clone())
-        } else {
-            div()
-                .text_size(px(11.0))
-                .text_color(rgb(pal().muted))
-                .child(i18n::t("分组名称必须唯一；创建分组会自动生成 Leader 机器人，并在 ~/.isme/chat/ 下建立「分组名称.md」。"))
-        };
         let group_card = div()
             .flex()
             .flex_col()
@@ -9254,37 +14969,13 @@ impl LightAgent {
                 div()
                     .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(i18n::t("1 · 创建分组（可选）")),
+                    .child(i18n::t("新机器人所属群聊")),
             )
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(pal().line))
-                            .bg(rgb(pal().paper))
-                            .child(self.group_name_input.clone()),
-                    )
-                    .child(
-                        btn_primary(div().id("create-group").child(i18n::t("创建分组")))
-                            .on_click(cx.listener(Self::create_group)),
-                    ),
-            )
-            .child(group_feedback)
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(11.0))
                     .text_color(rgb(pal().muted))
-                    .child(i18n::t("新机器人所属分组")),
+                    .child(i18n::t("可在独立的「创建群聊」页先建群，再在这里选择；也可稍后在机器人设置中调整群聊。")),
             )
             .child(group_chips);
 
@@ -9427,11 +15118,53 @@ impl LightAgent {
             cards = cards.child(card);
         }
 
+        let default_rounds = self.global.bot_lifecycle_rounds;
+        let lifecycle_card = div()
+            .id("create-lifecycle-notice")
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .w_full()
+            .p(px(16.0))
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(pal().danger_line))
+            .bg(rgb(pal().danger_soft))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(pal().danger))
+                    .child(if default_rounds == 0 {
+                        i18n::t("提示：当前已关闭机器人自动销毁").to_string()
+                    } else {
+                        trf!(
+                            "重要提示：每个机器人执行满 {} 轮任务后自动销毁",
+                            default_rounds
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(rgb(pal().warn_ink))
+                    .child(if default_rounds == 0 {
+                        i18n::t(
+                            "轮数可在“设置 → 全局设置 → 机器人生命周期”中修改（默认 100，填 0 表示不自动销毁），也可以在单个机器人的设置页单独覆盖；开启后销毁前会用 AI 新建或压缩精炼项目 AGENTS.md。",
+                        )
+                    } else {
+                        i18n::t(
+                            "销毁前会用 AI 优化项目 AGENTS.md（不存在则按项目新建，存在则压缩精炼以提升 AI 处理性能），随后自动删除该机器人及其配置、对话与绑定关系；项目文件、思维沉淀与报告会保留。轮数可在全局设置或单个机器人设置中调整，填 0 可关闭自动销毁。",
+                        )
+                    }),
+            );
         let mut body = div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .child(lifecycle_card)
             .child(group_card);
         if let Some(job) = &self.install_job {
             body = body.child(install_job_feedback(job));
@@ -9447,7 +15180,7 @@ impl LightAgent {
                         div()
                             .text_size(px(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(i18n::t("2 · 选择 CLI 创建机器人")),
+                            .child(i18n::t("选择 CLI 创建机器人")),
                     )
                     .child(
                         div()
@@ -9457,7 +15190,7 @@ impl LightAgent {
                             } else {
                                 pal().muted
                             }))
-                            .child(target_label.unwrap_or_else(|| i18n::t("当前：不分组").to_string())),
+                            .child(target_label.unwrap_or_else(|| i18n::t("当前：不加入群聊").to_string())),
                     ),
             )
             .child(cards)
@@ -9479,7 +15212,8 @@ impl LightAgent {
                         .w_full()
                         .max_w(px(860.0))
                         .px(px(24.0))
-                        .py(px(20.0))
+                        .pt(px(20.0))
+                        .pb(px(PAGE_SCROLL_BOTTOM_PAD))
                         .child(body),
                 ),
             );
@@ -9505,7 +15239,7 @@ impl LightAgent {
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        self.user_action(&format!("开始拖动调整面板：{}", target.key()));
+        self.user_action(format!("开始拖动调整面板：{}", target.key()));
         resize_log(&format!(
             "begin {target:?} at ({:.1},{:.1})",
             f32::from(event.position.x),
@@ -9518,12 +15252,10 @@ impl LightAgent {
             ResizeTarget::Sidebar => self.sidebar_w,
             ResizeTarget::Tree => self.tree_w,
             ResizeTarget::ChatSide => self.chat_side_frac,
-            ResizeTarget::Thinking => self.think_frac,
         };
         self.resize_drag = Some(ResizeDrag {
             target,
             start_x: f32::from(event.position.x),
-            start_y: f32::from(event.position.y),
             start_value,
         });
         cx.notify();
@@ -9537,9 +15269,7 @@ impl LightAgent {
         };
         let viewport = window.viewport_size();
         let win_w = f32::from(viewport.width).max(1.0);
-        let win_h = f32::from(viewport.height).max(1.0);
         let dx = f32::from(event.position.x) - drag.start_x;
-        let dy = f32::from(event.position.y) - drag.start_y;
         match drag.target {
             ResizeTarget::Sidebar => {
                 self.sidebar_w = (drag.start_value + dx).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
@@ -9552,11 +15282,6 @@ impl LightAgent {
                 let min_frac = (CHAT_SIDE_MIN_W / win_w).max(CHAT_SIDE_MIN_FRACTION);
                 let max_frac = CHAT_SIDE_MAX_FRACTION.max(min_frac);
                 self.chat_side_frac = (drag.start_value - dx / win_w).clamp(min_frac, max_frac);
-            }
-            ResizeTarget::Thinking => {
-                // The thinking panel sits above the dialog: dragging down makes it taller.
-                self.think_frac =
-                    (drag.start_value + dy / win_h).clamp(THINK_MIN_FRACTION, THINK_MAX_FRACTION);
             }
         }
         cx.notify();
@@ -9641,397 +15366,553 @@ impl LightAgent {
         }
     }
 
-    /// 渲染右侧思考 / 工具历史面板。
-    /// Right-side panel: full reasoning / tool history of the selected bot.
-    fn render_thinking_panel(&self, cx: &mut Context<Self>) -> Div {
-        let think = self
-            .bots
-            .get(self.selected)
-            .and_then(|bot| self.thinking.get(&bot.id));
-        // Every bot's thinking panel has its own scroll handle.
-        let thinking_scroll = self
-            .bots
-            .get(self.selected)
-            .and_then(|bot| self.thinking_scrolls.get(&bot.id))
+    /// 仅把规范消息头 `## YYYY-MM-DD HH:MM:SS · 发言人` 视作新一轮发言。
+    /// 机器人转发内容常含 `## 标题` 等 Markdown 标题，不能据此切分消息。
+    fn is_group_message_header(line: &str) -> bool {
+        let Some(rest) = line.strip_prefix("## ") else {
+            return false;
+        };
+        let Some((time, speaker)) = rest.split_once(" · ") else {
+            return false;
+        };
+        let bytes = time.as_bytes();
+        bytes.len() == 19
+            && bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && bytes[10] == b' '
+            && bytes[13] == b':'
+            && bytes[16] == b':'
+            && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+                .iter()
+                .all(|&idx| bytes[idx].is_ascii_digit())
+            && !speaker.trim().is_empty()
+    }
+
+    /// 把群聊 Markdown 记录解析为（时间、发言人、正文）消息列表。
+    /// Parses the group Markdown transcript into (timestamp, speaker, body) turns.
+    fn parse_group_messages(text: &str) -> Vec<(String, String, String)> {
+        let mut messages = Vec::new();
+        let mut current: Option<(String, String, String)> = None;
+        for line in text.lines() {
+            if Self::is_group_message_header(line) {
+                if let Some(prev) = current.take() {
+                    messages.push(prev);
+                }
+                let header = &line[3..];
+                let (timestamp, speaker) = match header.split_once(" · ") {
+                    Some((time, name)) => (time.to_string(), name.to_string()),
+                    None => (String::new(), header.to_string()),
+                };
+                current = Some((timestamp, speaker, String::new()));
+            } else if line.starts_with("# ") && current.is_none() {
+                // 文件首行的 `# <群名>` 标题，跳过。
+            } else if let Some((_, _, body)) = current.as_mut() {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(line);
+            }
+        }
+        if let Some(prev) = current.take() {
+            messages.push(prev);
+        }
+        messages
+    }
+
+    /// 渲染微信群聊页：成员、消息气泡与群内输入框。
+    /// Renders the WeChat-style group chat: members, message bubbles and composer.
+    fn render_group_chat(&self, cx: &mut Context<Self>) -> Div {
+        let Some(view) = self.group_chat_view.as_ref() else {
+            return div().flex_1().h_full().bg(rgb(pal().paper));
+        };
+        let group_id = view.group_id.clone();
+        let group_key = format!("group:{group_id}");
+        let attachments = self
+            .composer_attachments
+            .get(&group_key)
             .cloned()
             .unwrap_or_default();
-        let running = think.map(|think| think.running).unwrap_or(false);
-        let (dot, status_label) = if running {
-            (pal().amber, i18n::t("实时"))
-        } else if think.is_some() {
-            (pal().accent, i18n::t("已完成"))
-        } else {
-            (pal().faint, i18n::t("空闲"))
-        };
-        let has_entries = think
-            .map(|think| !think.entries.is_empty())
-            .unwrap_or(false);
-        let copied_all = self.thinking_copied.as_deref() == Some("all");
-        let phase = match think {
-            Some(think) if !think.phase.is_empty() => think.phase.clone(),
-            Some(_) => "—".to_string(),
-            None => i18n::t("等待任务…").to_string(),
-        };
-        let mut phase_row = div().flex().items_center().gap(px(6.0)).child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(10.5))
-                .text_color(rgb(pal().faint))
-                .truncate()
-                .child(phase),
-        );
-        if let Some(duration) = think.and_then(|think| think.duration) {
-            phase_row = phase_row.child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(10.0))
-                    .text_color(rgb(pal().faint))
-                    .child(trf!("耗时 {}", format_duration(duration))),
-            );
-        }
-        let mut header_actions = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .flex_shrink_0()
-            .child(div().size(px(6.0)).rounded_full().bg(rgb(dot)))
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(rgb(pal().muted))
-                    .child(status_label),
-            );
-        if has_entries {
-            header_actions =
-                header_actions
-                    .child(
-                        div()
-                            .id("thinking-copy")
-                            .flex_shrink_0()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(rgb(pal().line))
-                            .bg(rgb(pal().surface))
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(pal().muted))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(pal().soft)).text_color(rgb(pal().ink)))
-                            .child(if copied_all {
-                                i18n::t("已复制")
-                            } else {
-                                i18n::t("复制")
-                            })
-                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                this.copy_thinking(cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("thinking-clear")
-                            .flex_shrink_0()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(rgb(pal().line))
-                            .bg(rgb(pal().surface))
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(pal().muted))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(pal().soft)).text_color(rgb(pal().ink)))
-                            .child(i18n::t("清除"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                this.clear_thinking(cx)
-                            })),
-                    );
-        }
+        let has_attachments = !attachments.is_empty();
+        let group_name = view.group_name.clone();
+        let full_path = view
+            .path
+            .as_ref()
+            .map(|path| config::shorten_home(path))
+            .unwrap_or_else(|| format!("~/.isme/chat/{}.md", group_name));
+        let members: Vec<usize> = self
+            .bots
+            .iter()
+            .enumerate()
+            .filter(|(_, bot)| bot.group_id == group_id)
+            .map(|(index, _)| index)
+            .collect();
+        let counts = self
+            .group_status_counts
+            .get(&group_id)
+            .copied()
+            .unwrap_or((0, 0));
+        let task_label = trf!("w {} / r {}", counts.0, counts.1);
         let header = div()
             .flex()
-            .flex_col()
-            .gap(px(5.0))
-            .flex_shrink_0()
-            .px(px(14.0))
-            .pt(px(13.0))
-            .pb(px(10.0))
+            .items_center()
+            .gap(px(10.0))
+            .px(px(20.0))
+            .py(px(12.0))
             .border_b_1()
             .border_color(rgb(pal().line_soft))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(px(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(pal().ink))
-                            .child(i18n::t("思考过程")),
+                            .truncate()
+                            .child(format!("{} · {} 位成员", group_name, members.len())),
                     )
-                    .child(header_actions),
-            )
-            .child(phase_row);
-
-        let placeholder = |title: &'static str, hint: &'static str| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .py(px(8.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(pal().muted))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .line_height(px(16.0))
-                        .text_color(rgb(pal().faint))
-                        .child(hint),
-                )
-        };
-
-        let mut inner = div().flex().flex_col().gap(px(8.0)).w_full();
-        match think {
-            None => {
-                inner = inner.child(placeholder(
-                    i18n::t("还没有运行记录"),
-                    i18n::t("发送任务后，这里会实时显示思考内容、工具调用与当前阶段。"),
-                ));
-            }
-            Some(think) if think.entries.is_empty() && think.running => {
-                inner = inner.child(placeholder(
-                    i18n::t("等待模型输出…"),
-                    i18n::t("已启动，正在等待 CLI 返回思考或工具事件。"),
-                ));
-            }
-            Some(think) if think.entries.is_empty() => {
-                inner = inner.child(placeholder(
-                    i18n::t("没有详细记录"),
-                    i18n::t("本次运行没有返回思考或工具事件，回答见右侧对话区。"),
-                ));
-            }
-            Some(think) => {
-                for (idx, entry) in think.entries.iter().enumerate() {
-                    let copied = self.thinking_copied.as_deref() == Some(idx.to_string().as_str());
-                    match entry.kind {
-                        ThinkKind::Run => {
-                            inner = inner.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .pt(px(2.0))
-                                    .child(div().flex_1().h(px(1.0)).bg(rgb(pal().line_soft)))
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(pal().faint))
-                                            .child(entry.title.clone()),
-                                    )
-                                    .child(div().flex_1().h(px(1.0)).bg(rgb(pal().line_soft))),
-                            );
-                        }
-                        ThinkKind::Thought => {
-                            inner = inner.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
-                                    .pl(px(8.0))
-                                    .border_l_2()
-                                    .border_color(rgb(pal().line))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .child(
-                                                div()
-                                                    .size(px(4.0))
-                                                    .rounded_full()
-                                                    .bg(rgb(pal().faint)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_size(px(10.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(pal().faint))
-                                                    .child(entry.title.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(format!("thinking-entry-copy-{idx}"))
-                                                    .flex_shrink_0()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .text_size(px(9.5))
-                                                    .text_color(rgb(pal().faint))
-                                                    .cursor_pointer()
-                                                    .hover(|style| {
-                                                        style
-                                                            .bg(rgb(pal().soft))
-                                                            .text_color(rgb(pal().ink))
-                                                    })
-                                                    .child(if copied {
-                                                        i18n::t("已复制")
-                                                    } else {
-                                                        i18n::t("复制")
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _: &ClickEvent, _window, cx| {
-                                                            this.copy_thinking_entry(idx, cx)
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .line_height(px(17.0))
-                                            .text_color(rgb(pal().thought_ink))
-                                            .child(entry.text.clone()),
-                                    ),
-                            );
-                        }
-                        ThinkKind::Tool | ThinkKind::Notice | ThinkKind::Error => {
-                            let (dot_color, border) = match entry.kind {
-                                ThinkKind::Error => (pal().danger, pal().danger_line),
-                                _ => match entry.status.unwrap_or(ActivityStatus::Done) {
-                                    ActivityStatus::Running => (pal().amber, pal().warn_line),
-                                    ActivityStatus::Done => (pal().accent, pal().line),
-                                    ActivityStatus::Failed => (pal().danger, pal().danger_line),
-                                },
-                            };
-                            let mut card = div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .px(px(9.0))
-                                .py(px(7.0))
-                                .rounded_lg()
-                                .bg(rgb(pal().surface))
-                                .border_1()
-                                .border_color(rgb(border))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div().size(px(6.0)).rounded_full().bg(rgb(dot_color)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(pal().ink))
-                                                .truncate()
-                                                .child(entry.title.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(format!("thinking-entry-copy-{idx}"))
-                                                .flex_shrink_0()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .text_size(px(9.5))
-                                                .text_color(rgb(pal().faint))
-                                                .cursor_pointer()
-                                                .hover(|style| {
-                                                    style
-                                                        .bg(rgb(pal().soft))
-                                                        .text_color(rgb(pal().ink))
-                                                })
-                                                .child(if copied {
-                                                    i18n::t("已复制")
-                                                } else {
-                                                    i18n::t("复制")
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _: &ClickEvent, _window, cx| {
-                                                        this.copy_thinking_entry(idx, cx)
-                                                    },
-                                                )),
-                                        ),
-                                );
-                            if !entry.text.is_empty() {
-                                card = card.child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .line_height(px(15.0))
-                                        .text_color(rgb(pal().muted))
-                                        .child(entry.text.clone()),
-                                );
-                            }
-                            inner = inner.child(card);
-                        }
-                    }
-                }
-                if !think.running && !think.current_run_has_detail() {
-                    inner = inner.child(
+                    .child(
                         div()
                             .text_size(px(10.5))
-                            .line_height(px(15.0))
+                            .text_color(rgb(pal().muted))
+                            .truncate()
+                            .child(full_path.clone()),
+                    ),
+            )
+            .child(status_pill(
+                if counts.1 > 0 {
+                    StatusTone::Busy
+                } else {
+                    StatusTone::Ready
+                },
+                &task_label,
+            ))
+            .child(
+                btn_subtle(div().id("group-chat-manage").child(i18n::t("查看群聊管理")))
+                    .on_click(cx.listener(Self::open_group_manage)),
+            )
+            .child(
+                btn_subtle(div().id("group-chat-open").child(i18n::t("聊天文件打开")))
+                    .on_click(cx.listener(Self::open_group_chat_externally)),
+            );
+        let member_strip = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(20.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(rgb(pal().line_soft))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(pal().faint))
+                    .child(i18n::t("群成员")),
+            )
+            .child({
+                let mut row = div().flex().items_center().gap(px(6.0)).flex_wrap();
+                if let Some(role) = config::me_role_for_group(&self.me_roles, &group_id) {
+                    row = row.child(
+                        div()
+                            .id("group-me-role")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(if role.webhook_enabled {
+                                pal().accent
+                            } else {
+                                pal().line
+                            }))
+                            .bg(rgb(if role.webhook_enabled {
+                                pal().accent_soft
+                            } else {
+                                pal().surface
+                            }))
+                            .cursor_pointer()
+                            .hover(|style| style.border_color(rgb(pal().accent)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.toggle_me_role_settings(window, cx)
+                            }))
+                            .child(div().size(px(8.0)).rounded_full().bg(rgb(
+                                if role.webhook_enabled || role.inbound_enabled {
+                                    0x22A559
+                                } else {
+                                    0xF0B429
+                                },
+                            )))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal().accent))
+                                    .child(config::clean_me_role_name(&role.name)),
+                            ),
+                    );
+                }
+                for index in members {
+                    let bot = &self.bots[index];
+                    row = row.child(
+                        div()
+                            .id(format!("group-member-{index}"))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(pal().line_soft))
+                            .bg(rgb(pal().surface))
+                            .cursor_pointer()
+                            .hover(|style| style.border_color(rgb(pal().accent)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.open_bot_chat_from_group(index, window, cx)
+                            }))
+                            .child(bot_avatar_tile(bot, 18.0, 9.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(pal().ink))
+                                    .child(bot.name.clone()),
+                            ),
+                    );
+                }
+                row
+            });
+        let mut body = div()
+            .id("group-chat-doc")
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.group_chat_scroll)
+            .px(px(20.0))
+            .py(px(16.0));
+        if let Some(error) = &view.error {
+            body = body.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(pal().danger))
+                    .child(error.clone()),
+            );
+        } else {
+            if view.truncated {
+                body = body.child(
+                    div()
+                        .flex_shrink_0()
+                        .mb(px(10.0))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded_lg()
+                        .bg(rgb(pal().amber_soft))
+                        .text_size(px(10.5))
+                        .text_color(rgb(pal().warn_ink))
+                        .child(i18n::t(
+                            "记录文件较大，仅展示最近部分内容；点击「聊天文件打开」查看完整文件。",
+                        )),
+                );
+            }
+            let messages = &view.messages;
+            if messages.is_empty() {
+                body = body.child(
+                    div().flex_1().flex().items_center().justify_center().child(
+                        div()
+                            .text_size(px(12.0))
                             .text_color(rgb(pal().faint))
                             .child(i18n::t(
-                                "本次运行没有返回思考或工具记录，回答与错误日志见右侧对话区。",
+                                "群里还没有消息，发一条试试；@机器人名 可定向派活。",
                             )),
+                    ),
+                );
+            } else {
+                for (timestamp, speaker, content) in messages {
+                    // 群聊内「我」与用户输入同权同源；旧记录中的「用户」「我的角色」也归一显示为「我」。
+                    // "Me" and the user share one identity; legacy "用户"/"我的角色" entries render as "Me" too.
+                    let mine = speaker == config::ME_ROLE_NAME
+                        || speaker == "用户"
+                        || speaker == "我的角色";
+                    let raw_speaker = speaker.clone();
+                    let speaker = if mine {
+                        i18n::t(config::ME_ROLE_NAME).to_string()
+                    } else {
+                        speaker.clone()
+                    };
+                    let copy_key = format!(
+                        "{group_id}|{timestamp}|{raw_speaker}|{}",
+                        content.chars().count()
+                    );
+                    let copied = self.group_chat_copied.as_deref() == Some(copy_key.as_str());
+                    let copy_text = content.clone();
+                    let copy_cx_key = copy_key.clone();
+                    let mut bubble = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .max_w(px(560.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(if mine {
+                            rgb(pal().accent)
+                        } else {
+                            rgb(pal().line_soft)
+                        })
+                        .bg(if mine {
+                            rgb(pal().accent_soft)
+                        } else {
+                            rgb(pal().surface)
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(px(10.5))
+                                .text_color(rgb(pal().muted))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(if mine {
+                                            pal().accent
+                                        } else {
+                                            pal().ink
+                                        }))
+                                        .child(speaker.clone()),
+                                )
+                                .child(timestamp.clone())
+                                .child(
+                                    div()
+                                        .id(format!("group-copy-{copy_key}"))
+                                        .ml(px(4.0))
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(rgb(pal().line))
+                                        .bg(rgb(pal().surface))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(if copied {
+                                            pal().accent
+                                        } else {
+                                            pal().muted
+                                        }))
+                                        .cursor_pointer()
+                                        .hover(|style| {
+                                            style.bg(rgb(pal().soft)).text_color(rgb(pal().ink))
+                                        })
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _window, cx| {
+                                                this.copy_group_message(
+                                                    copy_cx_key.clone(),
+                                                    copy_text.clone(),
+                                                    cx,
+                                                )
+                                            },
+                                        ))
+                                        .child(if copied {
+                                            i18n::t("已复制")
+                                        } else {
+                                            i18n::t("复制")
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .line_height(px(19.0))
+                                .text_color(rgb(pal().ink))
+                                .child(content.clone()),
+                        );
+                    let _ = &mut bubble;
+                    body = body.child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .when(mine, |this| this.justify_end())
+                            .when(!mine, |this| this.justify_start())
+                            .mb(px(10.0))
+                            .child(bubble),
                     );
                 }
             }
         }
-
-        let body = div()
-            .id("thinking-scroll")
+        let mut body_wrap = div()
+            .relative()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&thinking_scroll)
+            .min_w_0()
+            .child(body);
+        if !self.group_chat_follow {
+            // 用户拖动过滚动条：暂停强制贴底，在聊天框底部显示向下箭头以恢复自动跟随。
+            body_wrap = body_wrap.child(
+                div()
+                    .absolute()
+                    .bottom(px(14.0))
+                    .left_0()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("group-chat-jump-bottom")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(pal().accent))
+                            .bg(rgb(pal().surface))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(pal().accent))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(pal().accent_soft)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.jump_group_chat_to_bottom(cx)
+                            }))
+                            .child("↓")
+                            .child(i18n::t("回到底部")),
+                    ),
+            );
+        }
+        let draft_empty = self.prompt_input.read(cx).text().trim().is_empty();
+        let can_send = !draft_empty || has_attachments;
+        let attach_button = div()
+            .id("group-composer-attach")
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .h(px(44.0))
             .px(px(12.0))
-            .py(px(10.0))
-            .child(inner);
-
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(pal().line))
+            .bg(rgb(pal().surface))
+            .text_size(px(14.0))
+            .text_color(rgb(pal().muted))
+            .cursor_pointer()
+            .hover(|style| {
+                style
+                    .border_color(rgb(pal().accent))
+                    .bg(rgb(pal().soft))
+                    .text_color(rgb(pal().accent))
+            })
+            .child("📎")
+            .on_click(cx.listener(Self::pick_composer_attachments));
+        let mut composer = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(20.0))
+            .py(px(12.0))
+            .border_t_1()
+            .border_color(rgb(pal().line_soft))
+            .bg(rgb(pal().paper))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(pal().faint))
+                    .child(i18n::t(
+                        "Enter 发送到群里 · 空闲机器人竞争接单，执行完毕后在群里回复；@机器人名 可定向派活 · 支持粘贴图片",
+                    )),
+            );
+        if let Some(err) = &self.composer_error {
+            composer = composer.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded_lg()
+                    .bg(rgb(pal().danger_soft))
+                    .border_1()
+                    .border_color(rgb(pal().danger_line))
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(rgb(pal().danger))
+                    .child(err.clone()),
+            );
+        }
+        let notice = attachment_notice_count(self.composer_attachment_notice, attachments.len())
+            .map(|count| trf!("已添加 {} 个附件。", count))
+            .or_else(|| self.composer_notice.clone())
+            .or_else(|| self.lifecycle_notice.clone());
+        if let Some(notice) = &notice {
+            composer = composer.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded_lg()
+                    .bg(rgb(pal().ok_soft))
+                    .border_1()
+                    .border_color(rgb(pal().ok_line))
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(rgb(pal().accent))
+                    .child(notice.clone()),
+            );
+        }
+        if has_attachments {
+            composer = composer.child(self.render_composer_attachments(&attachments, cx));
+        }
+        composer = composer.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(attach_button)
+                .child(div().flex_1().min_w_0().child(self.prompt_input.clone()))
+                .child({
+                    let base = div()
+                        .id("send-prompt")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .h(px(44.0))
+                        .px(px(20.0))
+                        .rounded_xl()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(pal().accent_ink));
+                    if !can_send {
+                        base.bg(rgb(pal().disabled_bg)).child(i18n::t("发送"))
+                    } else {
+                        base.bg(accent_gradient())
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(pal().accent_hover)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.submit_prompt(window, cx)
+                            }))
+                            .child(i18n::t("发送"))
+                    }
+                }),
+        );
         div()
             .flex()
             .flex_col()
-            .w_full()
-            .h(relative(self.think_frac))
-            .flex_shrink_0()
-            .min_h_0()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(rgb(pal().paper))
             .child(header)
-            .child(body)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(rgb(pal().line_soft))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .text_size(px(10.0))
-                    .line_height(px(14.0))
-                    .text_color(rgb(pal().faint))
-                    .child(i18n::t(
-                        "完整保留所有思考与工具记录，直到点击“清除”；支持一键复制。",
-                    )),
-            )
+            .child(member_strip)
+            .child(body_wrap)
+            .child(composer)
     }
 
     /// 渲染聊天主视图（含分栏与分隔条）。
@@ -10056,21 +15937,8 @@ impl LightAgent {
         }
         col = col.child(self.render_project_pane(cx));
 
-        // Leader only records group chat and never runs a CLI: the whole right
-        // column (thinking, transcript, composer and its drag handles) is
-        // hidden, leaving only the record file preview on the left.
-        if bot.provider.is_leader() {
-            return div()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(col);
-        }
-
-        // Right-hand column: thinking on top, dialog + CLI output below,
-        // composer at the bottom; width defaults to one third, draggable.
+        // Right-hand column: dialog + CLI output above, composer at the bottom;
+        // width defaults to one third, draggable.
         let side = div()
             .flex()
             .flex_col()
@@ -10079,8 +15947,6 @@ impl LightAgent {
             .h_full()
             .flex_shrink_0()
             .bg(rgb(pal().sidebar))
-            .child(self.render_thinking_panel(cx))
-            .child(self.resize_handle(ResizeTarget::Thinking, cx))
             .child(self.render_transcript(bot, history, cx))
             .child(self.render_composer(bot, cx));
 
@@ -10099,199 +15965,6 @@ impl LightAgent {
     /// Center project pane: directory tree, change ranking and unified diff.
     fn render_project_pane(&self, cx: &mut Context<Self>) -> Div {
         let ws = &self.workspace;
-        if ws.record_only {
-            let group_name = self
-                .group_for_bot(self.selected)
-                .map(|group| group.name.clone())
-                .unwrap_or_default();
-            let fallback_path = if group_name.is_empty() {
-                "~/.isme/chat/".to_string()
-            } else {
-                format!("~/.isme/chat/{group_name}.md")
-            };
-            let full_path = self
-                .group_chat_view
-                .as_ref()
-                .and_then(|view| view.path.as_ref())
-                .map(|path| config::shorten_home(path))
-                .unwrap_or_else(|| fallback_path.clone());
-            let header = div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .h(px(36.0))
-                .flex_shrink_0()
-                .px(px(14.0))
-                .border_b_1()
-                .border_color(rgb(pal().line_soft))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(pal().ink))
-                        .child(i18n::t("分组记录")),
-                )
-                .child(div().flex_1().min_w_0())
-                .child(
-                    btn_subtle(div().id("group-chat-reload").child(i18n::t("刷新")))
-                        .on_click(cx.listener(Self::reload_group_chat)),
-                )
-                .child(
-                    btn_subtle(div().id("group-chat-open").child(i18n::t("系统打开")))
-                        .on_click(cx.listener(Self::open_group_chat_externally)),
-                );
-            let path_bar = div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .flex_shrink_0()
-                .px(px(14.0))
-                .py(px(6.0))
-                .border_b_1()
-                .border_color(rgb(pal().line_soft))
-                .child(tag_chip(i18n::t("不连接 CLI"), pal().accent))
-                .child(status_pill(StatusTone::Ready, i18n::t("只记对话")))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(10.5))
-                        .text_color(rgb(pal().accent))
-                        .truncate()
-                        .child(full_path.clone()),
-                );
-            let mut body = div().flex().flex_col().flex_1().min_h_0().w_full();
-            match &self.group_chat_view {
-                Some(view) if view.error.is_some() => {
-                    let error = view.error.clone().unwrap_or_default();
-                    body = body.child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .px(px(24.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(18.0))
-                                    .text_color(rgb(pal().danger))
-                                    .text_center()
-                                    .child(error),
-                            ),
-                    );
-                }
-                Some(view) if !view.text.is_empty() => {
-                    if view.truncated {
-                        body = body.child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(14.0))
-                                .py(px(5.0))
-                                .bg(rgb(pal().amber_soft))
-                                .text_size(px(10.5))
-                                .text_color(rgb(pal().warn_ink))
-                                .child(i18n::t("记录文件较大，仅展示最近部分内容；点击「系统打开」查看完整文件。")),
-                        );
-                    }
-                    let mut doc = div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .w_full()
-                        .px(px(18.0))
-                        .py(px(14.0));
-                    for line in view.text.lines() {
-                        if let Some(title) = line.strip_prefix("# ") {
-                            doc = doc.child(
-                                div()
-                                    .text_size(px(17.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(pal().ink))
-                                    .child(title.to_string()),
-                            );
-                        } else if let Some(speaker) = line.strip_prefix("## ") {
-                            doc = doc.child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(pal().accent))
-                                    .child(speaker.to_string()),
-                            );
-                        } else if line.trim().is_empty() {
-                            doc = doc.child(div().h(px(7.0)).flex_shrink_0());
-                        } else {
-                            doc = doc.child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .line_height(px(19.0))
-                                    .text_color(rgb(pal().ink))
-                                    .child(line.to_string()),
-                            );
-                        }
-                    }
-                    body = body.child(
-                        div()
-                            .id("group-chat-doc")
-                            .flex_1()
-                            .min_h_0()
-                            .min_w_0()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.group_chat_scroll)
-                            .child(doc),
-                    );
-                }
-                _ => {
-                    body = body.child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .max_w(px(420.0))
-                                    .px(px(24.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(pal().ink))
-                                            .text_center()
-                                            .child(if group_name.is_empty() {
-                                                i18n::t("Leader 分组记录机器人").to_string()
-                                            } else {
-                                                trf!("分组「{}」还没有记录", group_name)
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .line_height(px(17.0))
-                                            .text_color(rgb(pal().faint))
-                                            .text_center()
-                                            .child(trf!("Leader 不调用任何 CLI。在下方输入消息后，本分组内用户与各机器人的对话会按发言者和时间自动写入 {} 并在这里展示。", full_path)),
-                                    ),
-                            ),
-                    );
-                }
-            }
-            return div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .bg(rgb(pal().paper))
-                .child(header)
-                .child(path_bar)
-                .child(body);
-        }
         if let Some(host) = &ws.remote {
             let header = div()
                 .flex()
@@ -10365,7 +16038,7 @@ impl LightAgent {
                                 .text_color(rgb(pal().faint))
                                 .text_center()
                                 .child(
-                                    i18n::t("远程机器人不扫描本机工作区，因此这里不显示目录树、改动统计与文件内容；右侧仍会完整显示任务输出与思考过程。如需修改远程目录，请到“设置 → 运行环境 → 工作目录”。"),
+                                    i18n::t("远程机器人不扫描本机工作区，因此这里不显示目录树、改动统计与文件内容；右侧仍会完整显示任务输出。如需修改远程目录，请到“设置 → 运行环境 → 工作目录”。"),
                                 ),
                         ),
                 );
@@ -10418,8 +16091,12 @@ impl LightAgent {
                             .workspace_override
                             .as_ref()
                             .is_some_and(|(index, _)| *index == self.selected)
+                            || self
+                                .bots
+                                .get(self.selected)
+                                .is_some_and(|bot| !bot.cwd.trim().is_empty())
                         {
-                            tag_chip(i18n::t("手动工作空间"), pal().accent)
+                            tag_chip(i18n::t("自定义目录"), pal().accent)
                         } else {
                             div()
                         },
@@ -10449,10 +16126,14 @@ impl LightAgent {
             );
         }
 
-        let manual_workspace = self
+        let custom_workspace = self
             .workspace_override
             .as_ref()
-            .is_some_and(|(index, _)| *index == self.selected);
+            .is_some_and(|(index, _)| *index == self.selected)
+            || self
+                .bots
+                .get(self.selected)
+                .is_some_and(|bot| !bot.cwd.trim().is_empty());
 
         // ----- Directory tree column -----
         let mut tree_header = div()
@@ -10464,23 +16145,18 @@ impl LightAgent {
             .pb(px(5.0))
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(pal().faint))
                     .child(i18n::t("目录结构")),
             )
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(rgb(pal().faint))
-                    .child(trf!("{} 项", ws.tree.len())),
-            )
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0())
             .child(
                 div()
                     .id("choose-workspace-dir")
                     .flex_shrink_0()
-                    .px(px(6.0))
+                    .px(px(5.0))
                     .py(px(2.0))
                     .rounded_lg()
                     .border_1()
@@ -10493,8 +16169,38 @@ impl LightAgent {
                     .hover(|style| style.bg(rgb(pal().soft)))
                     .on_click(cx.listener(Self::prompt_workspace_dir))
                     .child(i18n::t("选择目录")),
+            )
+            .child(
+                div()
+                    .id("new-workspace-dir")
+                    .flex_shrink_0()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(if self.workspace_create_open {
+                        rgb(pal().accent)
+                    } else {
+                        rgb(pal().line)
+                    })
+                    .bg(if self.workspace_create_open {
+                        rgb(pal().accent_soft)
+                    } else {
+                        rgb(pal().surface)
+                    })
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if self.workspace_create_open {
+                        rgb(pal().accent)
+                    } else {
+                        rgb(pal().ink)
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(pal().soft)))
+                    .on_click(cx.listener(Self::toggle_workspace_create))
+                    .child(i18n::t("新建空间")),
             );
-        if manual_workspace {
+        if custom_workspace {
             tree_header = tree_header.child(
                 div()
                     .id("restore-workspace-dir")
@@ -10680,9 +16386,8 @@ impl LightAgent {
                     .py(px(4.0))
                     .text_size(px(10.0))
                     .text_color(rgb(pal().amber_ink))
-                    .child(trf!(
-                        "目录超过 {} 层，更深层文件未扫描",
-                        project::MAX_SCAN_DEPTH
+                    .child(i18n::t(
+                        "目录扫描达到条目 / 耗时上限，部分深层文件未显示；可缩小工作目录后刷新。",
                     )),
             );
         }
@@ -10846,7 +16551,7 @@ impl LightAgent {
                                         div()
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
-                                            .text_color(rgb(token.kind.color(pal().light)))
+                                            .text_color(rgb(token.kind.color(current_theme())))
                                             .child(token.text.replace('\t', "  ")),
                                     );
                                 }
@@ -10887,6 +16592,97 @@ impl LightAgent {
             )));
         }
 
+        let workspace_create_bar = if self.workspace_create_open {
+            Some(
+                div()
+                    .id("workspace-create-bar")
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(rgb(pal().line_soft))
+                    .bg(rgb(pal().surface))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal().ink))
+                                    .child(i18n::t("新建工作空间")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(pal().muted))
+                                    .child(i18n::t(
+                                        "只创建空目录，不写入任何文件；创建后自动绑定到当前机器人",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.workspace_parent_input.clone()),
+                            )
+                            .child(
+                                btn_ghost(
+                                    div().id("browse-workspace-parent").child(i18n::t("浏览…")),
+                                )
+                                .on_click(cx.listener(Self::prompt_workspace_parent)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.workspace_name_input.clone()),
+                            )
+                            .child(
+                                btn_primary(
+                                    div()
+                                        .id("create-workspace-confirm")
+                                        .child(i18n::t("创建并切换")),
+                                )
+                                .on_click(cx.listener(Self::confirm_workspace_create)),
+                            )
+                            .child(
+                                btn_ghost(
+                                    div().id("create-workspace-cancel").child(i18n::t("取消")),
+                                )
+                                .on_click(cx.listener(Self::toggle_workspace_create)),
+                            ),
+                    )
+                    .when_some(self.workspace_create_error.clone(), |this, err| {
+                        this.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(pal().danger))
+                                .child(err),
+                        )
+                    }),
+            )
+        } else {
+            None
+        };
+
         let body = div()
             .flex()
             .flex_row()
@@ -10897,15 +16693,18 @@ impl LightAgent {
             .child(self.resize_handle(ResizeTarget::Tree, cx))
             .child(diff_col);
 
-        div()
+        let mut root = div()
             .flex()
             .flex_col()
             .w_full()
             .flex_1()
             .min_h_0()
             .bg(rgb(pal().paper))
-            .child(header)
-            .child(body)
+            .child(header);
+        if let Some(bar) = workspace_create_bar {
+            root = root.child(bar);
+        }
+        root.child(body)
     }
 
     /// 渲染聊天页头部。
@@ -10921,30 +16720,17 @@ impl LightAgent {
             .distill
             .get(self.selected)
             .is_some_and(|slot| slot.is_some());
-        let is_leader = bot.provider.is_leader();
         let settings_index = self.selected;
         let (tone, label) = if running {
             (StatusTone::Busy, i18n::t("运行中"))
         } else if distilling {
             (StatusTone::Busy, i18n::t("精炼中"))
         } else if status.found {
-            (
-                StatusTone::Ready,
-                if is_leader {
-                    i18n::t("只记对话")
-                } else {
-                    i18n::t("已就绪")
-                },
-            )
+            (StatusTone::Ready, i18n::t("已就绪"))
         } else {
             (StatusTone::Error, i18n::t("未安装"))
         };
-        let subtitle = if is_leader {
-            match self.group_for_bot(self.selected) {
-                Some(group) => trf!("分组记录 · 不连接 CLI · ~/.isme/chat/{}.md", group.name),
-                None => i18n::t("分组记录 · 不连接 CLI").to_string(),
-            }
-        } else if status.found {
+        let subtitle = if status.found {
             let shown = status
                 .resolved
                 .as_ref()
@@ -10959,7 +16745,7 @@ impl LightAgent {
         let clear_label = if distilling {
             i18n::t("正在精炼 Skill…")
         } else {
-            i18n::t("清空对话 · 生成 Skill")
+            i18n::t("Skill 凝练")
         };
         let clear = btn_ghost(div().id("clear-history").child(clear_label));
         let clear = if clear_enabled {
@@ -10969,16 +16755,43 @@ impl LightAgent {
         } else {
             clear.opacity(0.45)
         };
-        // Leader has no dialog module any more, so its clear button is hidden too.
         let mut header_actions = div()
             .flex()
             .items_center()
             .gap(px(8.0))
             .flex_shrink_0()
             .child(status_pill(tone, label));
-        if !is_leader {
-            header_actions = header_actions.child(clear);
+        if self.cli_update_available_for(bot.provider, &bot.command) {
+            header_actions = header_actions.child(
+                div()
+                    .id("chat-cli-update-badge")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(pal().amber))
+                    .bg(rgb(pal().amber_soft))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(pal().amber_ink))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.user_action("打开 CLI 更新");
+                        this.enter_studio(StudioTab::CliUpdates, cx);
+                        cx.notify();
+                    }))
+                    .child(i18n::t("可更新")),
+            );
         }
+        header_actions = header_actions.child(
+            btn_ghost(div().id("chat-export").child(i18n::t("导出对话"))).on_click(
+                cx.listener(|this, _: &ClickEvent, _window, cx| this.export_current_chat(cx)),
+            ),
+        );
+        header_actions = header_actions.child(clear);
         div()
             .flex()
             .items_center()
@@ -11007,13 +16820,7 @@ impl LightAgent {
                             .p(px(2.0))
                             .rounded_xl()
                             .cursor_pointer()
-                            .hover(move |style| {
-                                if is_leader {
-                                    style.bg(rgb(LEADER_BG))
-                                } else {
-                                    style.bg(rgb(pal().soft))
-                                }
-                            })
+                            .hover(move |style| style.bg(rgb(pal().soft)))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.open_settings_for(settings_index, window, cx);
                             }))
@@ -11029,19 +16836,11 @@ impl LightAgent {
                                     .size(px(14.0))
                                     .rounded_full()
                                     .border_1()
-                                    .border_color(rgb(if is_leader {
-                                        LEADER_GOLD
-                                    } else {
-                                        pal().line
-                                    }))
-                                    .bg(rgb(if is_leader { LEADER_BG } else { pal().surface }))
+                                    .border_color(rgb(pal().line))
+                                    .bg(rgb(pal().surface))
                                     .text_size(px(8.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if is_leader {
-                                        LEADER_GOLD
-                                    } else {
-                                        pal().muted
-                                    }))
+                                    .text_color(rgb(pal().muted))
                                     .child(i18n::t("设")),
                             ),
                     )
@@ -11349,8 +17148,7 @@ impl LightAgent {
             .get(&bot.id)
             .cloned()
             .unwrap_or_default();
-        let clear_enabled =
-            !self.bot_busy(self.selected) && !history.is_empty() && !bot.provider.is_leader();
+        let clear_enabled = !self.bot_busy(self.selected) && !history.is_empty();
         let mut clear_button = div()
             .id("transcript-clear")
             .flex_shrink_0()
@@ -11519,6 +17317,77 @@ impl LightAgent {
 
     /// 渲染单条消息气泡（含复制与状态详情）。
     /// Renders one message bubble with copy actions and status details.
+    /// 把 Markdown 文本按块渲染为低内存 GPUI 视图。
+    /// Renders Markdown text block-by-block into lightweight GPUI views.
+    fn markdown_render(text: &str) -> Div {
+        use markdown::Block;
+        let mut col = div().flex().flex_col().gap(px(6.0)).w_full();
+        for block in markdown::parse(text) {
+            col = match block {
+                Block::Heading { level, text } => {
+                    let size = match level {
+                        1 => 17.0,
+                        2 => 15.5,
+                        _ => 14.0,
+                    };
+                    col.child(
+                        div()
+                            .text_size(px(size))
+                            .line_height(px(size + 6.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal().ink))
+                            .child(text),
+                    )
+                }
+                Block::Bullet(text) => col.child(
+                    div()
+                        .flex()
+                        .gap(px(7.0))
+                        .w_full()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(rgb(pal().accent))
+                                .child("•"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(rgb(pal().ink))
+                                .child(text),
+                        ),
+                ),
+                Block::Quote(text) => col.child(
+                    div()
+                        .pl(px(10.0))
+                        .border_l_2()
+                        .border_color(rgb(pal().accent))
+                        .text_color(rgb(pal().muted))
+                        .child(text),
+                ),
+                Block::Code(text) => col.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded_lg()
+                        .bg(rgb(pal().soft))
+                        .border_1()
+                        .border_color(rgb(pal().line_soft))
+                        .font_family("Menlo")
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(rgb(pal().ink))
+                        .child(text),
+                ),
+                Block::Rule => col.child(div().h(px(1.0)).w_full().bg(rgb(pal().line_soft))),
+                Block::Paragraph(text) => col.child(div().text_color(rgb(pal().ink)).child(text)),
+            };
+        }
+        col
+    }
+
     fn render_message(
         &self,
         bot: &BotConfig,
@@ -11529,12 +17398,17 @@ impl LightAgent {
         match message.role {
             Role::User => {
                 let copied = self.user_copied == Some((self.selected, index));
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(4.0))
-                    .w_full()
+                let time_label = message.time_label();
+                let mut user_col = div().flex().flex_col().items_end().gap(px(4.0)).w_full();
+                if !time_label.is_empty() {
+                    user_col = user_col.child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(pal().faint))
+                            .child(time_label),
+                    );
+                }
+                user_col
                     .child(
                         div()
                             .max_w(px(620.0))
@@ -11593,6 +17467,8 @@ impl LightAgent {
                     RunStatus::Stopping => i18n::t("正在停止…"),
                     _ => i18n::t("(没有文本输出)"),
                 };
+                let reply_copied = self.assistant_copied == Some((self.selected, index));
+                let log_copied = self.assistant_log_copied == Some((self.selected, index));
                 let mut bubble = div()
                     .flex()
                     .flex_col()
@@ -11616,14 +17492,7 @@ impl LightAgent {
                             .child(placeholder),
                     );
                 } else {
-                    bubble = bubble.child(
-                        div()
-                            .font_family("Menlo")
-                            .text_size(px(13.0))
-                            .line_height(px(20.0))
-                            .text_color(rgb(pal().ink))
-                            .child(message.content.clone()),
-                    );
+                    bubble = bubble.child(Self::markdown_render(&message.content));
                 }
                 if !message.log.is_empty() {
                     bubble = bubble.child(
@@ -11639,10 +17508,47 @@ impl LightAgent {
                             .border_color(rgb(pal().warn_line))
                             .child(
                                 div()
-                                    .font_family("Menlo")
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(pal().amber_ink))
-                                    .child("stderr"),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .font_family("Menlo")
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(pal().amber_ink))
+                                            .child("stderr"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(format!("copy-assistant-log-{index}"))
+                                            .flex_shrink_0()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(rgb(pal().warn_line))
+                                            .bg(rgb(pal().surface))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(if log_copied {
+                                                pal().accent
+                                            } else {
+                                                pal().amber_ink
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(pal().soft)))
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _window, cx| {
+                                                    this.copy_assistant_log(index, cx)
+                                                },
+                                            ))
+                                            .child(if log_copied {
+                                                i18n::t("已复制")
+                                            } else {
+                                                i18n::t("复制")
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
@@ -11701,7 +17607,49 @@ impl LightAgent {
                                             .text_size(px(11.0))
                                             .text_color(rgb(meta_color))
                                             .child(meta_text),
-                                    ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(pal().faint))
+                                            .child(message.time_label()),
+                                    )
+                                    .when(!message.content.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .id(format!("copy-assistant-{index}"))
+                                                .flex_shrink_0()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .border_1()
+                                                .border_color(rgb(pal().line))
+                                                .bg(rgb(pal().surface))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(if reply_copied {
+                                                    pal().accent
+                                                } else {
+                                                    pal().muted
+                                                }))
+                                                .cursor_pointer()
+                                                .hover(|style| {
+                                                    style
+                                                        .bg(rgb(pal().soft))
+                                                        .text_color(rgb(pal().ink))
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _: &ClickEvent, _window, cx| {
+                                                        this.copy_assistant_message(index, cx)
+                                                    },
+                                                ))
+                                                .child(if reply_copied {
+                                                    i18n::t("已复制")
+                                                } else {
+                                                    i18n::t("复制")
+                                                }),
+                                        )
+                                    }),
                             )
                             .child(bubble),
                     )
@@ -11712,9 +17660,10 @@ impl LightAgent {
     /// 渲染输入区（输入框、Skill 勾选与发送 / 停止按钮）。
     /// Renders the composer: text input, skill chips and submit / stop buttons.
     fn render_composer(&self, bot: &BotConfig, cx: &mut Context<Self>) -> Div {
-        let is_leader = bot.provider.is_leader();
         let draft = self.prompt_input.read(cx).text().to_string();
         let draft_empty = draft.trim().is_empty();
+        let attachments = self.composer_attachments_for(&bot.id);
+        let has_attachments = !attachments.is_empty();
         let bot_running = self.bot_running(self.selected);
         let preparing_this = self
             .preparing
@@ -11765,7 +17714,7 @@ impl LightAgent {
                 .on_click(cx.listener(Self::cancel_distill))
                 .child(i18n::t("取消精炼"))
         } else {
-            let can_send = !bot_busy && !draft_empty;
+            let can_send = !bot_busy && (!draft_empty || has_attachments);
             let base = div()
                 .id("send-prompt")
                 .flex()
@@ -11777,7 +17726,7 @@ impl LightAgent {
                 .rounded_xl()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(if pal().light { 0xFFFFFF } else { 0x06241A }));
+                .text_color(rgb(pal().accent_ink));
             if can_send {
                 base.bg(accent_gradient())
                     .shadow(soft_shadow(0.2, 12.0, 4.0))
@@ -11786,19 +17735,11 @@ impl LightAgent {
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.submit_prompt(window, cx)
                     }))
-                    .child(if is_leader {
-                        i18n::t("记录")
-                    } else {
-                        i18n::t("发送")
-                    })
+                    .child(i18n::t("发送"))
             } else {
                 base.bg(rgb(pal().disabled_bg))
                     .text_color(rgb(pal().faint))
-                    .child(if is_leader {
-                        i18n::t("记录")
-                    } else {
-                        i18n::t("发送")
-                    })
+                    .child(i18n::t("发送"))
             }
         };
         let has_enabled_skills = self.skills.iter().any(|skill| skill.enabled);
@@ -11820,19 +17761,7 @@ impl LightAgent {
             .cloned()
             .unwrap_or_default();
         let memory_open = self.memory_open_for(&bot.id);
-        let (hint, hint_color) = if is_leader {
-            let path = self
-                .group_for_bot(self.selected)
-                .map(|group| format!("~/.isme/chat/{}.md", group.name))
-                .unwrap_or_else(|| "~/.isme/chat/".to_string());
-            (
-                trf!(
-                    "Enter 记录 · Leader 不调用 CLI，把输入直接追加到 {}；本分组其他机器人的对话也会汇总到同一文件",
-                    path
-                ),
-                pal().faint,
-            )
-        } else if bot_running {
+        let (hint, hint_color) = if bot_running {
             (
                 i18n::t("任务运行中：输出会实时显示在上方，可点击“停止”终止整个进程组；切换到其他机器人可继续独立对话。").to_string(),
                 pal().muted,
@@ -11936,20 +17865,37 @@ impl LightAgent {
                     .child(err.clone()),
             );
         }
-        if let Some(notice) = &self.composer_notice {
-            center = center.child(
-                div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded_lg()
-                    .bg(rgb(pal().ok_soft))
-                    .border_1()
-                    .border_color(rgb(pal().ok_line))
-                    .text_size(px(12.0))
-                    .line_height(px(18.0))
-                    .text_color(rgb(pal().accent))
-                    .child(notice.clone()),
-            );
+        let notice = attachment_notice_count(self.composer_attachment_notice, attachments.len())
+            .map(|count| trf!("已添加 {} 个附件。", count))
+            .or_else(|| self.composer_notice.clone())
+            .or_else(|| self.lifecycle_notice.clone());
+        if let Some(notice) = &notice {
+            let mut notice_row = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded_lg()
+                .bg(rgb(pal().ok_soft))
+                .border_1()
+                .border_color(rgb(pal().ok_line))
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(rgb(pal().accent))
+                .child(div().flex_1().min_w_0().child(notice.clone()));
+            if self.last_export_path.is_some() {
+                notice_row = notice_row.child(
+                    btn_ghost(div().id("chat-export-open-path").child(i18n::t("打开路径")))
+                        .py(px(2.0))
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.open_export_path(cx);
+                        })),
+                );
+            }
+            center = center.child(notice_row);
         }
         let mut skill_picker = div()
             .flex()
@@ -12238,19 +18184,44 @@ impl LightAgent {
             }
             memory_panel = Some(panel);
         }
-        if !is_leader {
-            center = center.child(skill_picker).child(memory_row);
-            if let Some(panel) = memory_panel {
-                center = center.child(panel);
-            }
+        center = center.child(skill_picker).child(memory_row);
+        if let Some(panel) = memory_panel {
+            center = center.child(panel);
+        }
+        let attach_button = div()
+            .id("composer-attach")
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .h(px(44.0))
+            .px(px(12.0))
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(pal().line))
+            .bg(rgb(pal().surface))
+            .text_size(px(14.0))
+            .text_color(rgb(pal().muted))
+            .cursor_pointer()
+            .hover(|style| {
+                style
+                    .border_color(rgb(pal().accent))
+                    .bg(rgb(pal().soft))
+                    .text_color(rgb(pal().accent))
+            })
+            .child("📎")
+            .on_click(cx.listener(Self::pick_composer_attachments));
+        if has_attachments {
+            center = center.child(self.render_composer_attachments(&attachments, cx));
         }
         center = center
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .w_full()
+                    .child(attach_button)
                     .child(div().flex_1().min_w_0().child(self.prompt_input.clone()))
                     .child(action),
             )
@@ -12271,24 +18242,84 @@ impl LightAgent {
             .child(div().w_full().flex().justify_center().child(center))
     }
 
-    // ---------- Skills view ----------
+    // ---------- 工作台合并窗口 ----------
 
-    /// 渲染 Skill 管理页。
-    /// Renders the skill manager page.
-    fn render_skills(&self, cx: &mut Context<Self>) -> Div {
-        let enabled_count = self.skills.iter().filter(|skill| skill.enabled).count();
-        let back = btn_ghost(div().id("close-skills").child(i18n::t("← 返回对话")))
-            .on_click(cx.listener(Self::close_skills));
-        let header = div()
+    /// 合并窗口当前标签的简短摘要（用于头部）。
+    /// Short summary of the active studio tab (header).
+    fn studio_summary(&self) -> String {
+        match self.studio_tab {
+            StudioTab::Skills => {
+                if self.any_distilling() {
+                    return i18n::t("正在精炼对话…").to_string();
+                }
+                let enabled = self.skills.iter().filter(|skill| skill.enabled).count();
+                if self.skills.is_empty() {
+                    i18n::t("暂无 Skill").to_string()
+                } else {
+                    trf!("{} 个 Skill · {} 启用", self.skills.len(), enabled)
+                }
+            }
+            StudioTab::Boss => trf!("展示自我 · {} 份报告", self.boss_reports.len()),
+            StudioTab::Tasks => {
+                let counts = tasks::counts(&self.tasks);
+                trf!("排队 {} · 运行中 {}", counts.queued, counts.running)
+            }
+            StudioTab::CliUpdates => {
+                if self.cli_update_checking {
+                    i18n::t("正在检查 CLI 版本…").to_string()
+                } else {
+                    let available = self.cli_update_available_count();
+                    if available > 0 {
+                        trf!("{} 个 CLI 可更新", available)
+                    } else {
+                        i18n::t("启动自动检查已配置 CLI 的版本").to_string()
+                    }
+                }
+            }
+            StudioTab::Memory => trf!(
+                "思维沉淀 · {} 个条目",
+                self.memory_entries
+                    .iter()
+                    .filter(|entry| !entry.is_dir)
+                    .count()
+            ),
+        }
+    }
+
+    /// 渲染合并工作台：统一头部（返回对话 + 五标签）与当前标签内容。
+    /// Renders the combined studio window: unified header (back to chat + five tabs) and active tab body.
+    fn render_studio(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let summary = self.studio_summary();
+        let tab_button = |tab: StudioTab| {
+            let active = self.studio_tab == tab;
+            btn_ghost(div().id(tab.id()).child(tab.label()).on_click(cx.listener(
+                move |this, _: &ClickEvent, _window, cx| {
+                    this.toggle_studio_tab(tab, cx);
+                },
+            )))
+            .bg(rgb(if active {
+                pal().accent_soft
+            } else {
+                pal().surface
+            }))
+            .text_color(rgb(if active { pal().accent } else { pal().muted }))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+        };
+
+        let mut top_row = div()
             .flex()
             .items_center()
             .gap(px(12.0))
             .px(px(24.0))
-            .py(px(12.0))
-            .border_b_1()
-            .border_color(rgb(pal().line_soft))
-            .bg(rgb(pal().paper))
-            .child(back)
+            .pt(px(10.0))
+            .child(
+                btn_ghost(div().id("studio-retract").child(i18n::t("← 返回对话")))
+                    .on_click(cx.listener(Self::return_to_chat)),
+            )
             .child(
                 div()
                     .flex()
@@ -12300,21 +18331,1416 @@ impl LightAgent {
                         div()
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(i18n::t("凝练精华管理")),
+                            .child(i18n::t("工作台")),
                     )
                     .child(
                         div()
                             .text_size(px(11.5))
                             .text_color(rgb(pal().muted))
                             .truncate()
-                            .child(trf!("共 {} 个 Skill · {} 个已启用；聊天页“清空对话 · 生成 Skill”可精炼对话，也可导入外部 *.md 文件。", self.skills.len(), enabled_count)),
+                            .child(summary),
+                    ),
+            );
+        match self.studio_tab {
+            StudioTab::Skills => {
+                top_row = top_row.child(
+                    btn_ghost(div().id("import-skills").child(i18n::t("导入凝练精华")))
+                        .on_click(cx.listener(Self::prompt_import_skills)),
+                );
+            }
+            StudioTab::Memory => {
+                top_row = top_row.child(
+                    btn_ghost(div().id("refresh-memory").child(i18n::t("刷新")))
+                        .on_click(cx.listener(Self::refresh_memory)),
+                );
+            }
+            _ => {}
+        }
+        let tabs_row = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.0))
+            .px(px(24.0))
+            .py(px(10.0))
+            .child(tab_button(StudioTab::Skills))
+            .child(tab_button(StudioTab::Boss))
+            .child(tab_button(StudioTab::Tasks))
+            .child(tab_button(StudioTab::CliUpdates))
+            .child(tab_button(StudioTab::Memory));
+        let header = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(rgb(pal().line_soft))
+            .bg(rgb(pal().paper))
+            .child(top_row)
+            .child(tabs_row);
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .bg(rgb(pal().paper))
+            .child(header)
+            .child(match self.studio_tab {
+                StudioTab::Skills => self.render_skills(cx).into_any_element(),
+                StudioTab::Boss => self.render_boss(window, cx).into_any_element(),
+                StudioTab::Tasks => self.render_tasks(cx).into_any_element(),
+                StudioTab::CliUpdates => self.render_cli_updates(cx).into_any_element(),
+                StudioTab::Memory => self.render_memory(cx).into_any_element(),
+            })
+    }
+
+    /// 渲染 CLI token 消耗小弹窗：最近 30 天每日方块与当日明细。
+    /// Renders the CLI token usage pop-up: daily squares for the last 30 days and day details.
+    fn render_usage_popover(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let scope = self.usage_popover.as_ref()?;
+        let cells = &self.usage_popover_cells;
+        let total = cells
+            .iter()
+            .fold(0u64, |sum, cell| sum.saturating_add(cell.total));
+        let selected = self
+            .usage_selected_day
+            .as_deref()
+            .and_then(|date| cells.iter().find(|cell| cell.date == date))
+            .or_else(|| cells.last());
+
+        let mut scope_row = div().flex().items_center().gap(px(6.0)).flex_wrap();
+        let scope_button = |id: String, label: String, target: UsageScope, active: bool| {
+            div()
+                .id(id)
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(if active {
+                    pal().accent
+                } else {
+                    pal().line_soft
+                }))
+                .bg(rgb(if active {
+                    pal().accent_soft
+                } else {
+                    pal().surface
+                }))
+                .text_size(px(10.5))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(rgb(if active { pal().accent } else { pal().muted }))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(pal().soft)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.switch_usage_scope(target.clone(), cx);
+                }))
+                .child(label)
+        };
+        scope_row = scope_row.child(scope_button(
+            "usage-scope-all".to_string(),
+            i18n::t("全部合计").to_string(),
+            UsageScope::All,
+            matches!(scope, UsageScope::All),
+        ));
+        for bot in &self.bots {
+            let active = matches!(scope, UsageScope::Bot(id) if id == &bot.id);
+            scope_row = scope_row.child(scope_button(
+                format!("usage-scope-{}", bot.id),
+                bot.name.clone(),
+                UsageScope::Bot(bot.id.clone()),
+                active,
+            ));
+        }
+
+        let mut grid = div().flex().flex_col().gap(px(6.0));
+        for line in cells.chunks(7) {
+            let mut row = div().flex().gap(px(6.0));
+            for cell in line {
+                let date = cell.date.clone();
+                let is_selected = selected.is_some_and(|item| item.date == cell.date);
+                let day_num = cell.date.rsplit('-').next().unwrap_or("");
+                let ink = match cell.level {
+                    0 => pal().muted,
+                    4 => 0xFFFFFF,
+                    _ => 0x141A17,
+                };
+                row = row.child(
+                    div()
+                        .id(format!("usage-day-{}", cell.date))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(if is_selected {
+                            pal().accent
+                        } else {
+                            pal().line
+                        }))
+                        .bg(rgb(usage_level_color(cell.level)))
+                        .text_size(px(9.0))
+                        .font_weight(if is_selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(rgb(ink))
+                        .cursor_pointer()
+                        .hover(|style| style.border_color(rgb(pal().accent)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.select_usage_day(date.clone(), cx);
+                        }))
+                        .child(day_num.to_string()),
+                );
+            }
+            grid = grid.child(row);
+        }
+
+        let mut legend = div().flex().items_center().gap(px(4.0));
+        for level in 0..=4 {
+            legend = legend.child(
+                div()
+                    .size(px(10.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(pal().line))
+                    .bg(rgb(usage_level_color(level))),
+            );
+        }
+        legend = legend.child(
+            div()
+                .ml(px(4.0))
+                .text_size(px(10.0))
+                .text_color(rgb(pal().faint))
+                .child(i18n::t("少 → 多")),
+        );
+
+        let mut detail = div().flex().flex_col().gap(px(4.0));
+        match selected {
+            Some(cell) if cell.total > 0 => {
+                let mut head = div().flex().items_center().gap(px(6.0)).child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(pal().ink))
+                        .child(trf!(
+                            "{} · {} tokens",
+                            cell.date,
+                            format_token_count(cell.total)
+                        )),
+                );
+                if cell.estimated {
+                    head = head.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded_lg()
+                            .bg(rgb(pal().soft))
+                            .text_size(px(9.5))
+                            .text_color(rgb(pal().muted))
+                            .child(i18n::t("估算")),
+                    );
+                }
+                detail = detail.child(head);
+                for (name, provider, tokens) in &cell.bots {
+                    detail = detail.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(pal().muted))
+                            .child(trf!(
+                                "{} · {} · {} tokens",
+                                name,
+                                provider,
+                                format_token_count(*tokens)
+                            )),
+                    );
+                }
+                if cell.internal_total > 0 {
+                    detail = detail.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(pal().accent))
+                            .child(trf!(
+                                "其中内部任务 {} tokens",
+                                format_token_count(cell.internal_total)
+                            )),
+                    );
+                }
+                if self.global.input_price_per_million > 0.0
+                    || self.global.output_price_per_million > 0.0
+                {
+                    let day_cost = self
+                        .usage
+                        .days
+                        .get(&cell.date)
+                        .map(|day| {
+                            let input = day.bots.values().fold(0u64, |sum, entry| {
+                                sum.saturating_add(entry.input_with_internal())
+                            });
+                            let output = day.bots.values().fold(0u64, |sum, entry| {
+                                sum.saturating_add(entry.output_with_internal())
+                            });
+                            (input as f64 * self.global.input_price_per_million
+                                + output as f64 * self.global.output_price_per_million)
+                                / 1_000_000.0
+                        })
+                        .unwrap_or(0.0);
+                    detail = detail.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(pal().muted))
+                            .child(trf!("估算费用 {}", format!("¥{day_cost:.2}"))),
+                    );
+                }
+            }
+            Some(cell) => {
+                detail = detail.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(pal().muted))
+                        .child(trf!("{} · 当日无消耗", cell.date)),
+                );
+            }
+            None => {
+                detail = detail.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(pal().muted))
+                        .child(i18n::t("暂无数据")),
+                );
+            }
+        }
+
+        let card = div()
+            .id("usage-popover")
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .w(px(460.0))
+            .max_h(px(620.0))
+            .overflow_y_scroll()
+            .p(px(20.0))
+            .rounded_2xl()
+            .border_1()
+            .border_color(rgb(pal().line))
+            .bg(rgb(pal().paper))
+            .shadow(soft_shadow(0.28, 24.0, 6.0))
+            .on_click(cx.listener(|_: &mut Self, _: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(i18n::t("CLI Token 消耗")),
+                    )
+                    .child(
+                        btn_ghost(div().id("usage-close").child("×"))
+                            .on_click(cx.listener(Self::close_usage_popover)),
+                    ),
+            )
+            .child(scope_row)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.0))
+                    .text_color(rgb(pal().muted))
+                    .child(trf!(
+                        "近 {} 天共 {} tokens",
+                        usage::POPUP_DAYS,
+                        format_token_count(total)
+                    ))
+                    .child(legend),
+            )
+            .child(grid)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(10.0))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(pal().line_soft))
+                    .bg(rgb(pal().surface))
+                    .child(detail),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .line_height(px(14.0))
+                    .text_color(rgb(pal().faint))
+                    .child(i18n::t(
+                        "优先记录 CLI 报告的真实用量，缺失时按文本长度估算；数据保存在 usage.json。",
+                    )),
+            );
+
+        Some(
+            div()
+                .id("usage-popover-overlay")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x0F172A66))
+                .on_click(cx.listener(Self::close_usage_popover))
+                .child(card),
+        )
+    }
+
+    /// 打开多行提示词编辑弹窗。
+    /// Opens the multi-line prompt editor overlay.
+    fn open_multiline_editor(
+        &mut self,
+        target: MultilineTarget,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_action("打开多行提示词编辑");
+        self.search_open = false;
+        self.usage_popover = None;
+        let editor = cx.new(|cx| multiline::MultiLineEditor::new(cx, initial));
+        let handle = editor.read(cx).focus_handle();
+        self.multiline_editor = Some(editor);
+        self.multiline_target = Some(target);
+        defer_focus(handle, window, cx);
+        cx.notify();
+    }
+
+    /// 关闭多行提示词编辑弹窗。
+    /// Closes the multi-line prompt editor overlay.
+    fn close_multiline_editor(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.multiline_editor = None;
+        self.multiline_target = None;
+        let handle = self.prompt_input.read(cx).focus_handle();
+        defer_focus(handle, window, cx);
+        cx.notify();
+    }
+
+    /// 把多行编辑结果写回目标字段（仍需点击所在页面的「保存」生效）。
+    /// Writes the multi-line editor result back to the target field.
+    fn commit_multiline_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.multiline_editor.clone() else {
+            return;
+        };
+        let text = editor.read(cx).text();
+        match self.multiline_target {
+            Some(MultilineTarget::BotSystemPrompt) => {
+                self.draft.system_prompt = text.clone();
+                self.fields
+                    .system_prompt
+                    .update(cx, |input, cx| input.set_text(&text, window, cx));
+            }
+            Some(MultilineTarget::GlobalMergeLossless) => {
+                self.global_fields
+                    .merge_lossless_prompt
+                    .update(cx, |input, cx| input.set_text(&text, window, cx));
+            }
+            Some(MultilineTarget::GlobalMergeCompact) => {
+                self.global_fields
+                    .merge_compact_prompt
+                    .update(cx, |input, cx| input.set_text(&text, window, cx));
+            }
+            Some(MultilineTarget::SchedulePrompt) => {
+                self.schedule_prompt_input
+                    .update(cx, |input, cx| input.set_text(&text, window, cx));
+            }
+            None => {}
+        }
+        self.multiline_editor = None;
+        self.multiline_target = None;
+        self.composer_notice =
+            Some(i18n::t("已填入多行文本，点击所在页面的「保存」后生效。").to_string());
+        cx.notify();
+    }
+
+    /// 带「多行编辑」入口的表单字段块。
+    /// Renders a form field with a multi-line editor trigger.
+    fn field_block_multiline(
+        &self,
+        label: &'static str,
+        input: Entity<TextInput>,
+        hint: impl Into<SharedString>,
+        target: MultilineTarget,
+        button_id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let hint: SharedString = hint.into();
+        let input_for_click = input.clone();
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(label),
+            )
+            .child(
+                btn_subtle(div().id(button_id).child(i18n::t("多行编辑"))).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        let initial = input_for_click.read(cx).text().to_string();
+                        this.open_multiline_editor(target, &initial, window, cx);
+                    },
+                )),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .w_full()
+            .min_w_0()
+            .child(header)
+            .child(input)
+            .when(!hint.is_empty(), |element| {
+                element.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.0))
+                        .text_color(rgb(pal().muted))
+                        .child(hint),
+                )
+            })
+    }
+
+    /// 渲染多行提示词编辑浮层。
+    /// Renders the multi-line prompt editor overlay.
+    fn render_multiline_overlay(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let editor = self.multiline_editor.clone()?;
+        let card = div()
+            .id("multiline-overlay-card")
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .w(px(640.0))
+            .p(px(20.0))
+            .rounded_2xl()
+            .border_1()
+            .border_color(rgb(pal().line))
+            .bg(rgb(pal().paper))
+            .shadow(soft_shadow(0.28, 24.0, 6.0))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter" && event.keystroke.modifiers.platform {
+                    this.commit_multiline_editor(window, cx);
+                }
+            }))
+            .on_click(cx.listener(|_: &mut Self, _: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(i18n::t("多行编辑")),
+                    )
+                    .child(
+                        btn_ghost(div().id("multiline-close").child("×"))
+                            .on_click(cx.listener(Self::close_multiline_editor)),
+                    ),
+            )
+            .child(hint_para(i18n::t(
+                "Enter 换行，Cmd+Enter 或点「完成」写入表单；粘贴多行文本可直接保留换行。",
+            )))
+            .child(editor)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        btn_subtle(div().id("multiline-cancel").child(i18n::t("取消")))
+                            .on_click(cx.listener(Self::close_multiline_editor)),
+                    )
+                    .child(
+                        btn_primary(div().id("multiline-commit").child(i18n::t("完成"))).on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.commit_multiline_editor(window, cx)
+                            }),
+                        ),
+                    ),
+            );
+        Some(
+            div()
+                .id("multiline-overlay")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x0F172A66))
+                .on_click(cx.listener(Self::close_multiline_editor))
+                .child(card),
+        )
+    }
+
+    /// 渲染群聊管理弹窗：绑定机器人列表与思维沉淀读取规则。
+    /// Renders the group management modal (bound bots and memory read rules).
+    fn render_group_manage_modal(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !self.group_manage_open {
+            return None;
+        }
+        let view = self.group_chat_view.as_ref()?;
+        let group = self
+            .groups
+            .iter()
+            .find(|group| group.id == view.group_id)?
+            .clone();
+        let group_id = group.id.clone();
+        let group_name = group.name.clone();
+        let members: Vec<usize> = self
+            .bots
+            .iter()
+            .enumerate()
+            .filter(|(_, bot)| bot.group_id == group_id)
+            .map(|(index, _)| index)
+            .collect();
+        let member_count = members.len();
+        let mut rows = div().flex().flex_col().gap(px(6.0)).w_full();
+        if members.is_empty() {
+            rows = rows.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(pal().faint))
+                    .child(i18n::t("群聊暂未绑定机器人")),
+            );
+        } else {
+            for index in members {
+                let bot = &self.bots[index];
+                let bot_id = bot.id.clone();
+                let remove_id = bot_id.clone();
+                let busy = self.bot_busy(index);
+                let state_label = if busy {
+                    i18n::t("执行中")
+                } else {
+                    i18n::t("就绪")
+                };
+                let read = self.memory_reads.state(&group_id, &bot_id);
+                let (rounds, last) = read
+                    .map(|state| (state.rounds, state.last_read_at))
+                    .unwrap_or((0, 0));
+                let last_label = if last == 0 {
+                    i18n::t("尚未读取").to_string()
+                } else {
+                    trf!("上次读取 {}", config::format_local_time(last))
+                };
+                rows = rows.child(
+                    div()
+                        .id(format!("group-manage-bot-{bot_id}"))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(pal().line_soft))
+                        .bg(rgb(pal().surface))
+                        .child(bot_avatar_tile(bot, 28.0, 12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(pal().ink))
+                                                .truncate()
+                                                .child(bot.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(pal().muted))
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    bot.provider.label(),
+                                                    state_label
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(pal().muted))
+                                        .child(trf!(
+                                            "本群累计 {} / {} 轮",
+                                            rounds,
+                                            group.memory_rounds
+                                        ))
+                                        .child(last_label),
+                                ),
+                        )
+                        .child(
+                            btn_subtle(
+                                div()
+                                    .id(format!("group-manage-bot-settings-{bot_id}"))
+                                    .child(i18n::t("设置")),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    this.manage_open_bot_settings(index, window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            btn_subtle(
+                                div()
+                                    .id(format!("group-manage-bot-remove-{bot_id}"))
+                                    .child(i18n::t("移出群聊")),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    this.unbind_bot_from_group(remove_id.clone(), window, cx);
+                                },
+                            )),
+                        ),
+                );
+            }
+        }
+        let add_group_id = group_id.clone();
+        let card = div()
+            .id("group-manage-card")
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .w(px(600.0))
+            .max_h(px(720.0))
+            .overflow_y_scroll()
+            .p(px(20.0))
+            .rounded_2xl()
+            .border_1()
+            .border_color(rgb(pal().line))
+            .bg(rgb(pal().paper))
+            .shadow(soft_shadow(0.28, 24.0, 6.0))
+            .on_click(cx.listener(|_: &mut Self, _: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(trf!("群聊管理 · {}", group_name)),
+                    )
+                    .child(
+                        btn_ghost(div().id("group-manage-close").child("×"))
+                            .on_click(cx.listener(Self::close_group_manage)),
+                    ),
+            )
+            .child(hint_para(i18n::t(
+                "群聊机器人已移入聊天内展示；这里可查看绑定了哪些机器人，并调整思维沉淀读取周期。",
+            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal().ink))
+                            .child(trf!("绑定机器人（{}）", member_count)),
+                    )
+                    .child(rows)
+                    .child(
+                        btn_subtle(
+                            div()
+                                .id("group-manage-add-bot")
+                                .child(i18n::t("＋ 新建并绑定机器人")),
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.group_manage_open = false;
+                            this.open_create_for_group(&add_group_id, window, cx);
+                        })),
                     ),
             )
             .child(
-                btn_ghost(div().id("import-skills").child(i18n::t("导入凝练精华")))
-                    .on_click(cx.listener(Self::prompt_import_skills)),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal().ink))
+                            .child(i18n::t("思维沉淀读取规则")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(pal().muted))
+                                            .child(i18n::t("轮次（默认 15）")),
+                                    )
+                                    .child(self.group_memory_rounds_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(pal().muted))
+                                            .child(i18n::t("时间（秒，默认 3600 = 1 小时）")),
+                                    )
+                                    .child(self.group_memory_secs_input.clone()),
+                            ),
+                    )
+                    .child(hint_para(i18n::t(
+                        "群聊内每个机器人独立计数：累计满设定轮次，或距上次读取达到设定秒数时，在下次派发任务时读取一次 ~/.isme/memory/<群名>/<群名>.md；读取后该机器人本群计数归零并重新统计。",
+                    )))
+                    .child(
+                        btn_primary(
+                            div()
+                                .id("group-manage-save")
+                                .child(i18n::t("保存群聊设置")),
+                        )
+                        .on_click(cx.listener(Self::save_group_manage)),
+                    ),
+            )
+            .when_some(self.group_manage_error.clone(), |this, err| {
+                this.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(pal().danger))
+                        .child(err),
+                )
+            })
+            .when_some(self.group_manage_notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(pal().accent))
+                        .child(notice),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        btn_subtle(div().id("group-manage-cancel").child(i18n::t("关闭")))
+                            .on_click(cx.listener(Self::close_group_manage)),
+                    ),
             );
+        Some(
+            div()
+                .id("group-manage-overlay")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x0F172A66))
+                .on_click(cx.listener(Self::close_group_manage))
+                .child(card),
+        )
+    }
 
+    /// 渲染「我」身份设置弹窗（名称与 Webhook）。
+    /// Renders the "Me" identity settings modal (name and webhook).
+    fn render_me_role_modal(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !self.me_role_settings_open {
+            return None;
+        }
+        let role_name = self
+            .group_chat_view
+            .as_ref()
+            .and_then(|view| config::me_role_for_group(&self.me_roles, &view.group_id))
+            .map(|role| config::clean_me_role_name(&role.name))
+            .unwrap_or_else(|| i18n::t(config::ME_ROLE_NAME).to_string());
+        let enabled = self
+            .group_chat_view
+            .as_ref()
+            .and_then(|view| config::me_role_for_group(&self.me_roles, &view.group_id))
+            .is_some_and(|role| role.webhook_enabled);
+        let inbound_enabled = self
+            .group_chat_view
+            .as_ref()
+            .and_then(|view| config::me_role_for_group(&self.me_roles, &view.group_id))
+            .is_some_and(|role| role.inbound_enabled);
+        let inbound_url = self
+            .group_chat_view
+            .as_ref()
+            .and_then(|view| config::me_role_for_group(&self.me_roles, &view.group_id))
+            .map(|role| config::me_inbound_url(webhook::inbound_port(), role))
+            .unwrap_or_default();
+        let role_id = self
+            .group_chat_view
+            .as_ref()
+            .and_then(|view| config::me_role_for_group(&self.me_roles, &view.group_id))
+            .map(|role| role.id.clone())
+            .unwrap_or_default();
+        let pending = if role_id.is_empty() {
+            Vec::new()
+        } else {
+            group_task::pending_for_role(&self.me_queues, &role_id)
+        };
+        let mut queue_rows = div().flex().flex_col().gap(px(4.0)).w_full();
+        if pending.is_empty() {
+            queue_rows = queue_rows.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(pal().faint))
+                    .child(i18n::t("队列中暂无未执行的消息")),
+            );
+        } else {
+            for item in pending.iter().take(group_task::ME_QUEUE_DISPLAY_LIMIT) {
+                let item_id = item.id.clone();
+                let armed = self.me_queue_delete_armed.as_deref() == Some(item.id.as_str());
+                let preview =
+                    group_task::short_summary(&item.message, group_task::ME_QUEUE_PREVIEW_CHARS);
+                let state = if item.linked_group_task_id.is_empty() {
+                    i18n::t("待派发")
+                } else {
+                    i18n::t("已派发待接单")
+                };
+                queue_rows = queue_rows.child(
+                    div()
+                        .id(format!("me-queue-item-{}", item.id))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(pal().line_soft))
+                        .bg(rgb(pal().surface))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(pal().ink))
+                                        .truncate()
+                                        .child(preview),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(pal().muted))
+                                        .child(tasks::format_time(item.created_at))
+                                        .child(state)
+                                        .when(!item.target_bot_name.is_empty(), |this| {
+                                            this.child(format!("@{}", item.target_bot_name))
+                                        }),
+                                ),
+                        )
+                        .child(
+                            btn_subtle(div().id(format!("me-queue-delete-{}", item.id)).child(
+                                if armed {
+                                    i18n::t("确认删除")
+                                } else {
+                                    i18n::t("删除")
+                                },
+                            ))
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, _window, cx| {
+                                    this.arm_delete_me_queue_item(item_id.clone(), cx);
+                                },
+                            )),
+                        ),
+                );
+            }
+            if pending.len() > group_task::ME_QUEUE_DISPLAY_LIMIT {
+                queue_rows = queue_rows.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(pal().faint))
+                        .child(trf!(
+                            "仅显示前 {} 条，共 {} 条未执行消息",
+                            group_task::ME_QUEUE_DISPLAY_LIMIT,
+                            pending.len()
+                        )),
+                );
+            }
+        }
+        let card = div()
+            .id("me-role-modal-card")
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .w(px(560.0))
+            .max_h(px(700.0))
+            .overflow_y_scroll()
+            .p(px(20.0))
+            .rounded_2xl()
+            .border_1()
+            .border_color(rgb(pal().line))
+            .bg(rgb(pal().paper))
+            .shadow(soft_shadow(0.28, 24.0, 6.0))
+            .on_click(cx.listener(|_: &mut Self, _: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(trf!("设置「{}」", role_name)),
+                    )
+                    .child(
+                        btn_ghost(div().id("me-role-close").child("×"))
+                            .on_click(cx.listener(Self::close_me_role_settings)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(pal().ink))
+                            .child(i18n::t("名称")),
+                    )
+                    .child(self.me_name_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(pal().ink))
+                            .child(i18n::t("Webhook 地址")),
+                    )
+                    .child(self.me_webhook_url_input.clone())
+                    .child(
+                        div()
+                            .id("me-webhook-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(if enabled {
+                                pal().accent
+                            } else {
+                                pal().line
+                            }))
+                            .bg(rgb(if enabled {
+                                pal().ok_soft
+                            } else {
+                                pal().surface
+                            }))
+                            .cursor_pointer()
+                            .hover(|style| style.border_color(rgb(pal().accent)))
+                            .on_click(cx.listener(Self::toggle_me_webhook))
+                            .child(toggle_visual(enabled))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(if enabled {
+                                        pal().accent
+                                    } else {
+                                        pal().muted
+                                    }))
+                                    .child(if enabled {
+                                        i18n::t("支持 Webhook")
+                                    } else {
+                                        i18n::t("不支持 Webhook")
+                                    }),
+                            ),
+                    )
+                    .child(hint_para(i18n::t(
+                        "开启后，推送给本「我」的消息会以 JSON POST 到该地址；命中停止关键字则不转发也不发送 webhook。",
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(pal().ink))
+                            .child(i18n::t("接收 Webhook（入站）")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(rgb(pal().line))
+                                    .bg(rgb(pal().code_bg))
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(pal().code_text))
+                                    .child(inbound_url.clone()),
+                            )
+                            .child(
+                                btn_subtle(div().id("me-inbound-copy").child(i18n::t("复制地址")))
+                                    .on_click(cx.listener(Self::copy_me_inbound_url)),
+                            )
+                            .child(
+                                btn_subtle(div().id("me-inbound-reset").child(i18n::t("重置令牌")))
+                                    .on_click(cx.listener(Self::reset_me_inbound_token)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("me-inbound-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(if inbound_enabled {
+                                pal().accent
+                            } else {
+                                pal().line
+                            }))
+                            .bg(rgb(if inbound_enabled {
+                                pal().ok_soft
+                            } else {
+                                pal().surface
+                            }))
+                            .cursor_pointer()
+                            .hover(|style| style.border_color(rgb(pal().accent)))
+                            .on_click(cx.listener(Self::toggle_me_inbound_webhook))
+                            .child(toggle_visual(inbound_enabled))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(if inbound_enabled {
+                                        pal().accent
+                                    } else {
+                                        pal().muted
+                                    }))
+                                    .child(if inbound_enabled {
+                                        i18n::t("允许接收 Webhook")
+                                    } else {
+                                        i18n::t("不允许接收 Webhook")
+                                    }),
+                            ),
+                    )
+                    .child(hint_para(i18n::t(
+                        "开启后，外部系统向该本机地址 POST JSON（message/content/text，可选 from/title）或纯文本，即等同「我」发言写入群聊并触发空闲机器人接单；仅监听 127.0.0.1，须携带 token 查询参数或 X-IsMe-Token 请求头。",
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal().ink))
+                            .child(trf!(
+                                "执行队列（未执行 {} / {}）",
+                                pending.len(),
+                                group_task::ME_QUEUE_LIMIT
+                            )),
+                    )
+                    .child(hint_para(i18n::t(
+                        "「我」发出的每条消息都会进入独立队列，确保由机器人执行；未执行的数据可在下方查看并逐条删除。",
+                    )))
+                    .child(
+                        div()
+                            .id("me-queue-scroll")
+                            .max_h(px(200.0))
+                            .overflow_y_scroll()
+                            .child(queue_rows),
+                    ),
+            )
+            .when_some(self.composer_error.clone(), |this, err| {
+                this.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(pal().danger))
+                        .child(err),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        btn_subtle(div().id("me-role-cancel").child(i18n::t("取消")))
+                            .on_click(cx.listener(Self::close_me_role_settings)),
+                    )
+                    .child(
+                        btn_primary(
+                            div()
+                                .id("me-role-save")
+                                .child(i18n::t("保存设置")),
+                        )
+                        .on_click(cx.listener(Self::save_me_role_settings)),
+                    ),
+            );
+        Some(
+            div()
+                .id("me-role-overlay")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x0F172A66))
+                .on_click(cx.listener(Self::close_me_role_settings))
+                .child(card),
+        )
+    }
+
+    /// 渲染全局搜索浮层。
+    /// Renders the global search overlay.
+    fn render_search_popover(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !self.search_open {
+            return None;
+        }
+        let mut list = div().flex().flex_col().gap(px(4.0)).w_full();
+        if self.search_hits.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(pal().faint))
+                    .child(i18n::t(
+                        "输入关键词以搜索对话、群聊、凝练精华、任务与全局设置。",
+                    )),
+            );
+        }
+        for (index, hit) in self.search_hits.iter().enumerate() {
+            let target = hit.target.clone();
+            list = list.child(
+                div()
+                    .id(format!("search-hit-{index}"))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded_lg()
+                    .bg(rgb(pal().soft))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(pal().accent_soft)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.apply_search_hit(&target, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal().accent))
+                                    .child(hit.section.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal().ink))
+                                    .child(hit.title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(pal().muted))
+                            .child(hit.detail.clone()),
+                    ),
+            );
+        }
+        let card = div()
+            .id("search-popover")
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .w(px(520.0))
+            .max_h(px(560.0))
+            .p(px(18.0))
+            .rounded_2xl()
+            .border_1()
+            .border_color(rgb(pal().line))
+            .bg(rgb(pal().paper))
+            .shadow(soft_shadow(0.28, 24.0, 6.0))
+            .on_click(cx.listener(|_: &mut Self, _: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(i18n::t("全局搜索")),
+                    )
+                    .child(
+                        btn_ghost(div().id("search-close").child("×"))
+                            .on_click(cx.listener(Self::close_search_popover)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(pal().accent))
+                    .bg(rgb(pal().surface))
+                    .child(self.search_input.clone()),
+            )
+            .child(
+                div()
+                    .id("search-results-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(list),
+            );
+        Some(
+            div()
+                .id("search-popover-overlay")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x0F172A66))
+                .on_click(cx.listener(Self::close_search_popover))
+                .child(card),
+        )
+    }
+
+    // ---------- Skills view ----------
+
+    /// 渲染 Skill 管理页。
+    /// Renders the skill manager page.
+    fn render_skills(&self, cx: &mut Context<Self>) -> Div {
+        let enabled_count = self.skills.iter().filter(|skill| skill.enabled).count();
         let mut body = div().flex().flex_col().gap(px(12.0)).w_full();
         if self.skills.is_empty() {
             body = body.child(
@@ -12343,7 +19769,7 @@ impl LightAgent {
                             .line_height(px(19.0))
                             .text_color(rgb(pal().muted))
                             .child(
-                                i18n::t("在聊天页点击“清空对话 · 生成 Skill”后，可以选择“生成 Skill 并清空”（先以只读方式调用当前机器人绑定的 CLI，只提炼与最开始请求相关的精简要点；CLI 不可用、失败或输出无法解析时自动改用本地规则精炼），也可以选择“不生成，直接清空”。此外，点击右上角“导入凝练精华”可选择外部 `*.md` 凝练精华文件导入（支持 YAML frontmatter 的 name / description，缺省时取文件名与首个标题）。所有 Skill 会保存到本机 skills.json，并同步写入 ~/.isme/skill 下的 SKILL.md。"),
+                                i18n::t("在聊天页点击“Skill 凝练”后，可以选择“生成 Skill 并清空”（先以只读方式调用当前机器人绑定的 CLI，只提炼与最开始请求相关的精简要点；CLI 不可用、失败或输出无法解析时自动改用本地规则精炼），也可以选择“不生成，直接清空”。此外，点击右上角“导入凝练精华”可选择外部 `*.md` 凝练精华文件导入（支持 YAML frontmatter 的 name / description，缺省时取文件名与首个标题）。所有 Skill 会保存到本机 skills.json，并同步写入 ~/.isme/skill 下的 SKILL.md。"),
                             ),
                     )
                     .child(
@@ -12635,9 +20061,8 @@ impl LightAgent {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
             .bg(rgb(pal().paper))
-            .child(header)
             .child(scroll)
             .child(footer)
     }
@@ -12696,6 +20121,68 @@ impl LightAgent {
             );
 
         let mut body = div().flex().flex_col().gap(px(14.0)).w_full();
+        if !self.settings_boss {
+            let rounds = self
+                .bots
+                .get(self.selected)
+                .map(|bot| bot.run_rounds)
+                .unwrap_or(0);
+            let retiring = self
+                .bots
+                .get(self.selected)
+                .is_some_and(|bot| self.retiring_bot_ids.contains(&bot.id));
+            let limit = config::effective_lifecycle_rounds(
+                self.draft.lifecycle_rounds,
+                self.global.bot_lifecycle_rounds,
+            );
+            let title = if retiring {
+                trf!("已满 {} 轮：正在优化项目 AGENTS.md 并即将自动销毁", limit)
+            } else if limit == 0 {
+                trf!("生命周期：已执行 {} 轮（自动销毁已关闭）", rounds)
+            } else {
+                trf!("生命周期：已执行 {} / {} 轮，满额后自动销毁", rounds, limit)
+            };
+            body = body.child(
+                div()
+                    .id("settings-lifecycle-card")
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .w_full()
+                    .p(px(14.0))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(pal().warn_line))
+                    .bg(rgb(pal().amber_soft))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal().amber_ink))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.0))
+                            .text_color(rgb(pal().warn_ink))
+                            .child(i18n::t(
+                                "销毁前 AI 会新建或压缩精炼项目 AGENTS.md（保留旧版备份），随后删除该机器人；项目文件、思维沉淀与报告不受影响。",
+                            )),
+                    )
+                    .child(
+                        field_block(
+                            i18n::t("自动销毁轮数（本机器人）"),
+                            self.fields.lifecycle_rounds.clone(),
+                            trf!(
+                                "留空跟随全局设置（当前 {} 轮，0 表示不自动销毁）；填正整数可单独覆盖，保存后生效。",
+                                self.global.bot_lifecycle_rounds
+                            ),
+                        )
+                        .mt(px(6.0)),
+                    ),
+            );
+        }
         if self.settings_boss {
             let mut chips = div()
                 .flex()
@@ -12704,9 +20191,6 @@ impl LightAgent {
                 .gap(px(6.0))
                 .w_full();
             for (index, &provider) in Provider::ALL.iter().enumerate() {
-                if provider.is_leader() {
-                    continue;
-                }
                 let active = self.draft.provider == provider;
                 let chip = div()
                     .id(format!("boss-settings-provider-{index}"))
@@ -12740,22 +20224,87 @@ impl LightAgent {
             body = body.child(
                 section_card(
                     i18n::t("模块机器人 CLI"),
-                    i18n::t("与聊天页机器人配置完全一致，仅保存在独立的 boss.json，只在本模块使用，不出现在聊天页、分组、通知或其它应用中；Leader 不可用。"),
+                    i18n::t("与聊天页机器人配置完全一致，仅保存在独立的 boss.json，只在本模块使用，不出现在聊天页、群聊、通知或其它应用中。"),
                 )
                 .child(chips),
             );
         }
 
+        // ---- Group membership ----
+        if !self.settings_boss {
+            let current = self.draft.group_id.as_str();
+            let mut group_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
+            let none_active = current.is_empty();
+            group_chips = group_chips.child(
+                div()
+                    .id("settings-group-none")
+                    .flex()
+                    .items_center()
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgb(if none_active {
+                        pal().accent
+                    } else {
+                        pal().line
+                    }))
+                    .bg(rgb(if none_active {
+                        pal().brand_bg
+                    } else {
+                        pal().paper
+                    }))
+                    .text_size(px(11.0))
+                    .text_color(rgb(if none_active {
+                        pal().accent
+                    } else {
+                        pal().muted
+                    }))
+                    .hover(|style| style.border_color(rgb(pal().accent)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.choose_settings_group("", cx)
+                    }))
+                    .child(i18n::t("不加入群聊")),
+            );
+            for group in &self.groups {
+                let group_id = group.id.clone();
+                let active = current == group_id;
+                group_chips = group_chips.child(
+                    div()
+                        .id(format!("settings-group-{group_id}"))
+                        .flex()
+                        .items_center()
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(rgb(if active { pal().accent } else { pal().line }))
+                        .bg(rgb(if active { pal().brand_bg } else { pal().paper }))
+                        .text_size(px(11.0))
+                        .text_color(rgb(if active { pal().accent } else { pal().muted }))
+                        .hover(|style| style.border_color(rgb(pal().accent)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.choose_settings_group(&group_id, cx)
+                        }))
+                        .child(group.name.clone()),
+                );
+            }
+            body = body.child(
+                section_card(
+                    i18n::t("所属群聊"),
+                    i18n::t("可把现有机器人调整到任意群聊，或移回「不加入群聊」；保存后生效。"),
+                )
+                .child(group_chips),
+            );
+        }
+
         // ---- Identity ----
-        let leader_identity = self.draft.provider.is_leader();
         let text_avatar = self.draft.avatar_style.is_empty();
         let mut identity = section_card(
             i18n::t("身份"),
-            if leader_identity {
-                i18n::t("Leader 固定使用黑色背景与小皇冠标识；名称仅用于本机界面展示。")
-            } else {
-                i18n::t("名称和头像仅用于本机界面展示，不会传给 CLI；头像可选文字，或苦兮兮打工牛马卡通头像。")
-            },
+            i18n::t("名称和头像仅用于本机界面展示，不会传给 CLI；头像可选文字，或苦兮兮打工牛马卡通头像。"),
         )
         .child(
             div()
@@ -12767,14 +20316,14 @@ impl LightAgent {
                     self.fields.name.clone(),
                     "",
                 )))
-                .when(!leader_identity && text_avatar, |row| {
+                .when(text_avatar, |row| {
                     row.child(div().w(px(160.0)).child(field_block(
                         i18n::t("头像（1–2 个字符）"),
                         self.fields.avatar.clone(),
                         "",
                     )))
                 })
-                .when(!leader_identity && !text_avatar, |row| {
+                .when(!text_avatar, |row| {
                     let name = CARTOON_AVATARS
                         .iter()
                         .find(|(key, _)| *key == self.draft.avatar_style.as_str())
@@ -12796,23 +20345,9 @@ impl LightAgent {
                     )
                 }),
         );
-        if leader_identity {
-            identity = identity.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(bot_avatar_tile(&self.draft, 44.0, 20.0))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(pal().muted))
-                            .child(i18n::t("Leader 头像：黑色背景 + 小皇冠（固定样式）")),
-                    ),
-            );
-        } else {
+        {
             let mut swatches = div().flex().items_center().gap(px(8.0));
-            for index in 0..AVATAR_COLORS.len() {
+            for (index, color) in AVATAR_COLORS.iter().enumerate() {
                 let selected = self.draft.avatar_color == index;
                 let mut swatch = div()
                     .id(format!("avatar-color-{index}"))
@@ -12821,7 +20356,7 @@ impl LightAgent {
                     .justify_center()
                     .size(px(22.0))
                     .rounded_full()
-                    .bg(rgb(AVATAR_COLORS[index]))
+                    .bg(rgb(*color))
                     .cursor_pointer()
                     .border_2()
                     .border_color(if selected {
@@ -12988,35 +20523,8 @@ impl LightAgent {
 
         body = body.child(identity);
 
-        if provider.is_leader() {
-            let path = self
-                .group_for_bot(self.selected)
-                .map(|group| format!("~/.isme/chat/{}.md", group.name))
-                .unwrap_or_else(|| "~/.isme/chat/".to_string());
-            body = body.child(
-                section_card(
-                    i18n::t("分组记录 Leader"),
-                    i18n::t("Leader 机器人不连接任何 CLI，只记录本分组内的对话。"),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(rgb(pal().accent))
-                        .child(path),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .line_height(px(17.0))
-                        .text_color(rgb(pal().muted))
-                        .child(i18n::t("可在上方修改 Leader 的名称；头像固定为黑色背景配小皇冠。若要删除 Leader 及其分组记录文件，请在左侧栏分组标题处点击「删除」并二次确认。")),
-                ),
-            );
-        }
-
-        if !provider.is_leader() {
-            // ---- SSH remote execution ----
-            body = body.child(
+        // ---- SSH remote execution ----
+        body = body.child(
             section_card(
                 i18n::t("SSH 远程执行"),
                 i18n::t("填写远程主机后，CLI 会通过系统 ssh 在远程主机上运行；留空则在本机运行。"),
@@ -13059,8 +20567,8 @@ impl LightAgent {
             )),
         );
 
-            // ---- Runtime environment ----
-            body = body.child(
+        // ---- Runtime environment ----
+        body = body.child(
             section_card(
                 i18n::t("运行环境"),
                 if is_remote {
@@ -13106,508 +20614,630 @@ impl LightAgent {
             )),
         );
 
-            // ---- Model & reasoning ----
-            if !provider.supports_model() {
-                body = body.child(
+        // ---- Model & reasoning ----
+        if !provider.supports_model() {
+            body = body.child(
                 section_card(i18n::t("模型、推理与工具"), i18n::t("该 CLI headless 模式不支持这些命令行参数。"))
                     .child(hint_para(
                         i18n::t("该 CLI 的 headless 模式只提供权限预设与审批策略等选项；模型、推理强度与工具过滤需要在其自身配置中管理。角色、系统提示词与 Skill 仍可在下方「角色、提示词与 Skill」中独立设置（该 CLI 没有系统提示词参数时会附加在任务文本前）。"),
                     )),
             );
+        } else {
+            let thinking_label = if self.draft.thinking.is_empty() {
+                i18n::t("CLI 默认").to_string()
             } else {
-                let thinking_label = if self.draft.thinking.is_empty() {
-                    i18n::t("CLI 默认").to_string()
-                } else {
-                    self.draft.thinking.clone()
-                };
-                let configured_note = if self.draft.is_remote() {
-                    i18n::t("（远程机器人仅显示内置目录）")
-                } else {
-                    i18n::t("以及 CLI 本地配置的模型（自定义 provider / 本地模型）")
-                };
-                let model_hint = match provider {
-                    Provider::Pi => trf!(
-                        "从下方选择该 CLI 支持的模型{}，传给 --model（支持 provider/id）；留空不传。",
-                        configured_note
-                    ),
-                    Provider::Kimi => trf!(
-                        "从下方选择该 CLI 支持的模型{}，传给 -m（--model）；留空使用 CLI 配置的默认模型。",
-                        configured_note
-                    ),
-                    _ => trf!(
-                        "从下方选择该 CLI 支持的模型{}，传给 --model；留空不传。",
-                        configured_note
-                    ),
-                };
-                let thinking_subtitle = match provider {
-                    Provider::Pi => i18n::t("点击循环切换 --thinking；为空时不传该参数。"),
-                    Provider::Claude => i18n::t("点击循环切换 --effort；为空时不传该参数。"),
-                    Provider::Copilot => {
-                        i18n::t("点击循环切换 --reasoning-effort；为空时不传该参数。")
+                self.draft.thinking.clone()
+            };
+            let configured_note = if self.draft.is_remote() {
+                i18n::t("（远程机器人不探测本地 CLI 模型）")
+            } else {
+                i18n::t("以及 CLI 本地配置的模型（列表由 CLI 动态读取）")
+            };
+            let model_hint = match provider {
+                Provider::Pi => trf!(
+                    "从下方选择该 CLI 支持的模型{}，传给 --model（支持 provider/id）；留空不传。",
+                    configured_note
+                ),
+                Provider::Kimi => trf!(
+                    "从下方选择该 CLI 支持的模型{}，传给 -m（--model）；留空使用 CLI 配置的默认模型。",
+                    configured_note
+                ),
+                _ => trf!(
+                    "从下方选择该 CLI 支持的模型{}，传给 --model；留空不传。",
+                    configured_note
+                ),
+            };
+            let thinking_subtitle = match provider {
+                Provider::Pi => i18n::t("点击循环切换 --thinking；为空时不传该参数。"),
+                Provider::Claude => i18n::t("点击循环切换 --effort；为空时不传该参数。"),
+                _ => i18n::t("点击循环切换 --reasoning-effort；为空时不传该参数。"),
+            };
+            let current_model = self.draft.model.trim().to_string();
+            let current_model_label: SharedString = if current_model.is_empty() {
+                i18n::t("CLI 默认（不传 --model）").into()
+            } else {
+                current_model.clone().into()
+            };
+            let mut model_block = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(i18n::t("模型")),
+                )
+                .child(
+                    div()
+                        .id("model-dropdown")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(pal().line))
+                        .bg(rgb(pal().surface))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(pal().soft)))
+                        .on_click(cx.listener(Self::toggle_model_menu))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(current_model_label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .text_color(rgb(pal().muted))
+                                .child(if self.model_menu_open {
+                                    i18n::t("▴ 收起")
+                                } else {
+                                    i18n::t("▾ 选择模型")
+                                }),
+                        ),
+                )
+                .child(hint_para(model_hint));
+            if self.model_menu_open {
+                // First entry clears the model; the remaining entries are
+                // discovered dynamically from the CLI itself (probe commands)
+                // and from its local config files; a previously saved value
+                // outside both lists stays selectable.
+                let mut options: Vec<(String, String)> = vec![(
+                    String::new(),
+                    i18n::t("CLI 默认（不传 --model）").to_string(),
+                )];
+                for model in &self.cli_models {
+                    if !options.iter().any(|(value, _)| value == model) {
+                        options.push((model.clone(), model.clone()));
                     }
-                    _ => i18n::t("点击循环切换 --reasoning-effort；为空时不传该参数。"),
-                };
-                let current_model = self.draft.model.trim().to_string();
-                let current_model_label: SharedString = if current_model.is_empty() {
-                    i18n::t("CLI 默认（不传 --model）").into()
-                } else {
-                    current_model.clone().into()
-                };
-                let mut model_block = div()
+                }
+                for model in &self.model_options {
+                    if !options.iter().any(|(value, _)| value == model) {
+                        options.push((model.clone(), trf!("{}（CLI 配置）", model)));
+                    }
+                }
+                if !current_model.is_empty()
+                    && !options.iter().any(|(value, _)| value == &current_model)
+                {
+                    options.push((current_model.clone(), trf!("{}（当前配置）", current_model)));
+                }
+                let mut menu = div()
+                    .id("model-menu")
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .w_full()
+                    .min_h_0()
+                    .max_h(px(320.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(pal().line))
+                    .bg(rgb(pal().surface))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.model_scroll)
+                    // The list is its own scroll viewport: wheel / trackpad
+                    // events over it scroll only the list, never the settings
+                    // page behind it.
+                    .on_scroll(|_, _, cx| cx.stop_propagation());
+                for (index, (value, label)) in options.into_iter().enumerate() {
+                    let selected = value == current_model;
+                    let value_for_click = value.clone();
+                    let mut row = div()
+                        .id(format!("model-option-{index}"))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .text_color(if selected {
+                            rgb(pal().accent)
+                        } else {
+                            rgb(pal().ink)
+                        })
+                        .when(selected, |row| {
+                            row.bg(rgb(pal().paper)).font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .hover(|style| style.bg(rgb(pal().soft)))
+                        .child(div().min_w_0().child(label))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.choose_model(value_for_click.clone(), cx)
+                        }));
+                    if selected {
+                        row = row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .text_color(rgb(pal().accent))
+                                .child("✓"),
+                        );
+                    }
+                    menu = menu.child(row);
+                }
+                model_block = model_block.child(menu);
+            }
+            let mut model_card = section_card(
+                i18n::t("模型与推理"),
+                i18n::t("从各 CLI 支持的模型与 CLI 本地配置的模型中选择；留空表示不传对应参数，沿用 CLI 自身默认值。"),
+            )
+            .child(model_block);
+            if !provider.thinking_levels().is_empty() {
+                model_card = model_card.child(
+                    cycle_row(
+                        div().id("cycle-thinking"),
+                        i18n::t("推理强度"),
+                        thinking_subtitle,
+                        thinking_label,
+                    )
+                    .on_click(cx.listener(Self::cycle_thinking)),
+                );
+            }
+            model_card = model_card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(pal().faint))
+                                .child(i18n::t("成本档位")),
+                        )
+                        .child(
+                            btn_subtle(
+                                div()
+                                    .id("cost-preset-frugal")
+                                    .child(i18n::t("省")),
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.apply_cost_preset(budget::COST_PRESET_FRUGAL, window, cx)
+                            })),
+                        )
+                        .child(
+                            btn_subtle(
+                                div()
+                                    .id("cost-preset-balanced")
+                                    .child(i18n::t("均衡")),
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.apply_cost_preset(budget::COST_PRESET_BALANCED, window, cx)
+                            })),
+                        )
+                        .child(
+                            btn_subtle(
+                                div()
+                                    .id("cost-preset-strong")
+                                    .child(i18n::t("强")),
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.apply_cost_preset(budget::COST_PRESET_STRONG, window, cx)
+                            })),
+                        )
+                        .child(hint_para(i18n::t(
+                            "一键填入推理强度与最大轮数：省（低推理、8 轮）、均衡（中推理、25 轮）、强（高推理、不限轮数）；保存后生效。",
+                        ))),
+                );
+            model_card = model_card.child(field_block(
+                i18n::t("单任务超时（秒）"),
+                self.fields.timeout_secs.clone(),
+                i18n::t("0 表示不限制；超时后自动终止进程组并记为失败，可由任务队列重试。"),
+            ));
+            body = body.child(model_card);
+        }
+
+        // ---- Permissions & tools ----
+        let mut perms = section_card(
+            i18n::t("权限与工具"),
+            match provider {
+                Provider::Pi => i18n::t("对应 Pi 的命令行参数，保存后在下一次调用时生效。"),
+                Provider::Qoder => i18n::t(
+                    "对应 Qoder CLI 的权限模式与工具规则，默认 accept_edits 为官方推荐的 headless 模式。",
+                ),
+                Provider::Dsh => i18n::t(
+                    "DSH headless 通过 --permission-mode 与 --approval-policy 控制权限；不支持 --tools。",
+                ),
+                Provider::Lac => i18n::t(
+                    "lac 通过 --approval 控制审批策略（auto / prompt / strict），默认 auto 适合无人值守执行；不支持 --tools。",
+                ),
+                _ => i18n::t("对应所选 CLI 的权限、审批与工具参数；留空表示沿用 CLI 自身默认值。"),
+            },
+        );
+        let mut has_perms = false;
+        if provider == Provider::Pi {
+            perms = perms.child(
+                toggle_row(
+                    div().id("toggle-approve"),
+                    i18n::t("信任项目本地配置"),
+                    i18n::t("开启后传入 --approve，信任当前目录的项目级配置与资源。"),
+                    self.draft.approve_project,
+                )
+                .on_click(cx.listener(Self::toggle_approve_project)),
+            );
+            has_perms = true;
+        }
+        if !provider.permission_modes().is_empty() {
+            let title = if provider == Provider::Dsh {
+                i18n::t("权限预设")
+            } else {
+                i18n::t("权限模式")
+            };
+            perms = perms
+                .child(
+                    cycle_row(
+                        div().id("cycle-permission"),
+                        title,
+                        i18n::t("点击循环切换权限参数；为空时不传该参数。"),
+                        mode_label(&self.draft.permission_mode),
+                    )
+                    .on_click(cx.listener(Self::cycle_permission)),
+                )
+                .child(hint_para(permission_desc(
+                    provider,
+                    &self.draft.permission_mode,
+                )));
+            has_perms = true;
+        }
+        if !provider.approval_policies().is_empty() {
+            perms = perms.child(
+                cycle_row(
+                    div().id("cycle-approval"),
+                    i18n::t("审批策略"),
+                    i18n::t("点击循环切换 --approval-policy；为空时不传该参数。"),
+                    mode_label(&self.draft.approval_policy),
+                )
+                .on_click(cx.listener(Self::cycle_approval)),
+            );
+            has_perms = true;
+        }
+        if provider.supports_tools_preset() {
+            perms = perms
+                .child(
+                    cycle_row(
+                        div().id("cycle-tools"),
+                        i18n::t("工具预设"),
+                        i18n::t("点击循环切换；默认不传工具参数。"),
+                        tools_label(&self.draft.tools_preset),
+                    )
+                    .on_click(cx.listener(Self::cycle_tools_preset)),
+                )
+                .child(hint_para(tools_preset_desc(
+                    provider,
+                    &self.draft.tools_preset,
+                )));
+            if self.draft.tools_preset == "custom" {
+                let (allow_label, deny_label) = match provider {
+                    Provider::Pi => (
+                        i18n::t("允许的工具（--tools）"),
+                        i18n::t("排除的工具（--exclude-tools）"),
+                    ),
+                    Provider::Claude | Provider::WorkBuddy => (
+                        i18n::t("允许工具（--allowedTools）"),
+                        i18n::t("拒绝工具（--disallowedTools）"),
+                    ),
+                    _ => (
+                        i18n::t("允许规则（--allowed-tools）"),
+                        i18n::t("拒绝规则（--disallowed-tools）"),
+                    ),
+                };
+                let allow_hint = match provider {
+                    Provider::Pi => i18n::t("逗号分隔，例如 read,bash,codemod；留空不传。"),
+                    Provider::Claude | Provider::WorkBuddy => {
+                        i18n::t("规则随 CLI 原样传入，例如 Read,Edit,Bash(git status)；留空不传。")
+                    }
+                    _ => {
+                        i18n::t("规则随 CLI 原样传入，例如 Read,Grep,Bash(git status)；留空不传。")
+                    }
+                };
+                let deny_hint = match provider {
+                    Provider::Pi => i18n::t("逗号分隔，例如 write,bash；留空不传。"),
+                    _ => i18n::t("例如 Bash(rm),Write；留空不传。"),
+                };
+                perms = perms.child(
+                    div()
+                        .flex()
+                        .gap(px(12.0))
+                        .child(div().flex_1().min_w_0().child(field_block(
+                            allow_label,
+                            self.fields.tools_allow.clone(),
+                            allow_hint,
+                        )))
+                        .child(div().flex_1().min_w_0().child(field_block(
+                            deny_label,
+                            self.fields.tools_deny.clone(),
+                            deny_hint,
+                        ))),
+                );
+            }
+            has_perms = true;
+        }
+        if has_perms {
+            body = body.child(perms);
+        }
+
+        if !self.settings_boss {
+            // ---- 完成后通知（自我对话） ----
+            let mut notify = section_card(
+            i18n::t("完成后通知（自我对话）"),
+            i18n::t("本机器人成功完成任务后，自动按配置通知其他机器人并启动它们的下一轮任务，或把结果转发给绑定的群聊「我」；机器人链路可配置成 A→B、B→A、B→C。"),
+        )
+        .child(hint_para(
+            i18n::t("通知话术支持占位符：{from} 来源机器人、{to} 目标机器人或「我」、{task} 本次任务、{result} 执行结果、{detail} 完成状态；留空使用默认话术。只通知成功完成的任务，同一通知链里已触发过的规则不会再次触发（避免 A↔B 无限循环）；「恢复默认」不会清除通知配置。"),
+        ))
+        .child(hint_para(
+            i18n::t("触发条件（可选）：留空时来源机器人每次成功完成都会通知；填写后只有本次执行结果命中任一关键词（多个用 | 分隔）才会触发对话或转发给「我」（例如填「通过」，只有结果出现「通过」才通知目标）。关键词按子串匹配且不区分大小写，「未通过」「不通过」「无法通过」等否定表述不会触发「通过」；规则保持启用，每次执行按当次结果重新判断。"),
+        ))
+        .child(hint_para(
+            i18n::t("停止条件（可选）：来源机器人本次执行结果包含任一关键词时（多个用 | 分隔），视为触发停止——只跳过本次通知，不通知该目标（例如 B→A 填「通过」，B 通过的这次就不通知 A）；绑定「我」时同样生效，命中关键字不转发也不发送 webhook；规则保持启用，之后其他对话仍按规则判断。关键词按子串匹配且不区分大小写，「未通过」「不通过」「无法通过」等否定表述不会触发「通过」。停止条件优先于触发条件。"),
+        ));
+            let target_count = self.notify_target_options(&self.draft.id).len();
+            if target_count == 0 {
+                notify = notify.child(hint_para(i18n::t(
+                    "需要另一个机器人或群聊「我」，才能配置通知目标。",
+                )));
+            }
+            for (index, rule) in self.notify_draft.iter().enumerate() {
+                let target_id = if !rule.to_me_id.is_empty() {
+                    rule.to_me_id.as_str()
+                } else {
+                    rule.to_bot_id.as_str()
+                };
+                let target_name = self
+                    .notify_target_options(&self.draft.id)
+                    .into_iter()
+                    .find(|(id, _)| id == target_id)
+                    .map(|(_, label)| label)
+                    .unwrap_or_else(|| i18n::t("（未选择目标）").to_string());
+                let enabled = rule.enabled;
+                let target_menu_open = self.notify_target_menu == Some(index);
+                let target_choices = self.notify_target_choices(index);
+                let mut row = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .w_full()
+                    .min_w_0()
+                    .p(px(12.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(pal().line_soft))
+                    .bg(rgb(pal().paper));
+                let controls = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
                     .w_full()
                     .min_w_0()
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(i18n::t("模型")),
-                    )
-                    .child(
-                        div()
-                            .id("model-dropdown")
+                            .id(("notify-target", index))
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap(px(12.0))
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(9.0))
+                            .gap(px(6.0))
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(10.0))
+                            .py(px(7.0))
                             .rounded_lg()
                             .border_1()
-                            .border_color(rgb(pal().line))
+                            .border_color(rgb(if target_menu_open {
+                                pal().accent
+                            } else {
+                                pal().line
+                            }))
                             .bg(rgb(pal().surface))
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(pal().soft)))
-                            .on_click(cx.listener(Self::toggle_model_menu))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(current_model_label),
-                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.toggle_notify_target_menu(index, cx)
+                            }))
                             .child(
                                 div()
                                     .flex_shrink_0()
                                     .text_size(px(11.0))
                                     .text_color(rgb(pal().muted))
-                                    .child(if self.model_menu_open {
-                                        i18n::t("▴ 收起")
+                                    .child(i18n::t("通知 →")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(target_name),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(pal().muted))
+                                    .child(if target_menu_open { "▴" } else { "▾" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("notify-toggle", index))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(if enabled { pal().accent } else { pal().line }))
+                            .bg(rgb(if enabled {
+                                pal().ok_soft
+                            } else {
+                                pal().surface
+                            }))
+                            .cursor_pointer()
+                            .hover(|style| style.border_color(rgb(pal().accent)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.toggle_notify_rule(index, cx)
+                            }))
+                            .child(toggle_visual(enabled))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(if enabled {
+                                        pal().accent
                                     } else {
-                                        i18n::t("▾ 选择模型")
+                                        pal().muted
+                                    }))
+                                    .child(if enabled {
+                                        i18n::t("已启用")
+                                    } else {
+                                        i18n::t("已停用")
                                     }),
                             ),
                     )
-                    .child(hint_para(model_hint));
-                if self.model_menu_open {
-                    // First entry clears the model; the CLI's built-in catalog
-                    // follows, then models read from the CLI's own local config
-                    // files (custom providers / locally hosted models); a
-                    // previously saved value outside both lists stays selectable.
-                    let mut options: Vec<(String, String)> = vec![(
-                        String::new(),
-                        i18n::t("CLI 默认（不传 --model）").to_string(),
-                    )];
-                    for model in provider.models() {
-                        options.push(((*model).to_string(), (*model).to_string()));
-                    }
-                    for model in &self.model_options {
-                        if !provider.models().iter().any(|m| *m == model.as_str())
-                            && !options.iter().any(|(value, _)| value == model)
-                        {
-                            options.push((model.clone(), trf!("{}（CLI 配置）", model)));
-                        }
-                    }
-                    if !current_model.is_empty()
-                        && !options.iter().any(|(value, _)| value == &current_model)
-                    {
-                        options
-                            .push((current_model.clone(), trf!("{}（当前配置）", current_model)));
-                    }
+                    .child(
+                        btn_ghost(div().id(("notify-remove", index)).child(i18n::t("移除")))
+                            .text_color(rgb(pal().danger))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.remove_notify_rule(index, cx)
+                            })),
+                    );
+                row = row.child(controls);
+                if target_menu_open {
                     let mut menu = div()
-                        .id("model-menu")
+                        .id(("notify-target-menu", index))
                         .flex()
                         .flex_col()
                         .w_full()
-                        .min_h_0()
-                        .max_h(px(320.0))
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .rounded_lg()
                         .border_1()
                         .border_color(rgb(pal().line))
-                        .bg(rgb(pal().surface))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.model_scroll)
-                        // The list is its own scroll viewport: wheel / trackpad
-                        // events over it scroll only the list, never the settings
-                        // page behind it.
-                        .on_scroll(|_, _, cx| cx.stop_propagation());
-                    for (index, (value, label)) in options.into_iter().enumerate() {
-                        let selected = value == current_model;
-                        let value_for_click = value.clone();
-                        let mut row = div()
-                            .id(format!("model-option-{index}"))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .cursor_pointer()
-                            .text_size(px(12.0))
-                            .text_color(if selected {
-                                rgb(pal().accent)
-                            } else {
-                                rgb(pal().ink)
-                            })
-                            .when(selected, |row| {
-                                row.bg(rgb(pal().paper)).font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .hover(|style| style.bg(rgb(pal().soft)))
-                            .child(div().min_w_0().child(label))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                this.choose_model(value_for_click.clone(), cx)
-                            }));
-                        if selected {
-                            row = row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(pal().accent))
-                                    .child("✓"),
-                            );
-                        }
-                        menu = menu.child(row);
-                    }
-                    model_block = model_block.child(menu);
-                }
-                let mut model_card = section_card(
-                i18n::t("模型与推理"),
-                i18n::t("从各 CLI 支持的模型与 CLI 本地配置的模型中选择；留空表示不传对应参数，沿用 CLI 自身默认值。"),
-            )
-            .child(model_block);
-                if !provider.thinking_levels().is_empty() {
-                    model_card = model_card.child(
-                        cycle_row(
-                            div().id("cycle-thinking"),
-                            i18n::t("推理强度"),
-                            thinking_subtitle,
-                            thinking_label,
-                        )
-                        .on_click(cx.listener(Self::cycle_thinking)),
-                    );
-                }
-                body = body.child(model_card);
-            }
-
-            // ---- Permissions & tools ----
-            let mut perms = section_card(
-                i18n::t("权限与工具"),
-                match provider {
-                    Provider::Pi => i18n::t("对应 Pi 的命令行参数，保存后在下一次调用时生效。"),
-                    Provider::Qoder => i18n::t(
-                        "对应 Qoder CLI 的权限模式与工具规则，默认 accept_edits 为官方推荐的 headless 模式。",
-                    ),
-                    Provider::Dsh => i18n::t(
-                        "DSH headless 通过 --permission-mode 与 --approval-policy 控制权限；不支持 --tools。",
-                    ),
-                    _ => i18n::t(
-                        "对应所选 CLI 的权限、审批与工具参数；留空表示沿用 CLI 自身默认值。",
-                    ),
-                },
-            );
-            let mut has_perms = false;
-            if provider == Provider::Pi {
-                perms = perms.child(
-                    toggle_row(
-                        div().id("toggle-approve"),
-                        i18n::t("信任项目本地配置"),
-                        i18n::t("开启后传入 --approve，信任当前目录的项目级配置与资源。"),
-                        self.draft.approve_project,
-                    )
-                    .on_click(cx.listener(Self::toggle_approve_project)),
-                );
-                has_perms = true;
-            }
-            if !provider.permission_modes().is_empty() {
-                let title = if provider == Provider::Dsh {
-                    i18n::t("权限预设")
-                } else {
-                    i18n::t("权限模式")
-                };
-                perms = perms
-                    .child(
-                        cycle_row(
-                            div().id("cycle-permission"),
-                            title,
-                            i18n::t("点击循环切换权限参数；为空时不传该参数。"),
-                            mode_label(&self.draft.permission_mode),
-                        )
-                        .on_click(cx.listener(Self::cycle_permission)),
-                    )
-                    .child(hint_para(permission_desc(
-                        provider,
-                        &self.draft.permission_mode,
-                    )));
-                has_perms = true;
-            }
-            if !provider.approval_policies().is_empty() {
-                perms = perms.child(
-                    cycle_row(
-                        div().id("cycle-approval"),
-                        i18n::t("审批策略"),
-                        i18n::t("点击循环切换 --approval-policy；为空时不传该参数。"),
-                        mode_label(&self.draft.approval_policy),
-                    )
-                    .on_click(cx.listener(Self::cycle_approval)),
-                );
-                has_perms = true;
-            }
-            if provider.supports_tools_preset() {
-                perms = perms
-                    .child(
-                        cycle_row(
-                            div().id("cycle-tools"),
-                            i18n::t("工具预设"),
-                            i18n::t("点击循环切换；默认不传工具参数。"),
-                            tools_label(&self.draft.tools_preset),
-                        )
-                        .on_click(cx.listener(Self::cycle_tools_preset)),
-                    )
-                    .child(hint_para(tools_preset_desc(
-                        provider,
-                        &self.draft.tools_preset,
-                    )));
-                if self.draft.tools_preset == "custom" {
-                    let (allow_label, deny_label) = match provider {
-                        Provider::Pi => (
-                            i18n::t("允许的工具（--tools）"),
-                            i18n::t("排除的工具（--exclude-tools）"),
-                        ),
-                        Provider::Claude | Provider::WorkBuddy => (
-                            i18n::t("允许工具（--allowedTools）"),
-                            i18n::t("拒绝工具（--disallowedTools）"),
-                        ),
-                        _ => (
-                            i18n::t("允许规则（--allowed-tools）"),
-                            i18n::t("拒绝规则（--disallowed-tools）"),
-                        ),
-                    };
-                    let allow_hint = match provider {
-                        Provider::Pi => i18n::t("逗号分隔，例如 read,bash,codemod；留空不传。"),
-                        Provider::Claude | Provider::WorkBuddy => i18n::t(
-                            "规则随 CLI 原样传入，例如 Read,Edit,Bash(git status)；留空不传。",
-                        ),
-                        _ => i18n::t(
-                            "规则随 CLI 原样传入，例如 Read,Grep,Bash(git status)；留空不传。",
-                        ),
-                    };
-                    let deny_hint = match provider {
-                        Provider::Pi => i18n::t("逗号分隔，例如 write,bash；留空不传。"),
-                        _ => i18n::t("例如 Bash(rm),Write；留空不传。"),
-                    };
-                    perms = perms.child(
-                        div()
-                            .flex()
-                            .gap(px(12.0))
-                            .child(div().flex_1().min_w_0().child(field_block(
-                                allow_label,
-                                self.fields.tools_allow.clone(),
-                                allow_hint,
-                            )))
-                            .child(div().flex_1().min_w_0().child(field_block(
-                                deny_label,
-                                self.fields.tools_deny.clone(),
-                                deny_hint,
-                            ))),
-                    );
-                }
-                has_perms = true;
-            }
-            if has_perms {
-                body = body.child(perms);
-            }
-
-            if !self.settings_boss {
-                // ---- 完成后通知（自我对话） ----
-                let mut notify = section_card(
-            i18n::t("完成后通知（自我对话）"),
-            i18n::t("本机器人成功完成任务后，自动按配置通知其他机器人并启动它们的下一轮任务；可配置成多节点链路，例如 A→B、B→A、B→C。"),
-        )
-        .child(hint_para(
-            i18n::t("通知话术支持占位符：{from} 来源机器人、{to} 目标机器人、{task} 本次任务、{result} 执行结果、{detail} 完成状态；留空使用默认话术。只通知成功完成的任务，同一通知链里已触发过的规则不会再次触发（避免 A↔B 无限循环）；「恢复默认」不会清除通知配置。"),
-        ))
-        .child(hint_para(
-            i18n::t("停止条件（可选）：来源机器人本次执行结果包含任一关键词时（多个用 | 分隔），视为触发停止——只跳过本次通知，不通知该目标（例如 B→A 填「通过」，B 通过的这次就不通知 A）；规则保持启用，之后其他对话仍按规则判断。关键词按子串匹配且不区分大小写，「未通过」「不通过」「无法通过」等否定表述不会触发「通过」。"),
-        ));
-                let other_bot_count = self.notify_target_options(&self.draft.id).len();
-                if other_bot_count == 0 {
-                    notify = notify.child(hint_para(i18n::t(
-                        "至少需要两个非 Leader 机器人，才能配置通知目标。",
-                    )));
-                }
-                for (index, rule) in self.notify_draft.iter().enumerate() {
-                    let target_name = self
-                        .bots
-                        .iter()
-                        .find(|bot| bot.id == rule.to_bot_id)
-                        .map(|bot| bot.name.clone())
-                        .unwrap_or_else(|| i18n::t("（未选择目标）").to_string());
-                    let enabled = rule.enabled;
-                    let mut row = div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .w_full()
-                        .min_w_0()
-                        .p(px(12.0))
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(rgb(pal().line_soft))
-                        .bg(rgb(pal().paper));
-                    let controls = div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .w_full()
-                        .min_w_0()
-                        .child(
+                        .bg(rgb(pal().surface));
+                    for (option_index, (option_id, option_label)) in
+                        target_choices.into_iter().enumerate()
+                    {
+                        let selected = option_id == target_id;
+                        let click_id = option_id.clone();
+                        menu = menu.child(
                             div()
-                                .id(("notify-target", index))
+                                .id(format!("notify-target-option-{index}-{option_index}"))
                                 .flex()
                                 .items_center()
+                                .justify_between()
                                 .gap(px(6.0))
-                                .flex_1()
-                                .min_w_0()
+                                .w_full()
                                 .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(rgb(pal().line))
-                                .bg(rgb(pal().surface))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(pal().soft)))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                    this.cycle_notify_target(index, cx)
-                                }))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(pal().muted))
-                                        .child(i18n::t("通知 →")),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(target_name),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(pal().muted))
-                                        .child(i18n::t("点击切换")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(("notify-toggle", index))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .flex_shrink_0()
-                                .px(px(8.0))
                                 .py(px(6.0))
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(rgb(if enabled { pal().accent } else { pal().line }))
-                                .bg(rgb(if enabled {
-                                    pal().ok_soft
-                                } else {
-                                    pal().surface
-                                }))
                                 .cursor_pointer()
-                                .hover(|style| style.border_color(rgb(pal().accent)))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                    this.toggle_notify_rule(index, cx)
-                                }))
-                                .child(toggle_visual(enabled))
+                                .text_size(px(12.0))
+                                .text_color(if selected {
+                                    rgb(pal().accent)
+                                } else {
+                                    rgb(pal().ink)
+                                })
+                                .when(selected, |item| {
+                                    item.bg(rgb(pal().paper)).font_weight(FontWeight::SEMIBOLD)
+                                })
+                                .hover(|style| style.bg(rgb(pal().soft)))
+                                .child(div().min_w_0().truncate().child(option_label))
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(if enabled {
-                                            pal().accent
-                                        } else {
-                                            pal().muted
-                                        }))
-                                        .child(if enabled {
-                                            i18n::t("已启用")
-                                        } else {
-                                            i18n::t("已停用")
-                                        }),
-                                ),
-                        )
-                        .child(
-                            btn_ghost(div().id(("notify-remove", index)).child(i18n::t("移除")))
-                                .text_color(rgb(pal().danger))
+                                        .flex_shrink_0()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(pal().accent))
+                                        .child(if selected { "✓" } else { "" }),
+                                )
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                    this.remove_notify_rule(index, cx)
+                                    this.select_notify_target(index, click_id.clone(), cx)
                                 })),
                         );
-                    row = row.child(controls);
-                    if let Some(input) = self.notify_inputs.get(index) {
-                        row = row.child(field_block(
-                            i18n::t("通知话术"),
-                            input.clone(),
-                            i18n::t("支持 {from} / {to} / {task} / {result} / {detail}；留空使用默认话术。"),
-                        ));
                     }
-                    if let Some(input) = self.notify_stop_inputs.get(index) {
-                        row = row.child(field_block(
+                    row = row.child(menu);
+                }
+                if let Some(input) = self.notify_inputs.get(index) {
+                    row = row.child(field_block(
+                        i18n::t("通知话术"),
+                        input.clone(),
+                        i18n::t(
+                            "支持 {from} / {to} / {task} / {result} / {detail}；留空使用默认话术。",
+                        ),
+                    ));
+                }
+                if let Some(input) = self.notify_trigger_inputs.get(index) {
+                    row = row.child(field_block(
+                        i18n::t("触发条件（可选）"),
+                        input.clone(),
+                        i18n::t("只有来源机器人输出命中任一关键词时才通知该目标；多个用 | 分隔，留空表示每次成功完成都通知；「未通过」「不通过」等否定表述不会触发「通过」。"),
+                    ));
+                }
+                if let Some(input) = self.notify_stop_inputs.get(index) {
+                    row = row.child(field_block(
                     i18n::t("停止条件（可选）"),
                     input.clone(),
-                    i18n::t("来源机器人输出命中任一关键词时只拦截本次：本次不通知该目标，规则仍保持启用，其他对话继续按规则判断；多个用 | 分隔，留空不拦截；「未通过」「不通过」等否定表述不会触发「通过」。"),
+                    i18n::t("来源机器人输出命中任一关键词时只拦截本次：本次不通知该目标，规则仍保持启用，其他对话继续按规则判断；多个用 | 分隔，留空不拦截；「未通过」「不通过」等否定表述不会触发「通过」。优先于触发条件。"),
                 ));
-                    }
-                    notify = notify.child(row);
                 }
-                if self.notify_draft.is_empty() && other_bot_count > 0 {
-                    notify = notify.child(hint_para(i18n::t(
-                        "尚未配置通知：当前机器人完成后不会通知其他机器人。",
-                    )));
-                }
-                if other_bot_count > 0 {
-                    notify = notify.child(
-                        btn_ghost(div().id("add-notify").child(i18n::t("＋ 添加通知目标")))
-                            .on_click(cx.listener(Self::add_notify_rule)),
-                    );
-                }
-                body = body.child(notify);
+                notify = notify.child(row);
             }
+            if self.notify_draft.is_empty() && target_count > 0 {
+                notify = notify.child(hint_para(i18n::t(
+                    "尚未配置通知：当前机器人完成后不会通知其他机器人。",
+                )));
+            }
+            if target_count > 0 {
+                notify = notify.child(
+                    btn_ghost(div().id("add-notify").child(i18n::t("＋ 添加通知目标")))
+                        .on_click(cx.listener(Self::add_notify_rule)),
+                );
+            }
+            body = body.child(notify);
+        }
 
-            // ---- Role, system prompt, bound skills & limits ----
-            if !provider.is_leader() {
-                let prompt_hint = if provider.supports_system_prompt() {
-                    match provider {
-                        Provider::Goose => i18n::t("传给 --system；直接填写文本，留空不传。"),
-                        _ => i18n::t("传给 --append-system-prompt；直接填写文本，留空不传。"),
-                    }
-                } else {
-                    i18n::t(
-                        "该 CLI 没有独立的系统提示词参数，这段内容会附加在每次任务文本前；留空不附加。",
-                    )
-                };
-                let mut persona = section_card(
+        // ---- Role, system prompt, bound skills & limits ----
+        {
+            let prompt_hint = if provider.supports_system_prompt() {
+                i18n::t("传给 --append-system-prompt；直接填写文本，留空不传。")
+            } else {
+                i18n::t(
+                    "该 CLI 没有独立的系统提示词参数，这段内容会附加在每次任务文本前；留空不附加。",
+                )
+            };
+            let mut persona = section_card(
                 i18n::t("角色、提示词与 Skill"),
                 i18n::t("每个机器人独立绑定自己的角色、系统提示词与 Skill，只对该机器人的对话生效。"),
             )
@@ -13616,109 +21246,111 @@ impl LightAgent {
                 self.fields.role.clone(),
                 i18n::t("例如：资深前端工程师 / 严谨的代码审查员；会和系统提示词一起生效（CLI 不支持系统提示词时附加在任务文本前），留空不附加。"),
             ))
-            .child(field_block(
+            .child(self.field_block_multiline(
                 i18n::t("追加系统提示词（可选）"),
                 self.fields.system_prompt.clone(),
                 prompt_hint,
+                MultilineTarget::BotSystemPrompt,
+                "edit-bot-system-prompt",
+                cx,
             ));
 
-                let mut bind_header = div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .w_full()
-                    .child(
+            let mut bind_header = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(i18n::t("绑定 Skill")),
+                );
+            if self.draft.skill_ids.is_some() {
+                bind_header = bind_header.child(
+                    btn_ghost(
                         div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(i18n::t("绑定 Skill")),
-                    );
-                if self.draft.skill_ids.is_some() {
-                    bind_header = bind_header.child(
-                        btn_ghost(
-                            div()
-                                .id("reset-draft-skills")
-                                .child(i18n::t("恢复跟随全局")),
-                        )
-                        .on_click(cx.listener(Self::reset_draft_skills)),
-                    );
-                }
-                persona = persona.child(bind_header);
-                if self.skills.is_empty() {
-                    persona = persona.child(hint_para(i18n::t(
-                        "尚未创建 Skill（可在左侧「凝练精华」页导入或精炼）。",
-                    )));
-                } else {
-                    let bound_ids = self.draft_bound_skill_ids();
-                    let mut chips = div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.0))
-                        .w_full();
-                    for skill in &self.skills {
-                        let bound = bound_ids.iter().any(|id| id.as_str() == skill.id.as_str());
-                        let skill_id = skill.id.clone();
-                        let mut label = skill.name.trim().to_string();
-                        if !skill.enabled {
-                            label.push_str(i18n::t("（全局未启用）"));
-                        }
-                        let chip = div()
-                            .id(format!("settings-skill-{}", skill.id))
-                            .flex()
-                            .items_center()
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded_lg()
-                            .border_1()
-                            .text_size(px(11.5))
-                            .line_height(px(16.0))
-                            .cursor_pointer()
-                            .child(label)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                this.toggle_draft_skill(&skill_id, cx)
-                            }));
-                        let chip = if bound {
-                            chip.bg(rgb(pal().ok_soft))
-                                .border_color(rgb(pal().ok_line))
-                                .text_color(rgb(pal().accent))
-                                .hover(|style| style.bg(rgb(pal().soft)))
-                        } else {
-                            chip.bg(rgb(pal().sidebar))
-                                .border_color(rgb(pal().line))
-                                .text_color(rgb(pal().muted))
-                                .hover(|style| {
-                                    style
-                                        .border_color(rgb(pal().faint))
-                                        .text_color(rgb(pal().ink))
-                                })
-                        };
-                        chips = chips.child(chip);
+                            .id("reset-draft-skills")
+                            .child(i18n::t("恢复跟随全局")),
+                    )
+                    .on_click(cx.listener(Self::reset_draft_skills)),
+                );
+            }
+            persona = persona.child(bind_header);
+            if self.skills.is_empty() {
+                persona = persona.child(hint_para(i18n::t(
+                    "尚未创建 Skill（可在左侧「凝练精华」页导入或精炼）。",
+                )));
+            } else {
+                let bound_ids = self.draft_bound_skill_ids();
+                let mut chips = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .w_full();
+                for skill in &self.skills {
+                    let bound = bound_ids.iter().any(|id| id.as_str() == skill.id.as_str());
+                    let skill_id = skill.id.clone();
+                    let mut label = skill.name.trim().to_string();
+                    if !skill.enabled {
+                        label.push_str(i18n::t("（全局未启用）"));
                     }
-                    persona = persona.child(chips);
-                    persona = persona.child(hint_para(if self.draft.skill_ids.is_none() {
+                    let chip = div()
+                        .id(format!("settings-skill-{}", skill.id))
+                        .flex()
+                        .items_center()
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded_lg()
+                        .border_1()
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
+                        .cursor_pointer()
+                        .child(label)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.toggle_draft_skill(&skill_id, cx)
+                        }));
+                    let chip = if bound {
+                        chip.bg(rgb(pal().ok_soft))
+                            .border_color(rgb(pal().ok_line))
+                            .text_color(rgb(pal().accent))
+                            .hover(|style| style.bg(rgb(pal().soft)))
+                    } else {
+                        chip.bg(rgb(pal().sidebar))
+                            .border_color(rgb(pal().line))
+                            .text_color(rgb(pal().muted))
+                            .hover(|style| {
+                                style
+                                    .border_color(rgb(pal().faint))
+                                    .text_color(rgb(pal().ink))
+                            })
+                    };
+                    chips = chips.child(chip);
+                }
+                persona = persona.child(chips);
+                persona = persona.child(hint_para(if self.draft.skill_ids.is_none() {
                     i18n::t("当前未单独绑定：默认跟随全局已启用的 Skill（上面勾选的就是当前生效范围）；点击任意 Skill 改为仅绑定所选，保存后对该机器人长期生效。")
                 } else {
                     i18n::t("仅勾选的 Skill 会绑定到该机器人（全局已停用或在对话中临时取消的 Skill 不会生效）；点击「恢复跟随全局」可清除单独绑定。")
                 }));
-                    persona = persona.child(hint_para(
+                persona = persona.child(hint_para(
                     i18n::t("每个机器人各自保存绑定；对话输入区的「对话 Skill」可临时取消本次对话要用的 Skill，不会改设置。"),
                 ));
-                }
-                if provider.supports_max_turns() {
-                    let flag = match provider {
-                        Provider::Qwen => "--max-session-turns",
-                        _ => "--max-turns",
-                    };
-                    persona = persona.child(field_block(
-                        i18n::t("最大轮数"),
-                        self.fields.max_turns.clone(),
-                        trf!("传给 {}，范围 1–1000；留空不限制。", flag),
-                    ));
-                }
-                body = body.child(persona);
             }
+            if provider.supports_max_turns() {
+                let flag = match provider {
+                    Provider::Qwen => "--max-session-turns",
+                    _ => "--max-turns",
+                };
+                persona = persona.child(field_block(
+                    i18n::t("最大轮数"),
+                    self.fields.max_turns.clone(),
+                    trf!("传给 {}，范围 1–1000；留空不限制。", flag),
+                ));
+            }
+            body = body.child(persona);
         }
 
         let scroll = div()
@@ -13748,12 +21380,14 @@ impl LightAgent {
             pal().accent
         };
         let status_text = if self.settings_status.is_empty() {
-            if self.settings_boss {
-                i18n::t("修改后点击“保存模块机器人”写入本机 boss.json（不写入 bots.json）。")
-                    .to_string()
-            } else {
-                i18n::t("修改后点击“保存配置”写入本机 bots.json。").to_string()
-            }
+            self.lifecycle_notice.clone().unwrap_or_else(|| {
+                if self.settings_boss {
+                    i18n::t("修改后点击“保存模块机器人”写入本机 boss.json（不写入 bots.json）。")
+                        .to_string()
+                } else {
+                    i18n::t("修改后点击“保存配置”写入本机 bots.json。").to_string()
+                }
+            })
         } else {
             self.settings_status.clone()
         };
@@ -13796,7 +21430,7 @@ impl LightAgent {
             );
         }
         let mut actions = div().flex().items_center().gap(px(8.0)).flex_shrink_0();
-        if !provider.is_leader() && !self.settings_boss {
+        if !self.settings_boss {
             actions = actions
                 .child(
                     btn_ghost(div().id("delete-bot").child(
@@ -13824,7 +21458,7 @@ impl LightAgent {
                         .on_click(cx.listener(Self::reset_settings)),
                 );
         }
-        if !provider.is_leader() && self.settings_boss {
+        if self.settings_boss {
             actions = actions.child(
                 btn_ghost(div().id("reset-settings").child(i18n::t("恢复默认")))
                     .on_click(cx.listener(Self::reset_settings)),
@@ -13870,8 +21504,771 @@ impl LightAgent {
             .child(footer)
     }
 
-    /// 设置: global defaults (theme, default project directory, global env
-    /// vars) that apply across bots. Per-bot settings stay in each bot's page.
+    // ---------- 任务队列 view ----------
+
+    /// 渲染持久化任务队列页（状态统计、任务列表与取消/重试/移除操作）。
+    /// Renders the persisted task queue page (status summary, task list and cancel/retry/remove actions).
+    fn render_tasks(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let counts = tasks::counts(&self.tasks);
+        let file_display = tasks::tasks_path()
+            .map(|path| config::shorten_home(&path))
+            .unwrap_or_else(|_| "tasks.json".to_string());
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .w_full()
+            .child(hint_para(trf!(
+                "持久化到 {}；排队中的通知与定时任务在重启后会自动恢复。",
+                file_display
+            )))
+            .child(
+                section_card(
+                    "任务概览",
+                    "所有机器人共享一份持久化任务队列；运行中任务退出后会自动重新排队。",
+                )
+                .child(hint_para(format!(
+                    "排队 {} · 运行中 {} · 已完成 {} · 失败 {} · 已取消 {}",
+                    counts.queued, counts.running, counts.done, counts.failed, counts.cancelled
+                )))
+                .child(
+                    btn_subtle(
+                        div()
+                            .id("clear-finished-tasks")
+                            .child(i18n::t("清空已结束记录")),
+                    )
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, _window, cx| {
+                            this.task_clear_finished();
+                            cx.notify();
+                        },
+                    )),
+                ),
+            );
+
+        let mut list = div().flex().flex_col().gap(px(8.0)).w_full();
+        for task in self.tasks.tasks.iter().rev().take(100) {
+            let id = task.id.clone();
+            let cancel_id = id.clone();
+            let retry_id = id.clone();
+            let remove_id = id.clone();
+            let tone = match task.status {
+                tasks::TaskStatus::Queued | tasks::TaskStatus::Running => StatusTone::Busy,
+                tasks::TaskStatus::Done => StatusTone::Ready,
+                tasks::TaskStatus::Failed | tasks::TaskStatus::Cancelled => StatusTone::Error,
+            };
+            let when = tasks::format_time(task.created_at);
+            let summary = config::clip_chars(&task.prompt, 160);
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .w_full()
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded_2xl()
+                .bg(rgb(pal().surface))
+                .border_1()
+                .border_color(rgb(pal().line_soft))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .w_full()
+                        .child(status_pill(tone, task.status.label()))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(pal().muted))
+                                .child(task.source.label()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(pal().ink))
+                                .child(task.bot_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(11.0))
+                                .text_color(rgb(pal().faint))
+                                .child(when),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(pal().ink))
+                        .child(summary),
+                );
+            if !task.error.is_empty() {
+                row = row.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(pal().danger))
+                        .child(config::clip_chars(&task.error, 200)),
+                );
+            }
+            let mut actions = div().flex().items_center().gap(px(8.0));
+            if matches!(
+                task.status,
+                tasks::TaskStatus::Queued | tasks::TaskStatus::Running
+            ) {
+                actions = actions.child(
+                    btn_ghost(div().id(format!("task-cancel-{id}")).child(i18n::t("取消")))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.task_cancel(&cancel_id, cx);
+                        })),
+                );
+            } else {
+                if (task.status == tasks::TaskStatus::Failed
+                    || task.status == tasks::TaskStatus::Cancelled)
+                    && task.retry_count < task.max_retries
+                {
+                    actions = actions.child(
+                        btn_ghost(div().id(format!("task-retry-{id}")).child(i18n::t("重试")))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.task_retry(&retry_id, cx);
+                            })),
+                    );
+                }
+                actions = actions.child(
+                    btn_ghost(div().id(format!("task-remove-{id}")).child(i18n::t("移除")))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.task_remove(&remove_id, cx);
+                        })),
+                );
+            }
+            list = list.child(row.child(actions));
+        }
+        body = body
+            .child(self.render_schedule_cards(cx))
+            .child(self.render_checkpoint_card(cx))
+            .child(list);
+
+        div()
+            .id("tasks-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .child(
+                div().w_full().flex().justify_center().child(
+                    div()
+                        .w_full()
+                        .max_w(px(860.0))
+                        .px(px(24.0))
+                        .pt(px(20.0))
+                        .pb(px(PAGE_SCROLL_BOTTOM_PAD))
+                        .child(body),
+                ),
+            )
+    }
+
+    /// 渲染 CLI 更新页：版本检查结果与一键更新按钮（不展示升级命令与输出）。
+    /// Renders the CLI update page with version results and upgrade buttons (no commands or output).
+    fn render_cli_updates(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let auto_text = if self.global.auto_cli_update_check {
+            i18n::t("启动自动检查：已开启")
+        } else {
+            i18n::t("启动自动检查：已关闭")
+        };
+        let checked_text = match self.cli_update_checked_at {
+            Some(ts) => trf!("上次检查：{}", tasks::format_time(ts)),
+            None => i18n::t("尚未完成检查").to_string(),
+        };
+        let mut body = div().flex().flex_col().gap(px(12.0)).w_full();
+        body = body
+            .child(hint_para(trf!(
+                "监控已配置机器人使用的本地 CLI：{}。通过官方版本源核对已安装版本，点击「更新」即可升级。",
+                auto_text
+            )))
+            .child(
+                section_card(
+                    i18n::t("版本检查"),
+                    i18n::t("已配置机器人所用本地 CLI 的版本核对结果。"),
+                )
+                .child(hint_para(checked_text))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child({
+                            let label = if self.cli_update_checking {
+                                i18n::t("检查中…")
+                            } else {
+                                i18n::t("重新检查")
+                            };
+                            let button = btn_primary(div().id("recheck-cli-updates").child(label));
+                            if self.cli_update_checking {
+                                button.opacity(0.5)
+                            } else {
+                                button.on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.start_cli_update_check(cx);
+                                }))
+                            }
+                        })
+                        .child(
+                            btn_subtle(
+                                div()
+                                    .id("toggle-auto-cli-update-check")
+                                    .child(if self.global.auto_cli_update_check {
+                                        i18n::t("关闭启动自动检查")
+                                    } else {
+                                        i18n::t("开启启动自动检查")
+                                    }),
+                            )
+                            .on_click(cx.listener(Self::toggle_auto_cli_update_check)),
+                        ),
+                ),
+            );
+
+        let mut list = div().flex().flex_col().gap(px(8.0)).w_full();
+        if self.cli_updates.is_empty() {
+            list = list.child(section_card(
+                i18n::t("暂无可检查的 CLI"),
+                i18n::t("为机器人配置本地 CLI 后，启动时会自动检查其版本。"),
+            ));
+        }
+        for status in &self.cli_updates {
+            let provider = status.provider;
+            let command = status.command.clone();
+            let key = cli_update_id(provider, &command);
+            let (tone, label) = if !status.supported {
+                (StatusTone::Busy, i18n::t("暂不支持检查"))
+            } else if !status.checked || self.cli_update_checking {
+                (StatusTone::Busy, i18n::t("检查中"))
+            } else if status.update_available {
+                (StatusTone::Busy, i18n::t("可更新"))
+            } else if status.error.is_some() {
+                (StatusTone::Error, i18n::t("检查失败"))
+            } else {
+                (StatusTone::Ready, i18n::t("已是最新"))
+            };
+            let version_line = match (&status.local_version, &status.latest_version) {
+                (Some(local), Some(latest)) => {
+                    trf!("已安装 {} · 最新 {}", local, latest)
+                }
+                (Some(local), None) => trf!("已安装 {} · 未获取最新版本", local),
+                _ => status
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| i18n::t("等待版本信息…").to_string()),
+            };
+            let mut actions = div().flex().items_center().gap(px(8.0));
+            if status.update_available {
+                let running = self
+                    .cli_update_job
+                    .as_ref()
+                    .is_some_and(|job| job.running && job.provider == provider);
+                let any_running = self.cli_update_job.as_ref().is_some_and(|job| job.running);
+                let button =
+                    btn_primary(div().id(format!("upgrade-cli-{key}")).child(if running {
+                        i18n::t("更新中…")
+                    } else {
+                        i18n::t("更新")
+                    }));
+                actions = actions.child(if any_running {
+                    button.opacity(0.5)
+                } else {
+                    button.on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.start_cli_upgrade(provider, command.clone(), cx);
+                    }))
+                });
+            }
+            let card = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .w_full()
+                .px(px(14.0))
+                .py(px(12.0))
+                .rounded_2xl()
+                .border_1()
+                .border_color(rgb(if status.update_available {
+                    pal().warn_line
+                } else {
+                    pal().line_soft
+                }))
+                .bg(rgb(if status.update_available {
+                    pal().amber_soft
+                } else {
+                    pal().surface
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal().ink))
+                                .child(provider.label()),
+                        )
+                        .child(status_pill(tone, label))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.0))
+                                .text_color(rgb(pal().muted))
+                                .truncate()
+                                .child(if status.bot_names.is_empty() {
+                                    status.command.clone()
+                                } else {
+                                    format!("{} · {}", status.bot_names.join("、"), status.command)
+                                }),
+                        )
+                        .child(actions),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(if status.update_available {
+                            pal().warn_ink
+                        } else {
+                            pal().muted
+                        }))
+                        .child(version_line),
+                );
+            list = list.child(card);
+        }
+        body = body.child(list);
+
+        div()
+            .id("cli-updates-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .child(
+                div().w_full().flex().justify_center().child(
+                    div()
+                        .w_full()
+                        .max_w(px(860.0))
+                        .px(px(24.0))
+                        .pt(px(20.0))
+                        .pb(px(PAGE_SCROLL_BOTTOM_PAD))
+                        .child(body),
+                ),
+            )
+    }
+
+    /// 渲染任务模板与定时触发器的管理卡片。
+    /// Renders the task template and schedule management cards.
+    fn render_schedule_cards(&self, cx: &mut Context<Self>) -> Div {
+        let mut card = section_card(
+            "任务模板与定时触发",
+            "模板支持 {date} / {yesterday} / {time} / {bot} 占位符；cron 为「分 时 日 月 周」，或填 every:分钟数。",
+        );
+        card = card
+            .child(field_block(
+                "模板 / 任务名称",
+                self.schedule_name_input.clone(),
+                "模板名称；创建定时任务时留空则使用机器人名。",
+            ))
+            .child(field_block(
+                "定时表达式",
+                self.schedule_cron_input.clone(),
+                "例如：0 9 * * * 表示每天 9:00；every:60 表示每 60 分钟。",
+            ))
+            .child(self.field_block_multiline(
+                "任务提示词",
+                self.schedule_prompt_input.clone(),
+                "可填写带占位符的提示词，或选择已有模板。",
+                MultilineTarget::SchedulePrompt,
+                "edit-schedule-prompt",
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(
+                        btn_subtle(
+                            div()
+                                .id("add-task-template")
+                                .child(i18n::t("＋ 保存为模板")),
+                        )
+                        .on_click(cx.listener(Self::add_template)),
+                    )
+                    .child(
+                        btn_subtle(div().id("add-schedule").child(i18n::t("＋ 添加定时任务")))
+                            .on_click(cx.listener(Self::add_schedule)),
+                    ),
+            );
+
+        let mut template_rows = div().flex().flex_col().gap(px(6.0)).w_full();
+        if self.schedules.templates.is_empty() {
+            template_rows = template_rows.child(hint_para(i18n::t("暂无任务模板。")));
+        }
+        for template in &self.schedules.templates {
+            let id = template.id.clone();
+            let toggle_id = id.clone();
+            let remove_id = id.clone();
+            template_rows = template_rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded_lg()
+                    .bg(rgb(pal().soft))
+                    .child(status_pill(
+                        if template.enabled {
+                            StatusTone::Ready
+                        } else {
+                            StatusTone::Error
+                        },
+                        if template.enabled { "启用" } else { "停用" },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(pal().ink))
+                            .child(template.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(rgb(pal().muted))
+                            .child(config::clip_chars(&template.prompt, 80)),
+                    )
+                    .child(
+                        btn_ghost(
+                            div()
+                                .id(format!("toggle-template-{toggle_id}"))
+                                .child(i18n::t("切换")),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _window, cx| {
+                                this.toggle_template(&toggle_id);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        btn_ghost(
+                            div()
+                                .id(format!("remove-template-{remove_id}"))
+                                .child(i18n::t("删除")),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _window, cx| {
+                                this.remove_template(&remove_id);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            );
+        }
+        card = card.child(hint_para("任务模板")).child(template_rows);
+
+        let bot_name = self
+            .bots
+            .get(self.schedule_draft_bot)
+            .map(|bot| bot.name.clone())
+            .unwrap_or_else(|| i18n::t("未选择机器人").to_string());
+        let template_name = self
+            .schedules
+            .templates
+            .get(self.schedule_draft_template)
+            .map(|item| item.name.clone())
+            .unwrap_or_else(|| i18n::t("不使用模板（用上方提示词）").to_string());
+        let draft_selector = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(
+                btn_ghost(
+                    div()
+                        .id("schedule-draft-bot")
+                        .child(trf!("目标机器人：{}（点击切换）", bot_name)),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    if !this.bots.is_empty() {
+                        this.schedule_draft_bot = (this.schedule_draft_bot + 1) % this.bots.len();
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                btn_ghost(
+                    div()
+                        .id("schedule-draft-template")
+                        .child(trf!("模板：{}（点击切换）", template_name)),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    let len = this.schedules.templates.len() + 1;
+                    this.schedule_draft_template = (this.schedule_draft_template + 1) % len;
+                    cx.notify();
+                })),
+            )
+            .child(
+                btn_ghost(div().id("schedule-draft-catch-up").child(trf!(
+                    "错过补偿：{}（点击切换）",
+                    Self::catch_up_label(&self.schedule_draft_catch_up)
+                )))
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.cycle_schedule_catch_up(None);
+                    cx.notify();
+                })),
+            );
+        card = card.child(hint_para("新建定时任务")).child(draft_selector);
+
+        let mut schedule_rows = div().flex().flex_col().gap(px(6.0)).w_full();
+        if self.schedules.schedules.is_empty() {
+            schedule_rows = schedule_rows.child(hint_para(i18n::t("暂无定时任务。")));
+        }
+        for schedule in &self.schedules.schedules {
+            let id = schedule.id.clone();
+            let toggle_id = id.clone();
+            let remove_id = id.clone();
+            let fire_id = id.clone();
+            let catch_id = id.clone();
+            let bot_name = self
+                .bots
+                .iter()
+                .find(|bot| bot.id == schedule.bot_id)
+                .map(|bot| bot.name.clone())
+                .unwrap_or_else(|| "已删除机器人".to_string());
+            let last = if schedule.last_fired == 0 {
+                "尚未触发".to_string()
+            } else {
+                tasks::format_time(schedule.last_fired)
+            };
+            schedule_rows = schedule_rows.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded_lg()
+                    .bg(rgb(pal().soft))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .w_full()
+                            .child(status_pill(
+                                if schedule.enabled {
+                                    StatusTone::Ready
+                                } else {
+                                    StatusTone::Error
+                                },
+                                schedule.name.as_str(),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(pal().muted))
+                                    .child(format!(
+                                        "{} · {} · 上次 {last}",
+                                        bot_name, schedule.cron
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                btn_ghost(div().id(format!("toggle-schedule-{toggle_id}")).child(
+                                    if schedule.enabled {
+                                        i18n::t("停用")
+                                    } else {
+                                        i18n::t("启用")
+                                    },
+                                ))
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _window, cx| {
+                                        this.toggle_schedule(&toggle_id);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                btn_ghost(
+                                    div()
+                                        .id(format!("schedule-catch-up-{id}"))
+                                        .child(Self::catch_up_label(&schedule.catch_up)),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _window, cx| {
+                                        this.cycle_schedule_catch_up(Some(&catch_id));
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                btn_ghost(
+                                    div()
+                                        .id(format!("fire-schedule-{fire_id}"))
+                                        .child(i18n::t("立即执行")),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _window, cx| {
+                                        this.fire_schedule_now(&fire_id, cx);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                btn_ghost(
+                                    div()
+                                        .id(format!("remove-schedule-{remove_id}"))
+                                        .child(i18n::t("删除")),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _window, cx| {
+                                        this.remove_schedule(&remove_id);
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+        card.child(hint_para("定时任务")).child(schedule_rows)
+    }
+
+    /// 渲染任务前检查点与一键回滚卡片。
+    /// Renders the pre-task checkpoint and one-click rollback card.
+    fn render_checkpoint_card(&self, cx: &mut Context<Self>) -> Div {
+        let card = section_card(
+            "检查点与一键回滚",
+            "每次本机任务启动前自动备份工作区文本文件（最多 200 个 / 4 MiB，跳过重型目录）；回滚恢复任务前已备份的文件内容，不会删除任务中新增的文件。",
+        );
+        let mut rows = div().flex().flex_col().gap(px(6.0)).w_full();
+        if self.checkpoints.checkpoints.is_empty() {
+            rows = rows.child(hint_para(i18n::t("暂无检查点。")));
+        }
+        for item in self.checkpoints.checkpoints.iter().rev().take(40) {
+            let id = item.id.clone();
+            let rollback_id = id.clone();
+            let delete_id = id.clone();
+            let armed_rollback = self.checkpoint_armed.as_deref() == Some(id.as_str());
+            let armed_delete = self.checkpoint_delete_armed.as_deref() == Some(id.as_str());
+            let git = if item.git_branch.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " · Git {}@{}",
+                    item.git_branch,
+                    config::clip_chars(&item.git_head, 8)
+                )
+            };
+            let status = if item.rolled_back_at.is_some() {
+                "已回滚"
+            } else if item.changed.is_empty() {
+                "无改动"
+            } else {
+                "有改动"
+            };
+            let tone = if item.rolled_back_at.is_some() || item.changed.is_empty() {
+                StatusTone::Ready
+            } else {
+                StatusTone::Busy
+            };
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded_lg()
+                    .bg(rgb(pal().soft))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .w_full()
+                            .child(status_pill(tone, status))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(pal().ink))
+                                    .child(item.bot_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(pal().muted))
+                                    .child(format!(
+                                        "{} · {} 个备份 · {} 项变化{git}",
+                                        tasks::format_time(item.created_at),
+                                        item.files.len(),
+                                        item.changed.len()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                btn_ghost(
+                                    div()
+                                        .id(format!("checkpoint-rollback-{rollback_id}"))
+                                        .child(if armed_rollback {
+                                            format!("确认回滚 {} 项", item.changed.len())
+                                        } else {
+                                            "回滚到任务前".to_string()
+                                        }),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _window, cx| {
+                                        this.task_rollback(&rollback_id, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                btn_ghost(
+                                    div().id(format!("checkpoint-delete-{delete_id}")).child(
+                                        if armed_delete {
+                                            i18n::t("确认删除")
+                                        } else {
+                                            i18n::t("删除检查点")
+                                        },
+                                    ),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _window, cx| {
+                                        this.task_delete_checkpoint(&delete_id, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+        card.child(rows)
+    }
+
     // ---------- 思维沉淀 view ----------
 
     /// 渲染思维沉淀页（文件夹列表、多选工具条与预览）。
@@ -13880,43 +22277,10 @@ impl LightAgent {
         let root_label = memory::memory_dir()
             .map(|root| config::shorten_home(&root))
             .unwrap_or_else(|_| "~/.isme/memory".to_string());
-        let back = btn_ghost(div().id("close-memory").child(i18n::t("← 返回对话")))
-            .on_click(cx.listener(Self::close_memory));
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .px(px(24.0))
-            .py(px(12.0))
-            .border_b_1()
-            .border_color(rgb(pal().line_soft))
-            .bg(rgb(pal().paper))
-            .child(back)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(i18n::t("思维沉淀")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(pal().muted))
-                            .truncate()
-                            .child(trf!("每轮任务结束后自动记录完整工程上下文，阅读即可复现；存储位置：{}/<机器人名称>/<日期 yyyyMMdd>/<机器人名称>_<创建时间>.md；空文件夹可点右侧「删除」两步确认清理", root_label)),
-                    ),
-            )
-            .child(
-                btn_ghost(div().id("refresh-memory").child(i18n::t("刷新")))
-                    .on_click(cx.listener(Self::refresh_memory)),
-            );
+        let hint = hint_para(trf!(
+            "每轮任务结束后自动记录完整工程上下文，阅读即可复现；存储位置：{}/<机器人名称>/<日期 yyyyMMdd>/<机器人名称>_<创建时间>.md；空文件夹可点右侧「删除」两步确认清理",
+            root_label
+        ));
 
         // 面包屑：打开时默认位于 `memory` 根层，之后逐层进入文件夹。
         let mut crumbs: Vec<(String, String)> = vec![("memory".to_string(), String::new())];
@@ -14291,7 +22655,7 @@ impl LightAgent {
                                         .text_color(rgb(pal().muted))
                                         .text_center()
                                         .child(
-                                            i18n::t("每份记忆完整记录了该轮机器人的角色、系统提示词、Skill、工作目录、任务输入、结果、思考与工具调用过程以及改动文件，方便 AI 直接阅读并复现。"),
+                                            i18n::t("每份记忆完整记录了该轮机器人的角色、系统提示词、Skill、工作目录、任务输入、结果与改动文件，方便 AI 直接阅读并复现。"),
                                         ),
                                 ),
                         ),
@@ -14527,9 +22891,8 @@ impl LightAgent {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .h_full()
             .bg(rgb(pal().paper))
-            .child(header);
+            .child(div().flex_shrink_0().px(px(24.0)).pt(px(8.0)).child(hint));
         if let Some(toolbar) = toolbar {
             root = root.child(toolbar);
         }
@@ -14551,43 +22914,11 @@ impl LightAgent {
 
     /// 渲染展示自我模块页面：模块机器人配置、按天日历与报告生成、报告历史与预览。
     /// Renders the 展示自我 page: module bot config, day calendar with generation, report history and preview.
-    fn render_boss(&self, cx: &mut Context<Self>) -> Div {
-        let back = btn_ghost(div().id("close-boss").child(i18n::t("← 返回对话")))
-            .on_click(cx.listener(Self::close_boss));
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .px(px(24.0))
-            .py(px(12.0))
-            .border_b_1()
-            .border_color(rgb(pal().line_soft))
-            .bg(rgb(pal().paper))
-            .child(back)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(i18n::t("展示自我")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(pal().muted))
-                            .truncate()
-                            .child(
-                                i18n::t("按天选择时间范围，用模块内独立配置的机器人把记忆与分组对话整理成 Markdown 报告（~/.isme/report/sb/boss）。"),
-                            ),
-                    ),
-            );
-
+    fn render_boss(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let pane_h = boss_preview_pane_height(
+            f32::from(window.viewport_size().height),
+            !self.boss_status.is_empty(),
+        );
         let mut body = div().flex().flex_col().gap(px(14.0)).w_full();
         if !self.boss_status.is_empty() {
             body = body.child(
@@ -14935,7 +23266,7 @@ impl LightAgent {
         };
         if self.boss_candidates.is_empty() {
             calendar = calendar.child(hint_para(
-                i18n::t("~/.isme/memory 下没有可用的思维沉淀文件（只能依据分组对话记录生成，或先写入思维沉淀）。"),
+                i18n::t("~/.isme/memory 下没有可用的思维沉淀文件（只能依据群聊对话记录生成，或先写入思维沉淀）。"),
             ));
         } else {
             let visible_indices: Vec<usize> = self
@@ -15083,6 +23414,11 @@ impl LightAgent {
                         .max_h(px(200.0))
                         .overflow_y_scroll()
                         .track_scroll(&self.boss_candidates_scroll)
+                        // 独立滚动视口：在候选文件列表上滚动只滚列表，不带动外层页面；
+                        // 在外层页面滚动也不会影响列表位置。
+                        // Independent scroll viewport: wheel events over the list
+                        // scroll only the list, never the outer page, and vice versa.
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .px(px(8.0))
                         .py(px(6.0))
                         .rounded_xl()
@@ -15275,7 +23611,7 @@ impl LightAgent {
                 i18n::t("报告名称可在生成前自行填写（例如 年度复盘，保存为 年度复盘.md）；留空则使用时间范围（单日 2026-12-25.md，跨日 2026-12-01_2026-12-25.md）。若同名文件已存在，会自动在名称后追加数字（如 年度复盘2.md）。报告保存到 ~/.isme/report/sb/boss。"),
             ))
             .child(hint_para(
-                i18n::t("材料来源：上方勾选的 ~/.isme/memory 全部文件（不区分机器人与文件类型，直接作为材料、不做文件合并）与所选日期内的分组对话记录（按条目日期）；每行可「打开路径」或「删除」（需再次确认，删除后无法恢复）。没有任何材料时会提示并且不启动生成。"),
+                i18n::t("材料来源：上方勾选的 ~/.isme/memory 全部文件（不区分机器人与文件类型，直接作为材料、不做文件合并）与所选日期内的群聊对话记录（按条目日期）；每行可「打开路径」或「删除」（需再次确认，删除后无法恢复）。没有任何材料时会提示并且不启动生成。"),
             ));
         if running {
             calendar = calendar.child(hint_para(i18n::t(
@@ -15283,7 +23619,7 @@ impl LightAgent {
             )));
         }
 
-        // ---- Report history and preview ----
+        // ---- Report history and preview: two-pane layout (list on the left, preview on the right) ----
         let report_dir = report::boss_report_dir().ok();
         let report_entries = report_dir
             .as_ref()
@@ -15292,18 +23628,28 @@ impl LightAgent {
         let mut reports_card = section_card(
             i18n::t("报告历史与预览"),
             i18n::t(
-                "保存在 ~/.isme/report/sb/boss 下的 Markdown 报告（最新在前）；点击一行可预览，点「删除」并再次确认即可删除该报告文件。",
+                "保存在 ~/.isme/report/sb/boss 下的 Markdown 报告（最新在前）；左栏点击一行即可在右栏预览全文（两栏各自独立滚动，预览内容较多时在右栏内滚动查看全部），点「打开文件所在位置」可在访达中定位该报告，点「删除」并再次确认即可删除该报告文件。",
             ),
         );
         if report_entries.is_empty() {
             reports_card = reports_card.child(hint_para(i18n::t("还没有生成过报告。")));
         } else {
+            // 左栏：报告列表，独立滚动。
             let mut list = div()
                 .id("boss-report-list")
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .w_full();
+                .w(px(300.0))
+                .flex_shrink_0()
+                .h(px(pane_h))
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.boss_report_list_scroll)
+                // 列表栏与预览区同样的边界放行：列表无溢出或已到边时放行给外层页面，
+                // 不会吞掉页面滚动。
+                // The list pane chains to the outer page at its edges, same as the preview.
+                .on_scroll(cx.listener(Self::handle_boss_report_list_scroll));
             for entry in &report_entries {
                 let name = &entry.name;
                 let active = self
@@ -15328,15 +23674,15 @@ impl LightAgent {
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
-                        .px(px(7.0))
+                        .px(px(6.0))
                         .py(px(3.0))
                         .rounded_lg()
                         .border_1()
                         .border_color(rgb(pal().danger_line))
                         .bg(rgb(pal().danger_soft))
                         .text_color(rgb(pal().danger))
-                        .text_size(px(11.0))
-                        .line_height(px(15.0))
+                        .text_size(px(10.0))
+                        .line_height(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(pal().danger_line)))
@@ -15352,15 +23698,15 @@ impl LightAgent {
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
-                        .px(px(6.0))
+                        .px(px(5.0))
                         .py(px(3.0))
                         .rounded_lg()
                         .border_1()
                         .border_color(rgb(pal().line))
                         .bg(rgb(pal().surface))
                         .text_color(rgb(pal().muted))
-                        .text_size(px(11.0))
-                        .line_height(px(15.0))
+                        .text_size(px(10.0))
+                        .line_height(px(14.0))
                         .cursor_pointer()
                         .hover(|style| {
                             style
@@ -15378,11 +23724,11 @@ impl LightAgent {
                     .id(format!("boss-report-{name}"))
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded_xl()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded_lg()
                     .border_1()
                     .border_color(rgb(if active {
                         pal().ok_line
@@ -15406,12 +23752,12 @@ impl LightAgent {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(4.0))
                                     .min_w_0()
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(12.0))
+                                            .text_size(px(11.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(if active {
                                                 pal().accent
@@ -15424,24 +23770,23 @@ impl LightAgent {
                                         line.child(
                                             div()
                                                 .flex_shrink_0()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
+                                                .px(px(4.0))
                                                 .rounded(px(4.0))
                                                 .bg(rgb(pal().surface))
                                                 .border_1()
                                                 .border_color(rgb(pal().ok_line))
-                                                .text_size(px(9.5))
-                                                .line_height(px(13.0))
+                                                .text_size(px(9.0))
+                                                .line_height(px(12.0))
                                                 .text_color(rgb(pal().accent))
-                                                .child(i18n::t("当前预览")),
+                                                .child(i18n::t("预览中")),
                                         )
                                     }),
                             )
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(10.5))
-                                    .line_height(px(15.0))
+                                    .text_size(px(10.0))
+                                    .line_height(px(14.0))
                                     .text_color(rgb(pal().muted))
                                     .child(detail),
                             ),
@@ -15449,109 +23794,159 @@ impl LightAgent {
                     .child(delete_btn);
                 list = list.child(row);
             }
-            reports_card = reports_card.child(list);
-        }
-        if let Some((name, text)) = &self.boss_preview {
-            let delete_armed = self.boss_report_delete_armed.as_deref() == Some(name.as_str());
-            let delete_value = name.clone();
-            let preview_delete_btn = if delete_armed {
-                div()
-                    .id("boss-preview-delete")
+            if let Some((name, text)) = &self.boss_preview {
+                // 右栏：文件预览，占据剩余宽度，可完整滚动阅读报告内容。
+                let delete_armed = self.boss_report_delete_armed.as_deref() == Some(name.as_str());
+                let delete_value = name.clone();
+                let preview_delete_btn = if delete_armed {
+                    div()
+                        .id("boss-preview-delete")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(pal().danger_line))
+                        .bg(rgb(pal().danger_soft))
+                        .text_color(rgb(pal().danger))
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(pal().danger_line)))
+                        .child(i18n::t("确认删除"))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            this.click_delete_boss_report(delete_value.clone(), event, window, cx)
+                        }))
+                } else {
+                    div()
+                        .id("boss-preview-delete")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(pal().line))
+                        .bg(rgb(pal().surface))
+                        .text_color(rgb(pal().muted))
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .cursor_pointer()
+                        .hover(|style| {
+                            style
+                                .border_color(rgb(pal().danger_line))
+                                .bg(rgb(pal().danger_soft))
+                                .text_color(rgb(pal().danger))
+                        })
+                        .child(i18n::t("删除报告"))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            this.click_delete_boss_report(delete_value.clone(), event, window, cx)
+                        }))
+                };
+                let reveal_value = name.clone();
+                let preview_reveal_btn = div()
+                    .id("boss-preview-reveal")
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(pal().danger_line))
-                    .bg(rgb(pal().danger_soft))
-                    .text_color(rgb(pal().danger))
-                    .text_size(px(11.0))
-                    .line_height(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(pal().danger_line)))
-                    .child(i18n::t("确认删除"))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        this.click_delete_boss_report(delete_value.clone(), event, window, cx)
-                    }))
-            } else {
-                div()
-                    .id("boss-preview-delete")
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .flex_shrink_0()
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded_lg()
                     .border_1()
                     .border_color(rgb(pal().line))
                     .bg(rgb(pal().surface))
-                    .text_color(rgb(pal().muted))
+                    .text_color(rgb(pal().ink))
                     .text_size(px(11.0))
                     .line_height(px(15.0))
                     .cursor_pointer()
-                    .hover(|style| {
-                        style
-                            .border_color(rgb(pal().danger_line))
-                            .bg(rgb(pal().danger_soft))
-                            .text_color(rgb(pal().danger))
-                    })
-                    .child(i18n::t("删除报告"))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        this.click_delete_boss_report(delete_value.clone(), event, window, cx)
-                    }))
-            };
-            reports_card = reports_card
-                .child(
+                    .hover(|style| style.border_color(rgb(pal().faint)).bg(rgb(pal().soft)))
+                    .child(i18n::t("打开文件所在位置"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.open_boss_report_location(&reveal_value, cx)
+                    }));
+                let header = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .flex_shrink_0()
+                    .mb(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal().ink))
+                                    .child(trf!("当前预览：{}", name)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .line_height(px(15.0))
+                                    .text_color(rgb(pal().faint))
+                                    .child(
+                                        report_dir
+                                            .as_ref()
+                                            .map(|dir| config::shorten_home(&dir.join(name)))
+                                            .unwrap_or_else(|| name.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(preview_reveal_btn)
+                    .child(preview_delete_btn);
+                let preview = div()
+                    .id("boss-preview")
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(pane_h))
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.boss_preview_scroll)
+                    // 预览区自带滚动条：预览还能滚时只滚预览，不带动外层页面；
+                    // 预览到顶 / 到底后放行，外层页面仍可继续滚到底，露出预览底边与底部留白。
+                    // 边界判断用上一事件记录的真实偏移（clamp 后无法反推），保证到边后必定放行。
+                    // Independent scroll viewport with edge chaining to the outer page; the
+                    // edge check uses the tracked pre-event offset so chaining always kicks
+                    // in once the preview hits its top / bottom.
+                    .on_scroll(cx.listener(Self::handle_boss_preview_scroll))
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(pal().line_soft))
+                    .bg(rgb(pal().paper))
+                    .child(memory_markdown_view(text));
+                reports_card = reports_card.child(header).child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(pal().muted))
-                                        .child(trf!("当前预览：{}", name)),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(10.5))
-                                        .line_height(px(15.0))
-                                        .text_color(rgb(pal().faint))
-                                        .child(
-                                            report_dir
-                                                .as_ref()
-                                                .map(|dir| config::shorten_home(&dir.join(name)))
-                                                .unwrap_or_else(|| name.clone()),
-                                        ),
-                                ),
-                        )
-                        .child(preview_delete_btn),
-                )
-                .child(
-                    div()
-                        .id("boss-preview")
+                        .gap(px(10.0))
                         .w_full()
-                        .px(px(14.0))
-                        .py(px(12.0))
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(rgb(pal().line_soft))
-                        .bg(rgb(pal().paper))
-                        .child(memory_markdown_view(text)),
+                        .flex_shrink_0()
+                        .child(list)
+                        .child(preview),
                 );
+            } else {
+                reports_card = reports_card.child(list);
+            }
         }
 
-        body = body.child(config_card).child(calendar).child(reports_card);
+        body = body
+            .child(config_card)
+            .child(calendar)
+            .child(reports_card.flex_shrink_0());
         let scroll = div()
             .id("boss-scroll")
             .flex_1()
@@ -15565,7 +23960,11 @@ impl LightAgent {
                         .w_full()
                         .max_w(px(960.0))
                         .px(px(24.0))
-                        .py(px(20.0))
+                        .pt(px(20.0))
+                        // 「报告历史与预览」模块底边与应用底边保留固定留白，
+                        // 滚到页面底部时模块底边不会贴住窗口下沿。
+                        // Fixed bottom gap so the report module bottom sits cleanly above the window edge.
+                        .pb(px(BOSS_REPORTS_BOTTOM_GAP))
                         .child(body),
                 ),
             );
@@ -15575,9 +23974,8 @@ impl LightAgent {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
             .bg(rgb(pal().paper))
-            .child(header)
             .child(scroll)
     }
 
@@ -15710,12 +24108,235 @@ impl LightAgent {
 
         let mut body = div().flex().flex_col().gap(px(14.0)).w_full();
 
+        let cli_update_note = if self.cli_update_checking {
+            i18n::t("正在检查 CLI 版本…").to_string()
+        } else if self.cli_update_available_count() > 0 {
+            trf!("{} 个 CLI 可更新", self.cli_update_available_count())
+        } else {
+            i18n::t("已配置 CLI 均为最新版本或暂不支持自动检查。").to_string()
+        };
+        body = body.child(
+            section_card(
+                i18n::t("CLI 更新检查"),
+                i18n::t("应用启动时后台检查已配置机器人所用 CLI 的版本；发现新版本时，在侧栏与机器人卡片显示「可更新」角标。"),
+            )
+            .child(hint_para(cli_update_note))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        btn_subtle(
+                            div()
+                                .id("global-toggle-auto-cli-update-check")
+                                .child(if self.global.auto_cli_update_check {
+                                    i18n::t("关闭启动自动检查")
+                                } else {
+                                    i18n::t("开启启动自动检查")
+                                }),
+                        )
+                        .on_click(cx.listener(Self::toggle_auto_cli_update_check)),
+                    )
+                    .child(
+                        btn_primary(
+                            div()
+                                .id("global-open-cli-updates")
+                                .child(i18n::t("查看 CLI 更新")),
+                        )
+                        .on_click(cx.listener(Self::open_cli_updates)),
+                    ),
+            ),
+        );
+
+        let internal_bot_name = if self.global.internal_bot_id.trim().is_empty() {
+            i18n::t("沿用当前机器人").to_string()
+        } else {
+            self.bots
+                .iter()
+                .find(|bot| bot.id == self.global.internal_bot_id.trim())
+                .map(|bot| bot.name.clone())
+                .unwrap_or_else(|| i18n::t("沿用当前机器人").to_string())
+        };
+        let today_used = budget::today_total(&self.usage);
+        let today_cost = self.usage.today_cost(
+            self.global.input_price_per_million,
+            self.global.output_price_per_million,
+        );
+        let today_internal = self
+            .usage
+            .days
+            .get(&usage::today_key())
+            .map(|day| {
+                day.bots.values().fold(0u64, |sum, entry| {
+                    sum.saturating_add(entry.internal_total())
+                })
+            })
+            .unwrap_or(0);
+        body = body.child(
+            section_card(
+                i18n::t("省 Token 策略"),
+                i18n::t("在请求发出前精简上下文并拦截超额自动触发；所有开关默认关闭，不影响原有行为。"),
+            )
+            .child(hint_para(trf!(
+                "今日已消耗 {} tokens（含内部任务 {}，含估算值）。",
+                today_used,
+                today_internal
+            )))
+            .when(
+                self.global.input_price_per_million > 0.0
+                    || self.global.output_price_per_million > 0.0,
+                |card| {
+                    card.child(hint_para(trf!(
+                        "今日估算费用 {}。",
+                        format!("¥{today_cost:.2}")
+                    )))
+                },
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        btn_primary(
+                            div()
+                                .id("global-apply-recommended-budget")
+                                .child(i18n::t("一键开启推荐配置")),
+                        )
+                        .on_click(cx.listener(Self::apply_recommended_budget)),
+                    )
+                    .child(
+                        btn_subtle(
+                            div()
+                                .id("global-cycle-internal-bot")
+                                .child(trf!("内部任务机器人：{}", internal_bot_name)),
+                        )
+                        .on_click(cx.listener(Self::cycle_internal_bot)),
+                    ),
+            )
+            .child(
+                toggle_row(
+                    div().id("global-toggle-lean-context"),
+                    i18n::t("精简上下文（省最多）"),
+                    i18n::t("Skills 只注入名称、一句话用途与缓存路径，记忆只注入摘要与绝对路径；CLI 需要时自行读取全文。"),
+                    self.global.lean_context,
+                )
+                .on_click(cx.listener(Self::toggle_lean_context)),
+            )
+            .child(
+                toggle_row(
+                    div().id("global-toggle-dedupe-requests"),
+                    i18n::t("重复提交去重"),
+                    trf!(
+                        "{} 秒内同一机器人、同一任务与同一工作目录的完全相同提交不重复执行。",
+                        budget::DEDUPE_WINDOW_SECS
+                    ),
+                    self.global.dedupe_requests,
+                )
+                .on_click(cx.listener(Self::toggle_dedupe_requests)),
+            )
+            .child(field_block(
+                i18n::t("每日总预算（tokens）"),
+                self.global_fields.daily_budget_tokens.clone(),
+                i18n::t("0 表示不限制；仅拦截定时、任务队列与通知等自动触发，人工请求不受此上限阻断。"),
+            ))
+            .child(field_block(
+                i18n::t("输入单价（¥ / 百万 tokens）"),
+                self.global_fields.input_price_per_million.clone(),
+                i18n::t("留空或 0 表示不统计费用；填写后在消耗弹窗与设置页展示今日估算花费。"),
+            ))
+            .child(field_block(
+                i18n::t("输出单价（¥ / 百万 tokens）"),
+                self.global_fields.output_price_per_million.clone(),
+                i18n::t("按输出 token 计费的单价；与输入单价一起用于估算费用。"),
+            ))
+            .child(field_block(
+                i18n::t("每日费用预算（¥）"),
+                self.global_fields.daily_cost_budget.clone(),
+                i18n::t("0 表示不限制；仅拦截定时、任务队列与通知等自动触发，人工请求不受此上限阻断。"),
+            ))
+            .child(hint_para(i18n::t(
+                "内部任务机器人用于凝练精华与思维沉淀合并；推荐搭配低成本模型，并已自动限制对话轮次与长度。",
+            ))),
+        );
+
+        body = body.child(
+            section_card(
+                i18n::t("机器人生命周期"),
+                i18n::t("配置机器人自动销毁前的任务轮数；销毁前 AI 会新建或压缩精炼项目 AGENTS.md，单个机器人可在自己的设置页覆盖该轮数。"),
+            )
+            .child(
+                field_block(
+                    i18n::t("自动销毁轮数（默认）"),
+                    self.global_fields.bot_lifecycle_rounds.clone(),
+                    trf!(
+                        "默认 {} 轮；填 0 表示关闭自动销毁。机器人每完成一次任务计 1 轮（含完成、失败与取消），达到上限后先优化项目 AGENTS.md 再自动销毁。",
+                        config::BOT_LIFECYCLE_ROUNDS
+                    ),
+                )
+                .child(hint_para(if self.global.bot_lifecycle_rounds == 0 {
+                    i18n::t("当前：已关闭自动销毁（新建机器人也不会自动销毁）。").to_string()
+                } else {
+                    trf!(
+                        "当前生效：{} 轮；已执行轮数保存在 bots.json，修改后对新达到上限的机器人立即生效。",
+                        self.global.bot_lifecycle_rounds
+                    )
+                })),
+            ),
+        );
+
+        body = body.child(
+            section_card(
+                i18n::t("Dock 与菜单栏"),
+                i18n::t("顶部状态栏常驻小图标与菜单工具栏；隐藏 Dock 图标后立即生效并保存到本机 global.json，仍可从顶部菜单栏打开对话、工作台与设置。"),
+            )
+            .child(hint_para(if self.global.hide_dock_icon {
+                i18n::t("当前已隐藏 Dock 图标，使用顶部状态栏小图标访问应用。")
+            } else {
+                i18n::t("当前显示 Dock 图标，顶部状态栏小图标同时可用。")
+            }))
+            .child(
+                div().flex().items_center().gap(px(8.0)).child(
+                    btn_subtle(
+                        div()
+                            .id("global-toggle-hide-dock-icon")
+                            .child(if self.global.hide_dock_icon {
+                                i18n::t("显示 Dock 图标")
+                            } else {
+                                i18n::t("隐藏 Dock 图标")
+                            }),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.apply_hide_dock_icon(!this.global.hide_dock_icon, cx);
+                    })),
+                ),
+            ),
+        );
+
         body = body.child(
             section_card(
                 i18n::t("外观主题"),
                 i18n::t("全局界面配色，立即生效并保存到本机 ui.json；不属于任何单个机器人。"),
             )
-            .child(theme_options_row(self.theme, cx)),
+            .child(theme_options_row(self.theme, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal().ink))
+                            .child(i18n::t("群聊框大小")),
+                    )
+                    .child(hint_para(i18n::t(
+                        "调整侧栏群聊条目框的大小，立即生效并保存到本机 ui.json；选中的群聊底色随当前主题变化。",
+                    )))
+                    .child(group_box_size_options_row(&self.group_box_size, cx)),
+            ),
         );
 
         let lang_note = if self.ui_lang_draft != self.ui_lang_saved {
@@ -15798,20 +24419,26 @@ impl LightAgent {
                 i18n::t("记忆合并提示词与 Skill"),
                 i18n::t("分别配置思维沉淀「无损合并」与「压缩合并」的自定义提示词和额外注入的 Skill；留空提示词时使用内置合并要求。随设置保存到 global.json。"),
             )
-            .child(field_block(
+            .child(self.field_block_multiline(
                 i18n::t("无损合并提示词（可选）"),
                 self.global_fields.merge_lossless_prompt.clone(),
                 i18n::t("填写后替代内置的无损合并要求（仍保留通用格式要求与来源记忆打包）；留空使用内置说明。"),
+                MultilineTarget::GlobalMergeLossless,
+                "edit-global-merge-lossless",
+                cx,
             ))
             .child(self.render_global_merge_skill_row(
                 memory::MergeMode::Lossless,
                 &self.global_merge_lossless_skills,
                 cx,
             ))
-            .child(field_block(
+            .child(self.field_block_multiline(
                 i18n::t("压缩合并提示词（可选）"),
                 self.global_fields.merge_compact_prompt.clone(),
                 i18n::t("填写后替代内置的压缩合并要求（仍保留通用格式要求与来源记忆打包）；留空使用内置说明。"),
+                MultilineTarget::GlobalMergeCompact,
+                "edit-global-merge-compact",
+                cx,
             ))
             .child(self.render_global_merge_skill_row(
                 memory::MergeMode::Compact,
@@ -15821,6 +24448,82 @@ impl LightAgent {
             .child(hint_para(
                 i18n::t("合并时只注入这里勾选且当前已启用的 Skill；合并前请在「凝练精华」页启用对应 Skill。"),
             )),
+        );
+
+        body = body.child(
+            section_card(
+                i18n::t("备份与迁移"),
+                i18n::t("导出配置与数据为 .ismebak 备份包（含校验码），可拷贝到新机器后导入恢复；导入前自动为现有顶层配置留存快照。"),
+            )
+            .child(field_block(
+                i18n::t("导出路径"),
+                self.backup_export_path.clone(),
+                i18n::t("留空使用 ~/Downloads/isme-backup-<时间戳>.ismebak；也可填写自定义路径。"),
+            ))
+            .child(
+                toggle_row(
+                    div().id("backup-include-memory"),
+                    i18n::t("包含思维沉淀"),
+                    i18n::t("包含 ~/.isme/memory 下全部记忆文件；默认关闭以保持备份包小巧。"),
+                    self.backup_include_memory,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.toggle_backup_option("memory", cx)
+                })),
+            )
+            .child(
+                toggle_row(
+                    div().id("backup-include-reports"),
+                    i18n::t("包含展示自我报告"),
+                    i18n::t("包含 ~/.isme/report 下的历史报告文件。"),
+                    self.backup_include_reports,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.toggle_backup_option("reports", cx)
+                })),
+            )
+            .child(
+                toggle_row(
+                    div().id("backup-include-checkpoints"),
+                    i18n::t("包含任务检查点快照"),
+                    i18n::t("包含任务前工作区文件快照，用于导入后继续回滚。"),
+                    self.backup_include_checkpoints,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.toggle_backup_option("checkpoints", cx)
+                })),
+            )
+            .child(
+                div().flex().items_center().gap(px(8.0)).w_full().child(
+                    btn_primary(div().id("backup-export").child(i18n::t("导出备份")))
+                        .on_click(cx.listener(Self::export_backup_now)),
+                ),
+            )
+            .child(field_block(
+                i18n::t("导入备份包路径"),
+                self.backup_import_path.clone(),
+                i18n::t("填写 .ismebak 文件路径后点击导入，需二次确认。"),
+            ))
+            .child(
+                div().flex().items_center().gap(px(8.0)).w_full().child(
+                    btn_subtle(
+                        div()
+                            .id("backup-import")
+                            .child(if self.backup_armed {
+                                i18n::t("确认导入")
+                            } else {
+                                i18n::t("导入并恢复")
+                            }),
+                    )
+                    .on_click(cx.listener(Self::import_backup_now)),
+                ),
+            )
+            .when(!self.backup_status.is_empty(), |card| {
+                card.child(hint_para(trf!(
+                    "备份状态：{}",
+                    self.backup_status.clone()
+                )))
+            }),
         );
 
         let log_dir_display = startup_log_dir()
@@ -15946,18 +24649,18 @@ impl LightAgent {
 impl Render for LightAgent {
     /// GPUI 根视图：按当前视图分发渲染。
     /// GPUI root render: dispatches to the active view.
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = self.render_sidebar(cx);
         let main = match self.view {
             View::Chat if self.bots.is_empty() => self.render_welcome(cx),
             View::Chat => self.render_chat(cx),
+            View::GroupChat => self.render_group_chat(cx),
             View::Settings if self.bots.is_empty() => self.render_welcome(cx),
             View::Settings => self.render_settings(cx),
             View::Create => self.render_create(cx),
-            View::Skills => self.render_skills(cx),
+            View::CreateGroup => self.render_create_group(cx),
+            View::Studio => self.render_studio(window, cx),
             View::Global => self.render_global_settings(cx),
-            View::Memory => self.render_memory(cx),
-            View::Boss => self.render_boss(cx),
         };
         let mut root = div()
             .id("app-root")
@@ -15971,11 +24674,32 @@ impl Render for LightAgent {
             .capture_key_down(cx.listener(Self::log_key_down))
             .on_action(cx.listener(Self::select_prev_bot))
             .on_action(cx.listener(Self::select_next_bot))
+            .on_action(cx.listener(Self::export_chat_action))
+            .on_action(cx.listener(Self::open_settings_action))
+            .on_action(cx.listener(Self::toggle_search_action))
+            .on_action(cx.listener(Self::toggle_dock_icon_action))
+            .on_action(cx.listener(Self::open_studio_action))
+            .on_action(cx.listener(Self::open_chat_view_action))
             .child(sidebar);
         if !self.sidebar_collapsed {
             root = root.child(self.resize_handle(ResizeTarget::Sidebar, cx));
         }
         root = root.child(main);
+        if let Some(popover) = self.render_usage_popover(cx) {
+            root = root.child(popover);
+        }
+        if let Some(popover) = self.render_search_popover(cx) {
+            root = root.child(popover);
+        }
+        if let Some(popover) = self.render_multiline_overlay(cx) {
+            root = root.child(popover);
+        }
+        if let Some(modal) = self.render_me_role_modal(cx) {
+            root = root.child(modal);
+        }
+        if let Some(modal) = self.render_group_manage_modal(cx) {
+            root = root.child(modal);
+        }
         if let Some(drag) = self.resize_drag {
             // While dragging, a full-window invisible layer tracks the pointer so
             // resizing keeps working even when it leaves the thin divider.
@@ -16024,6 +24748,84 @@ fn change_color(kind: project::ChangeKind) -> u32 {
         project::ChangeKind::Added => pal().accent,
         project::ChangeKind::Deleted => pal().danger,
     }
+}
+
+/// 渲染项目面板列内的小号居中占位说明。
+/// Small centered placeholder note used inside the project pane columns.
+/// 返回消耗色阶对应的颜色：白（无消耗）/ 灰 / 绿 / 黄 / 红递增。
+/// Returns the colour for a usage level: white (none) / grey / green / yellow / red.
+fn usage_level_color(level: u8) -> u32 {
+    match level {
+        1 => 0x9CA3AF,
+        2 => 0x22C55E,
+        3 => 0xF59E0B,
+        4 => 0xEF4444,
+        _ => 0xFFFFFF,
+    }
+}
+
+/// 判断路径是否为常见图片格式（按扩展名，不区分大小写）。
+/// Whether the path has a common image extension (case-insensitive).
+fn is_chat_image_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "svg"
+    )
+}
+
+/// 以附件清单拼出最终发送给机器人的提示词：保留用户输入并在末尾列出每个附件的本地绝对路径；
+/// 只有附件没有文字时使用默认引导语。
+/// Builds the final prompt sent to the bot: keeps the user's text and appends every
+/// attachment's local absolute path; uses a default lead-in when only attachments are attached.
+fn build_chat_prompt_with_attachments(text: &str, attachments: &[ChatAttachment]) -> String {
+    let body = text.trim();
+    if attachments.is_empty() {
+        return body.to_string();
+    }
+    let mut out = String::new();
+    if body.is_empty() {
+        out.push_str(i18n::t("请查看并处理以下附件："));
+    } else {
+        out.push_str(body);
+    }
+    out.push_str("\n\n[");
+    out.push_str(i18n::t("附件"));
+    out.push_str("]\n");
+    for attachment in attachments {
+        let kind = if attachment.is_image {
+            i18n::t("图片")
+        } else {
+            i18n::t("文件")
+        };
+        let name = attachment
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| attachment.path.to_string_lossy().into_owned());
+        out.push_str(&format!(
+            "- {kind}：{name}（{}）\n",
+            attachment.path.display()
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+/// 把 token 数格式化为带千分位的文本。
+/// Formats a token count with thousands separators.
+fn format_token_count(value: u64) -> String {
+    let text = value.to_string();
+    let len = text.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in text.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// 渲染项目面板列内的小号居中占位说明。
@@ -16091,13 +24893,17 @@ fn rollback_bytes(target: &mut String, bytes: usize) {
 /// Last max characters of a log, trimmed, for compact error summaries.
 fn tail_summary(text: &str, max: usize) -> String {
     let trimmed = text.trim();
-    let count = trimmed.chars().count();
-    if count <= max {
-        return trimmed.to_string();
+    // 从尾部反向定位第 max 个字符的下一字符边界，单次扫描，避免先统计再跳过两遍遍历。
+    if let Some((byte_index, ch)) = trimmed.char_indices().rev().nth(max) {
+        let start = byte_index + ch.len_utf8();
+        let tail = trimmed[start..].trim_start();
+        let mut out = String::with_capacity(tail.len() + '…'.len_utf8());
+        out.push('…');
+        out.push_str(tail);
+        out
+    } else {
+        trimmed.to_string()
     }
-    let skip = count - max;
-    let tail: String = trimmed.chars().skip(skip).collect();
-    format!("…{}", tail.trim_start())
 }
 
 /// 按上限把文本追加到目标串并标记是否截断。
@@ -16265,20 +25071,17 @@ fn permission_desc(provider: Provider, mode: &str) -> &'static str {
             "yolo" => i18n::t("yolo：自动批准所有操作（请谨慎使用）。"),
             _ => i18n::t("未指定 --approval-mode，由 Qwen Code 默认设置决定。"),
         },
-        Provider::Cursor => match mode {
-            "plan" => i18n::t("plan：只读规划模式（--mode plan）。"),
-            "ask" => i18n::t("ask：仅问答，不修改文件（--mode ask）。"),
-            "force" => i18n::t("force：自动应用文件修改并执行命令（--force，请谨慎使用）。"),
-            _ => i18n::t("未指定权限参数：print 模式默认只提议修改，不直接执行。"),
-        },
-        Provider::Copilot => match mode {
-            "allow_all_tools" => {
-                i18n::t("allow_all_tools：传入 --allow-all-tools，自动批准所有工具。")
+        Provider::Lac => match mode {
+            "auto" => {
+                i18n::t("auto：自动批准所有文件修改与命令执行，适合无人值守任务（请谨慎使用）。")
             }
-            "assisted_approval" => {
-                i18n::t("assisted_approval：传入 --assisted-approval，由安全评审自动批准安全操作。")
-            }
-            _ => i18n::t("未指定权限参数：非交互运行中需要批准的操作会被拒绝。"),
+            "prompt" => i18n::t(
+                "prompt：需要确认的操作会询问；IsMe 非交互运行时未获批准的操作会被直接拒绝。",
+            ),
+            "strict" => i18n::t("strict：仅允许只读操作与白名单命令，其余操作直接拒绝。"),
+            _ => i18n::t(
+                "未指定 --approval，沿用 lac 配置（默认 prompt；无人值守任务建议选择 auto）。",
+            ),
         },
         _ => "",
     }
@@ -16338,34 +25141,6 @@ fn avatar_tile(text: &str, color: usize, size_px: f32, font_px: f32) -> Div {
         .text_size(px(font_px))
         .font_weight(FontWeight::SEMIBOLD)
         .child(text.to_string())
-}
-
-/// Visual identity of Leader bots: a black tile with a small gold crown.
-const LEADER_BG: u32 = 0x0A0A0A;
-const LEADER_GOLD: u32 = 0xE8C56B;
-const LEADER_BORDER: u32 = 0x4A3E22;
-const LEADER_INK: u32 = 0xF3EFE7;
-const LEADER_MUTED: u32 = 0xADA79B;
-const LEADER_CROWN: &str = "♛";
-
-/// 渲染 Leader 的黑底金冠头像块。
-/// Renders the black Leader avatar tile with its gold crown.
-fn leader_avatar_tile(size_px: f32, font_px: f32) -> Div {
-    div()
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .w(px(size_px))
-        .h(px(size_px))
-        .rounded(px(size_px * 0.28))
-        .border_1()
-        .border_color(rgb(LEADER_BORDER))
-        .bg(rgb(LEADER_BG))
-        .text_color(rgb(LEADER_GOLD))
-        .text_size(px(font_px))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(LEADER_CROWN.to_string())
 }
 
 /// 牛头卡通头像的内嵌 PNG 字节（256×256，圆角已烘焙进 alpha 通道）。
@@ -16430,12 +25205,10 @@ fn cartoon_avatar_tile(image: Arc<Image>, bg: u32, size_px: f32) -> Div {
         .child(img(image).w(px(size_px)).h(px(size_px)))
 }
 
-/// 渲染机器人对应的头像块（Leader 皇冠、牛头 / 马头卡通或文字头像）。
-/// Renders the avatar tile for a bot (Leader crown, cow / horse cartoon or text avatar).
+/// 渲染机器人对应的头像块（牛头 / 马头卡通或文字头像）。
+/// Renders the avatar tile for a bot (cow / horse cartoon or text avatar).
 fn bot_avatar_tile(bot: &BotConfig, size_px: f32, font_px: f32) -> Div {
-    if bot.provider.is_leader() {
-        leader_avatar_tile(size_px, font_px)
-    } else if let Some((image, bg)) = cartoon_avatar_image(&bot.avatar_style) {
+    if let Some((image, bg)) = cartoon_avatar_image(&bot.avatar_style) {
         cartoon_avatar_tile(image, bg, size_px)
     } else {
         avatar_tile(&bot.avatar, bot.avatar_color, size_px, font_px)
@@ -16453,6 +25226,15 @@ enum StatusTone {
 
 /// 渲染状态胶囊。
 /// Renders a status pill with the given tone and text.
+/// Stable GPUI element id for a CLI update row.
+fn cli_update_id(provider: Provider, command: &str) -> String {
+    let mut out = format!("{provider:?}-{command}");
+    for ch in ['/', '\\', ':', ' ', '.', '\'', '"'] {
+        out = out.replace(ch, "_");
+    }
+    out
+}
+
 fn status_pill(tone: StatusTone, text: &str) -> Div {
     let (base, fg) = match tone {
         StatusTone::Ready => (pal().accent, pal().accent),
@@ -16627,7 +25409,7 @@ fn btn_primary(inner: Stateful<Div>) -> Stateful<Div> {
         .py(px(8.0))
         .rounded_lg()
         .bg(accent_gradient())
-        .text_color(rgb(if pal().light { 0xFFFFFF } else { 0x06241A }))
+        .text_color(rgb(pal().accent_ink))
         .text_size(px(12.5))
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
@@ -16686,14 +25468,20 @@ fn memory_markdown_view(text: &str) -> Div {
                 continue;
             }
             doc = doc.child(
-                div().w_full().px(px(8.0)).bg(rgb(pal().code_bg)).child(
-                    div()
-                        .font_family("Menlo")
-                        .text_size(px(11.5))
-                        .line_height(px(18.0))
-                        .text_color(rgb(pal().code_text))
-                        .child(line.to_string()),
-                ),
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .bg(rgb(pal().code_bg))
+                    .child(
+                        div()
+                            .w_full()
+                            .font_family("Menlo")
+                            .text_size(px(11.5))
+                            .line_height(px(18.0))
+                            .text_color(rgb(pal().code_text))
+                            .child(line.to_string()),
+                    ),
             );
             continue;
         }
@@ -16701,9 +25489,14 @@ fn memory_markdown_view(text: &str) -> Div {
             fence = Some(trimmed.chars().take_while(|c| *c == '`').count());
             continue;
         }
+        // Every line keeps its natural height: inside a scrolling flex column,
+        // shrinkable children would be squashed instead of overflowing into the
+        // scroll range, hiding the tail of long reports.
         if let Some(title) = line.strip_prefix("# ") {
             doc = doc.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .pt(px(2.0))
                     .text_size(px(17.0))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -16713,6 +25506,8 @@ fn memory_markdown_view(text: &str) -> Div {
         } else if let Some(title) = line.strip_prefix("## ") {
             doc = doc.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .pt(px(10.0))
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -16722,6 +25517,8 @@ fn memory_markdown_view(text: &str) -> Div {
         } else if let Some(title) = line.strip_prefix("### ") {
             doc = doc.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .pt(px(6.0))
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -16731,6 +25528,8 @@ fn memory_markdown_view(text: &str) -> Div {
         } else if let Some(title) = line.strip_prefix("#### ") {
             doc = doc.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .pt(px(4.0))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -16740,16 +25539,20 @@ fn memory_markdown_view(text: &str) -> Div {
         } else if let Some(quote) = line.strip_prefix("> ") {
             doc = doc.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .text_size(px(11.5))
                     .line_height(px(17.0))
                     .text_color(rgb(pal().muted))
                     .child(quote.to_string()),
             );
         } else if line.trim().is_empty() {
-            doc = doc.child(div().h(px(6.0)).flex_shrink_0());
+            doc = doc.child(div().w_full().h(px(6.0)).flex_shrink_0());
         } else {
             doc = doc.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .text_size(px(12.5))
                     .line_height(px(19.0))
                     .text_color(rgb(pal().ink))
@@ -17144,13 +25947,16 @@ fn install_startup_log_hook() {
 /// 应用入口：解析参数、初始化 GPUI 并打开主窗口。
 /// Application entry point: parses args, initialises GPUI and opens the main window.
 fn main() {
-    if std::env::args().skip(1).any(|arg| arg == "--selftest") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--selftest") {
         std::process::exit(selftest::run());
+    }
+    if let Some(code) = ipc::dispatch_cli_args(&args) {
+        std::process::exit(code);
     }
 
     install_startup_log_hook();
     let _ = startup_log_path();
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
         startup_log(&format!("启动参数：{}", args.join(" ")));
     }
@@ -17164,6 +25970,10 @@ fn main() {
                 .map(|dir| config::load_ui(&dir).theme)
                 .unwrap_or_default();
             apply_window_theme(theme, cx);
+            let hide_dock_icon = config::config_dir()
+                .map(|dir| config::load_global(&dir).hide_dock_icon)
+                .unwrap_or_default();
+            apply_dock_policy(hide_dock_icon, cx);
             input::bind_keys(cx);
             cx.on_action(|_: &QuitApp, cx| {
                 log_action("退出应用（QuitApp）");
@@ -17182,6 +25992,9 @@ fn main() {
                 KeyBinding::new("cmd-q", QuitApp, None),
                 KeyBinding::new("up", SelectPrevBot, None),
                 KeyBinding::new("down", SelectNextBot, None),
+                KeyBinding::new("cmd-shift-e", ExportChat, None),
+                KeyBinding::new("cmd-,", OpenSettings, None),
+                KeyBinding::new("cmd-k", ToggleSearch, None),
             ]);
 
             let bounds = Bounds::centered(None, size(px(1380.0), px(840.0)), cx);
@@ -17202,7 +26015,10 @@ fn main() {
             cx.spawn(async move |cx| match opening.await {
                 Ok(window) => {
                     let _ = cx.update(|cx| {
-                        window.update(cx, |this, window, cx| this.focus_prompt(window, cx))
+                        window.update(cx, |this, window, cx| {
+                            this.start_menubar(cx);
+                            this.focus_prompt(window, cx);
+                        })
                     });
                 }
                 Err(err) => {

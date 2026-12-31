@@ -1,84 +1,104 @@
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    Render, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
-    actions, div, fill, point, prelude::*, px, relative, rgb, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, Image, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, Render, ShapedLine, SharedString, Style, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
+    rgb, size,
 };
 
-const LIGHT_TEXT: u32 = 0x141A17;
-const LIGHT_PLACEHOLDER: u32 = 0x8A938C;
-const LIGHT_SURFACE: u32 = 0xFFFFFF;
-const LIGHT_LINE: u32 = 0xDCE1DC;
-const LIGHT_ACCENT: u32 = 0x14805E;
-const DARK_TEXT: u32 = 0xF0F4F1;
-const DARK_PLACEHOLDER: u32 = 0x74817A;
-const DARK_SURFACE: u32 = 0x181D1B;
-const DARK_LINE: u32 = 0x2A332E;
-const DARK_ACCENT: u32 = 0x5FD8AB;
+/// 输入框回车回调类型。
+/// Type of the callback invoked when Enter is pressed in a text input.
+pub type EnterCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// 剪贴板中的非文本内容（图片与复制的文件路径）。
+/// Non-text clipboard content: images and copied file paths.
+#[derive(Clone, Debug, Default)]
+pub struct PastedMedia {
+    pub images: Vec<Image>,
+    pub paths: Vec<PathBuf>,
+}
+
+impl PastedMedia {
+    /// 是否包含可处理的图片或文件路径。
+    /// Whether there is any image or file path to handle.
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.paths.is_empty()
+    }
+
+    /// 从剪贴板条目中提取图片与外部文件路径。
+    /// Extracts images and external file paths from clipboard entries.
+    pub fn from_entries(entries: &[ClipboardEntry]) -> Self {
+        let mut media = Self::default();
+        for entry in entries {
+            match entry {
+                ClipboardEntry::Image(image) => media.images.push(image.clone()),
+                ClipboardEntry::ExternalPaths(paths) => {
+                    media.paths.extend(paths.0.iter().cloned());
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        media
+    }
+}
+
+/// 输入框粘贴媒体回调类型（由宿主决定是否当作附件处理）。
+/// Callback invoked when pasting media into an input (host decides whether to attach it).
+pub type PasteCallback = Rc<dyn Fn(PastedMedia, &mut Window, &mut App)>;
+
 const FONT_SIZE: f32 = 14.0;
 const LINE_HEIGHT: f32 = 22.0;
 
-/// 当前是否使用光亮主题（由主界面切换主题时同步）。
-/// Whether the bright theme is active (synced when the main UI switches themes).
-static LIGHT_THEME: AtomicBool = AtomicBool::new(true);
+static TEXT: AtomicU32 = AtomicU32::new(0x102236);
+static PLACEHOLDER: AtomicU32 = AtomicU32::new(0x7C93A8);
+static SURFACE: AtomicU32 = AtomicU32::new(0xFFFFFF);
+static LINE: AtomicU32 = AtomicU32::new(0xCFDFEE);
+static ACCENT: AtomicU32 = AtomicU32::new(0x6A3FD6);
 
-/// 同步输入框配色与当前主题。
-/// Syncs the input widget colors with the active theme.
-pub fn set_light_theme(light: bool) {
-    LIGHT_THEME.store(light, Ordering::Relaxed);
-}
-
-/// 读取当前主题标志。
-/// Reads the active-theme flag.
-fn light_theme() -> bool {
-    LIGHT_THEME.load(Ordering::Relaxed)
+/// 同步输入框配色与当前主题调色板（默认与黎明曙光主题一致）。
+/// Syncs the input widget colors with the active theme palette.
+pub fn set_theme_colors(text: u32, placeholder: u32, surface: u32, line: u32, accent: u32) {
+    TEXT.store(text, Ordering::Relaxed);
+    PLACEHOLDER.store(placeholder, Ordering::Relaxed);
+    SURFACE.store(surface, Ordering::Relaxed);
+    LINE.store(line, Ordering::Relaxed);
+    ACCENT.store(accent, Ordering::Relaxed);
 }
 
 /// 当前主题下的输入文字颜色。
 /// Input text color for the active theme.
-fn text_color() -> u32 {
-    if light_theme() { LIGHT_TEXT } else { DARK_TEXT }
+pub fn text_color() -> u32 {
+    TEXT.load(Ordering::Relaxed)
 }
 
 /// 当前主题下的占位符颜色。
 /// Placeholder color for the active theme.
 fn placeholder_color() -> u32 {
-    if light_theme() {
-        LIGHT_PLACEHOLDER
-    } else {
-        DARK_PLACEHOLDER
-    }
+    PLACEHOLDER.load(Ordering::Relaxed)
 }
 
 /// 当前主题下的输入框底色。
 /// Input background color for the active theme.
-fn surface_color() -> u32 {
-    if light_theme() {
-        LIGHT_SURFACE
-    } else {
-        DARK_SURFACE
-    }
+pub fn surface_color() -> u32 {
+    SURFACE.load(Ordering::Relaxed)
 }
 
 /// 当前主题下的输入框边框颜色。
 /// Input border color for the active theme.
-fn line_color() -> u32 {
-    if light_theme() { LIGHT_LINE } else { DARK_LINE }
+pub fn line_color() -> u32 {
+    LINE.load(Ordering::Relaxed)
 }
 
 /// 当前主题下的强调色（聚焦边框、光标与选区）。
 /// Accent color for the active theme (focus border, caret and selection).
-fn accent_color() -> u32 {
-    if light_theme() {
-        LIGHT_ACCENT
-    } else {
-        DARK_ACCENT
-    }
+pub fn accent_color() -> u32 {
+    ACCENT.load(Ordering::Relaxed)
 }
 
 actions!(
@@ -132,9 +152,7 @@ pub enum InputEvent {
 /// 把输入清洗为单行文本（去换行与控制字符）。
 /// Cleans input into a single line without newlines or control characters.
 fn clean_single_line(text: &str) -> String {
-    text.replace('\n', " ")
-        .replace('\r', " ")
-        .replace('\t', " ")
+    text.replace(['\n', '\r', '\t'], " ")
 }
 
 pub struct TextInput {
@@ -151,7 +169,8 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     last_scroll_x: Pixels,
     is_selecting: bool,
-    on_enter: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    on_enter: Option<EnterCallback>,
+    on_paste: Option<PasteCallback>,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -182,6 +201,7 @@ impl TextInput {
             last_scroll_x: px(0.0),
             is_selecting: false,
             on_enter: None,
+            on_paste: None,
         }
     }
 
@@ -227,8 +247,16 @@ impl TextInput {
 
     /// 设置按下回车时调用的回调。
     /// Sets the callback invoked when Enter is pressed.
-    pub fn set_on_enter(&mut self, callback: Rc<dyn Fn(&mut Window, &mut App)>) {
+    pub fn set_on_enter(&mut self, callback: EnterCallback) {
         self.on_enter = Some(callback);
+    }
+
+    /// 设置粘贴图片 / 文件时的回调；设置后，剪贴板含图片或文件路径时优先交给宿主管辖，
+    /// 不再把文件路径当作纯文本插入。
+    /// Sets the callback for pasted images / files; when present, media in the clipboard is
+    /// forwarded to the host instead of inserting file paths as plain text.
+    pub fn set_on_paste(&mut self, callback: PasteCallback) {
+        self.on_paste = Some(callback);
     }
 
     /// 替换文本、把光标移到末尾并请求重绘。
@@ -391,10 +419,31 @@ impl TextInput {
         window.show_character_palette();
     }
 
-    /// 粘贴剪贴板文本。
-    /// Handles Paste: inserts clipboard text.
+    /// 粘贴剪贴板内容：图片与复制的文件交给宿主回调，其余文本按普通文本插入。
+    /// Handles Paste: images and copied files go to the host callback; text is inserted normally.
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if let Some(callback) = self.on_paste.clone() {
+            let media = PastedMedia::from_entries(item.entries());
+            if !media.is_empty() {
+                self.log_edit(
+                    "粘贴媒体",
+                    &format!(
+                        "{} 张图片 / {} 个文件",
+                        media.images.len(),
+                        media.paths.len()
+                    ),
+                );
+                let window_handle = window.window_handle();
+                cx.defer(move |cx| {
+                    let _ = window_handle.update(cx, |_, window, cx| callback(media, window, cx));
+                });
+                return;
+            }
+        }
+        if let Some(text) = item.text() {
             let cleaned = clean_single_line(&text);
             self.log_edit("粘贴", &cleaned);
             self.replace_text_in_range(None, &cleaned, window, cx);
