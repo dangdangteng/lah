@@ -30,8 +30,6 @@ const UPGRADE_TIMEOUT: Duration = Duration::from_secs(600);
 pub enum VersionSource {
     /// `npm view <package> version`
     Npm(&'static str),
-    /// `<resolved command> <args>` (e.g. `qoderclicn update --check`)
-    CheckArgs(&'static str),
     /// No reliable public version source; do not claim an update is available.
     None,
 }
@@ -96,16 +94,9 @@ pub struct UpgradeResult {
 pub fn version_source(provider: Provider) -> VersionSource {
     match provider {
         Provider::Pi => VersionSource::Npm("@earendil-works/pi-coding-agent"),
-        Provider::Qoder => VersionSource::CheckArgs("update --check"),
-        Provider::Claude => VersionSource::Npm("@anthropic-ai/claude-code"),
-        Provider::WorkBuddy => VersionSource::Npm("@tencent-ai/codebuddy-code"),
         Provider::Codex => VersionSource::Npm("@openai/codex"),
         Provider::Gemini => VersionSource::Npm("@google/gemini-cli"),
-        Provider::Qwen => VersionSource::Npm("@qwen-code/qwen-code"),
-        Provider::OpenCode => VersionSource::Npm("@opencode/cli"),
-        Provider::Lac | Provider::Kimi | Provider::Dsh | Provider::Custom | Provider::Legacy => {
-            VersionSource::None
-        }
+        Provider::Lac | Provider::Custom | Provider::Legacy => VersionSource::None,
     }
 }
 
@@ -122,10 +113,8 @@ pub fn update_command(provider: Provider, command: &str) -> String {
     let quoted = shell_quote(&cmd);
     match provider {
         Provider::Pi => format!("{quoted} update --self"),
-        Provider::Qoder => format!("{quoted} update"),
-        Provider::WorkBuddy => format!("{quoted} update"),
-        Provider::OpenCode => format!("{quoted} upgrade"),
-        Provider::Lac => format!("{quoted} update"),
+        // lac 没有 update 子命令（本地构建 / 压缩包分发，版本源为 None），不给无效命令。
+        Provider::Lac => String::new(),
         _ => provider.install_command().to_string(),
     }
 }
@@ -233,31 +222,6 @@ fn split_prerelease(version: &str) -> (&str, Option<&str>) {
         Some(index) => (&version[..index], Some(&version[index + 1..])),
         None => (version, None),
     }
-}
-
-/// Parses the version printed by a CLI's `--check` command.
-/// Understands `Update available: 1.2.5 -> 1.2.6`, `Latest version: 1.2.6`
-/// and generic `v1.2.6` output.
-pub fn parse_check_output(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("up to date") || lower.contains("already latest") {
-            return None;
-        }
-        if let Some(arrow) = line.find("->")
-            && let Some(version) = parse_version(&line[arrow + 2..])
-        {
-            return Some(version);
-        }
-        if (lower.contains("latest")
-            || lower.contains("available")
-            || lower.contains("new version"))
-            && let Some(version) = parse_version(line)
-        {
-            return Some(version);
-        }
-    }
-    None
 }
 
 /// Runs `/bin/sh -c <command>` with a timeout, returning combined output.
@@ -383,8 +347,8 @@ pub fn local_version(provider: Provider, command: &str) -> Result<Option<String>
 /// Queries the latest published version from the provider's official source.
 pub fn latest_version(
     provider: Provider,
-    command: &str,
-    local: Option<&str>,
+    _command: &str,
+    _local: Option<&str>,
 ) -> Result<Option<String>, String> {
     match version_source(provider) {
         VersionSource::None => Err("该 CLI 暂不支持自动检查更新".to_string()),
@@ -394,20 +358,6 @@ pub fn latest_version(
                 LATEST_LOOKUP_TIMEOUT,
             )?;
             Ok(parse_version(&output))
-        }
-        VersionSource::CheckArgs(args) => {
-            let path = runner::resolve_command(provider, command)?;
-            let mut parts = args.split_whitespace();
-            let mut owned: Vec<String> = Vec::new();
-            for part in parts.by_ref() {
-                owned.push(part.to_string());
-            }
-            let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-            let output = run_program(&path, &refs, LATEST_LOOKUP_TIMEOUT)?;
-            match parse_check_output(&output) {
-                Some(version) => Ok(Some(version)),
-                None => Ok(local.map(str::to_string)),
-            }
         }
     }
 }
@@ -486,8 +436,8 @@ mod tests {
     #[test]
     fn parses_common_version_strings() {
         assert_eq!(parse_version("1.11.0"), Some("1.11.0".into()));
-        assert_eq!(parse_version("opencode v2.6.7"), Some("2.6.7".into()));
-        assert_eq!(parse_version("Qoder CLI CN 1.2.5"), Some("1.2.5".into()));
+        assert_eq!(parse_version("gemini v2.6.7"), Some("2.6.7".into()));
+        assert_eq!(parse_version("Gemini CLI 1.2.5"), Some("1.2.5".into()));
         assert_eq!(parse_version("2.191.9 (abc123)"), Some("2.191.9".into()));
         assert_eq!(parse_version("0.2.2-rc.5"), Some("0.2.2-rc.5".into()));
         assert_eq!(parse_version("no version here"), None);
@@ -503,26 +453,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_check_output() {
-        let check = "Checking for updates...\nUpdate available: 1.2.5 -> 1.2.6\n";
-        assert_eq!(parse_check_output(check), Some("1.2.6".into()));
-        assert_eq!(parse_check_output("You are up to date"), None);
-    }
-
-    #[test]
     fn builds_native_upgrade_commands() {
         assert_eq!(update_command(Provider::Pi, "pi"), "pi update --self");
+        assert!(update_command(Provider::Lac, "lac").is_empty());
         assert_eq!(
-            update_command(Provider::Qoder, "qoderclicn"),
-            "qoderclicn update"
-        );
-        assert_eq!(
-            update_command(Provider::OpenCode, "opencode"),
-            "opencode upgrade"
-        );
-        assert_eq!(
-            update_command(Provider::WorkBuddy, "/Users/a/.local/bin/codebuddy"),
-            "/Users/a/.local/bin/codebuddy update"
+            update_command(Provider::Codex, "codex"),
+            "npm install -g @openai/codex"
         );
         assert_eq!(version_source(Provider::Custom), VersionSource::None);
     }
@@ -538,16 +474,8 @@ mod tests {
                 command: "pi".into(),
             },
             UpdateTarget {
-                provider: Provider::Qoder,
-                command: "qoderclicn".into(),
-            },
-            UpdateTarget {
-                provider: Provider::WorkBuddy,
-                command: "codebuddy".into(),
-            },
-            UpdateTarget {
-                provider: Provider::OpenCode,
-                command: "opencode".into(),
+                provider: Provider::Codex,
+                command: "codex".into(),
             },
         ];
         for status in check_targets(&targets) {

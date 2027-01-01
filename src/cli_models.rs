@@ -44,22 +44,9 @@ fn probe_steps(provider: Provider) -> &'static [ProbeStep] {
             (&["--list-models"], ParseMode::List),
             (&["--help"], ParseMode::HelpSupported),
         ],
-        Provider::Qoder => &[
-            (&["--list-models"], ParseMode::List),
-            (&["--help"], ParseMode::HelpSupported),
-        ],
-        Provider::OpenCode => &[
-            (&["models"], ParseMode::List),
-            (&["--help"], ParseMode::HelpSupported),
-        ],
         Provider::Lac => &[(&["doctor"], ParseMode::LacDoctor)],
-        Provider::WorkBuddy
-        | Provider::Claude
-        | Provider::Codex
-        | Provider::Gemini
-        | Provider::Qwen
-        | Provider::Kimi => &[(&["--help"], ParseMode::HelpSupported)],
-        Provider::Dsh | Provider::Custom | Provider::Legacy => &[],
+        Provider::Codex | Provider::Gemini => &[(&["--help"], ParseMode::HelpSupported)],
+        Provider::Custom | Provider::Legacy => &[],
     }
 }
 
@@ -308,20 +295,20 @@ mod tests {
     fn parse_list_reads_first_column_and_skips_headers() {
         let list = "MODEL  DESCRIPTION\n\
             -------------------------\n\
-            anthropic/claude-sonnet-4-5  Sonnet\n\
+            anthropic/sonnet-4-5  Sonnet\n\
             | openai/gpt-5.4 | GPT |\n\
             -bad-option  flag\n\
             # comment\n";
         assert_eq!(
             parse_list(list),
-            vec!["anthropic/claude-sonnet-4-5", "openai/gpt-5.4"]
+            vec!["anthropic/sonnet-4-5", "openai/gpt-5.4"]
         );
     }
 
     #[test]
     fn parse_rejects_invalid_or_empty_output() {
         assert!(parse_supported_list("no model list here").is_empty());
-        assert!(parse_list("Not logged in. Run `qoderclicn login`").is_empty());
+        assert!(parse_list("Not logged in. Run `cli login`").is_empty());
         assert!(parse_output("Currently supported: (a b c)", ParseMode::HelpSupported).is_empty());
     }
 
@@ -345,7 +332,7 @@ mod tests {
                 "{provider:?} probe steps must match supports_model"
             );
         }
-        assert!(probe_steps(Provider::Dsh).is_empty());
         assert!(probe_steps(Provider::Custom).is_empty());
+        assert!(probe_steps(Provider::Legacy).is_empty());
     }
 }

@@ -1,6 +1,6 @@
-//! 持久化任务队列与重启恢复：把用户、通知、定时与命令行任务纳入统一状态机。
+//! 持久化任务队列与重启恢复：把用户、定时、群任务与命令行任务纳入统一状态机。
 //! Persistent task queue and restart recovery: a unified state machine for manual,
-//! notification, scheduled and CLI-submitted tasks.
+//! scheduled, group and CLI-submitted tasks.
 
 use crate::config;
 use serde::{Deserialize, Serialize};
@@ -16,8 +16,6 @@ pub const MAX_TASKS: usize = 500;
 pub const MAX_PROMPT_CHARS: usize = 12_000;
 /// Maximum stored characters of one task error message.
 pub const MAX_ERROR_CHARS: usize = 2_000;
-/// Maximum rule ids carried along a notification chain.
-pub const MAX_CHAIN_RULES: usize = 16;
 /// Maximum automatic retries for a failed task.
 pub const MAX_RETRIES: u32 = 3;
 /// File name inside the private configuration directory.
@@ -61,8 +59,6 @@ pub enum TaskSource {
     /// Submitted from the chat composer.
     #[default]
     Manual,
-    /// Triggered by a completed-notification rule.
-    Notify,
     /// Triggered by a schedule.
     Schedule,
     /// Submitted through the CLI subcommand / IPC bridge.
@@ -77,7 +73,6 @@ impl TaskSource {
     pub fn label(self) -> &'static str {
         match self {
             TaskSource::Manual => "手动",
-            TaskSource::Notify => "通知",
             TaskSource::Schedule => "定时",
             TaskSource::Cli => "命令行",
             TaskSource::Group => "群任务",
@@ -109,9 +104,6 @@ pub struct TaskRecord {
     /// Current lifecycle state.
     #[serde(default)]
     pub status: TaskStatus,
-    /// Notification rule ids already used along this chain.
-    #[serde(default)]
-    pub chain_used: Vec<String>,
     /// Unix seconds when the task was created.
     #[serde(default)]
     pub created_at: u64,
@@ -169,21 +161,6 @@ impl Default for TasksFile {
     }
 }
 
-/// A queued notification restored from disk on startup.
-#[derive(Clone, Debug)]
-pub struct QueuedNotify {
-    /// Id of the persisted task backing this notification.
-    pub task_id: String,
-    /// Target bot id.
-    pub target_bot_id: String,
-    /// Source bot name used as the speaker prefix.
-    pub source_name: String,
-    /// Expanded notification text.
-    pub prompt: String,
-    /// Rule ids already consumed along this chain.
-    pub chain_used: Vec<String>,
-}
-
 /// Summary counts of task statuses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TaskCounts {
@@ -236,7 +213,18 @@ pub fn tasks_path() -> Result<PathBuf, String> {
 pub fn load_tasks(dir: &Path) -> TasksFile {
     let path = dir.join(TASKS_FILE_NAME);
     let mut file = match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str::<TasksFile>(&text).unwrap_or_default(),
+        Ok(text) => {
+            // 旧版通知（自我对话）任务已随功能移除：加载时丢弃 source = "notify" 的历史记录，
+            // 避免旧文件因未知来源枚举而使整个队列回退为空。
+            let mut value: serde_json::Value =
+                serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+            if let Some(tasks) = value.get_mut("tasks").and_then(|v| v.as_array_mut()) {
+                tasks.retain(|task| task.get("source").and_then(|s| s.as_str()) != Some("notify"));
+                serde_json::from_value::<TasksFile>(value).unwrap_or_default()
+            } else {
+                TasksFile::default()
+            }
+        }
         Err(_) => TasksFile::default(),
     };
     sanitize(&mut file);
@@ -291,10 +279,6 @@ pub fn sanitize(file: &mut TasksFile) {
         task.speaker = config::clip_chars(&task.speaker, 256);
         task.bot_name = config::clip_chars(&task.bot_name, 120);
         task.checkpoint_id = config::clip_chars(&task.checkpoint_id, 120);
-        task.chain_used = std::mem::take(&mut task.chain_used)
-            .into_iter()
-            .take(MAX_CHAIN_RULES)
-            .collect();
         task.max_retries = task.max_retries.min(MAX_RETRIES);
         // A run interrupted by an app restart is put back into the queue so it
         // can be recovered on the next launch.
@@ -333,7 +317,6 @@ pub struct NewTask {
     pub prompt: String,
     pub speaker: String,
     pub source: TaskSource,
-    pub chain_used: Vec<String>,
     pub max_retries: u32,
 }
 
@@ -348,7 +331,6 @@ pub fn enqueue(file: &mut TasksFile, req: NewTask) -> TaskRecord {
         speaker: req.speaker,
         source: req.source,
         status: TaskStatus::Queued,
-        chain_used: req.chain_used,
         created_at: unix_now(),
         started_at: None,
         finished_at: None,
@@ -426,26 +408,6 @@ pub fn remove_by_id(file: &mut TasksFile, id: &str) -> bool {
     let before = file.tasks.len();
     file.tasks.retain(|task| task.id != id);
     file.tasks.len() != before
-}
-
-/// 提取重启后需要恢复的通知任务（按创建顺序）。
-/// Extracts queued notification tasks that must be restored after restart.
-pub fn pending_notify_jobs(file: &TasksFile) -> Vec<QueuedNotify> {
-    file.tasks
-        .iter()
-        .filter(|task| task.status == TaskStatus::Queued && task.source == TaskSource::Notify)
-        .map(|task| QueuedNotify {
-            task_id: task.id.clone(),
-            target_bot_id: task.bot_id.clone(),
-            source_name: task
-                .speaker
-                .strip_prefix("通知 · ")
-                .unwrap_or(&task.speaker)
-                .to_string(),
-            prompt: task.prompt.clone(),
-            chain_used: task.chain_used.clone(),
-        })
-        .collect()
 }
 
 /// 统计各状态的任务数量。

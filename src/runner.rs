@@ -4,7 +4,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -22,9 +22,6 @@ pub const STDERR_CAP: usize = 64 * 1024;
 pub const STRUCTURED_RAW_CAP: usize = 8 * 1024 * 1024;
 /// Diagnostic lines decoded from a structured stream are capped separately.
 pub const STRUCTURED_LOG_CAP: usize = 16 * 1024;
-
-const BUNDLED_DSH: &str =
-    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh";
 
 #[derive(Clone, Debug)]
 pub struct CliDetection {
@@ -80,10 +77,6 @@ fn extra_path_dirs() -> Vec<PathBuf> {
         dirs.push(home.join(".pi/agent/bin"));
         dirs.push(home.join(".local/bin"));
         dirs.push(home.join("bin"));
-        dirs.push(home.join(".qoder-cn/bin"));
-        dirs.push(home.join(".claude/local"));
-        dirs.push(home.join(".opencode/bin"));
-        dirs.push(home.join(".kimi/bin"));
         dirs.push(home.join(".cursor/bin"));
     }
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
@@ -204,7 +197,7 @@ pub fn install_cli(provider: Provider) -> Result<InstallResult, String> {
 
 /// 在增强后的搜索路径中解析 CLI 可执行文件。
 /// Resolves the CLI executable in the augmented search path.
-pub fn resolve_command(provider: Provider, command: &str) -> Result<PathBuf, String> {
+pub fn resolve_command(_provider: Provider, command: &str) -> Result<PathBuf, String> {
     let raw = command.trim();
     if raw.is_empty() {
         return Err("未填写命令".to_string());
@@ -224,21 +217,7 @@ pub fn resolve_command(provider: Provider, command: &str) -> Result<PathBuf, Str
         return Err(format!("不可执行或不存在：{}", config::shorten_home(&path)));
     }
 
-    let mut names = vec![raw.to_string()];
-    if provider == Provider::Qoder {
-        if raw == "qoderclicn" {
-            names.push("qodercn".to_string());
-        } else if raw == "qodercn" {
-            names.push("qoderclicn".to_string());
-        }
-    }
-    if provider == Provider::WorkBuddy {
-        if raw == "codebuddy" {
-            names.push("cbc".to_string());
-        } else if raw == "cbc" {
-            names.push("codebuddy".to_string());
-        }
-    }
+    let names = vec![raw.to_string()];
 
     let dirs = augmented_path_dirs();
     for name in &names {
@@ -250,15 +229,8 @@ pub fn resolve_command(provider: Provider, command: &str) -> Result<PathBuf, Str
         }
     }
 
-    if provider == Provider::Dsh && raw == "dsh" {
-        let bundled = PathBuf::from(BUNDLED_DSH);
-        if is_executable_file(&bundled) {
-            return Ok(bundled);
-        }
-    }
-
     Err(format!(
-        "未在 PATH 中找到 `{raw}`（已检查 ~/.pi/agent/bin、~/.local/bin、~/bin、~/.qoder-cn/bin、/opt/homebrew/bin、/usr/local/bin、/opt/local/bin 与当前 PATH）"
+        "未在 PATH 中找到 `{raw}`（已检查 ~/.pi/agent/bin、~/.local/bin、~/bin、/opt/homebrew/bin、/usr/local/bin、/opt/local/bin 与当前 PATH）"
     ))
 }
 
@@ -670,6 +642,22 @@ fn build_custom_args(
     }
 }
 
+/// 每次调用递增的实例序号，保证同一进程内并发调用（含内部任务）的 lac 日志也能区分。
+/// Per-invocation sequence number so concurrent runs in one process stay distinguishable in lac logs.
+static LAC_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// lac 实例名：进程号 + 递增序号（并带上机器人 id），保证并发调用的日志可区分。
+/// Instance name for lac: process id + sequence (plus bot id) so concurrent runs stay distinguishable in lac's JSONL logs.
+fn lac_instance_name(bot: &BotConfig) -> String {
+    let seq = LAC_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let id = bot.id.trim();
+    if id.is_empty() {
+        format!("isme-{}-{seq}", std::process::id())
+    } else {
+        format!("isme-{id}-{}-{seq}", std::process::id())
+    }
+}
+
 fn build_invocation_inner(bot: &BotConfig, structured: bool) -> Result<Invocation, String> {
     validate_bot(bot)?;
     let remote = bot.is_remote();
@@ -694,7 +682,6 @@ fn build_invocation_inner(bot: &BotConfig, structured: bool) -> Result<Invocatio
     let model = bot.model.trim();
     let thinking = bot.thinking.trim();
     let permission = bot.permission_mode.trim();
-    let approval = bot.approval_policy.trim();
     let system_prompt = bot.system_prompt.trim();
     let max_turns = bot.max_turns.trim();
 
@@ -750,186 +737,6 @@ fn build_invocation_inner(bot: &BotConfig, structured: bool) -> Result<Invocatio
             args.push("--".to_string());
             prompt_arg = true;
         }
-        Provider::Qoder => {
-            // `--tools` accepts several values, so it must be terminated by `-p` or `--`.
-            if structured {
-                args.push("--output-format".to_string());
-                args.push("stream-json".to_string());
-            }
-            match bot.tools_preset.as_str() {
-                "read_only" => {
-                    args.push("--tools".to_string());
-                    args.push("Read,Grep,Glob".to_string());
-                    args.push("--allowed-tools".to_string());
-                    args.push("Read,Grep,Glob".to_string());
-                }
-                "no_tools" => {
-                    args.push("--tools".to_string());
-                    args.push(String::new());
-                }
-                "custom" => {
-                    let allow = bot.tools_allow.trim();
-                    let deny = bot.tools_deny.trim();
-                    if !allow.is_empty() {
-                        args.push("--allowed-tools".to_string());
-                        args.push(allow.to_string());
-                    }
-                    if !deny.is_empty() {
-                        args.push("--disallowed-tools".to_string());
-                        args.push(deny.to_string());
-                    }
-                }
-                _ => {}
-            }
-            if !model.is_empty() {
-                args.push("--model".to_string());
-                args.push(model.to_string());
-            }
-            if !thinking.is_empty() {
-                args.push("--reasoning-effort".to_string());
-                args.push(thinking.to_string());
-            }
-            if !permission.is_empty() {
-                args.push("--permission-mode".to_string());
-                args.push(permission.to_string());
-            }
-            if !system_prompt.is_empty() {
-                args.push("--append-system-prompt".to_string());
-                args.push(system_prompt.to_string());
-            }
-            if !max_turns.is_empty() {
-                args.push("--max-turns".to_string());
-                args.push(max_turns.to_string());
-            }
-            args.push("--no-session-persistence".to_string());
-            args.extend(extra);
-            args.push("-p".to_string());
-            args.push("--".to_string());
-            prompt_arg = true;
-        }
-        Provider::Dsh => {
-            args.push("--profile".to_string());
-            args.push("headless".to_string());
-            if structured {
-                args.push("--json".to_string());
-            }
-            if !permission.is_empty() {
-                args.push("--permission-mode".to_string());
-                args.push(permission.to_string());
-            }
-            if !approval.is_empty() {
-                args.push("--approval-policy".to_string());
-                args.push(approval.to_string());
-            }
-            args.extend(extra);
-            stdin_prompt = true;
-        }
-        Provider::WorkBuddy => {
-            if structured {
-                args.push("--output-format".to_string());
-                args.push("stream-json".to_string());
-                args.push("--verbose".to_string());
-                args.push("--include-partial-messages".to_string());
-            }
-            if !model.is_empty() {
-                args.push("--model".to_string());
-                args.push(model.to_string());
-            }
-            if !permission.is_empty() {
-                args.push("--permission-mode".to_string());
-                args.push(permission.to_string());
-            }
-            match bot.tools_preset.as_str() {
-                "read_only" => {
-                    args.push("--allowedTools".to_string());
-                    args.push("Read,Grep,Glob".to_string());
-                }
-                "no_tools" => {
-                    args.push("--tools".to_string());
-                    args.push(String::new());
-                }
-                "custom" => {
-                    let allow = bot.tools_allow.trim();
-                    let deny = bot.tools_deny.trim();
-                    if !allow.is_empty() {
-                        args.push("--allowedTools".to_string());
-                        args.push(allow.to_string());
-                    }
-                    if !deny.is_empty() {
-                        args.push("--disallowedTools".to_string());
-                        args.push(deny.to_string());
-                    }
-                }
-                _ => {}
-            }
-            if !system_prompt.is_empty() {
-                args.push("--append-system-prompt".to_string());
-                args.push(system_prompt.to_string());
-            }
-            if !max_turns.is_empty() {
-                args.push("--max-turns".to_string());
-                args.push(max_turns.to_string());
-            }
-            args.push("--no-session-persistence".to_string());
-            args.extend(extra);
-            args.push("-p".to_string());
-            prompt_arg = true;
-        }
-        Provider::Claude => {
-            if structured {
-                args.push("--output-format".to_string());
-                args.push("stream-json".to_string());
-                args.push("--verbose".to_string());
-                args.push("--include-partial-messages".to_string());
-            }
-            if !model.is_empty() {
-                args.push("--model".to_string());
-                args.push(model.to_string());
-            }
-            if !thinking.is_empty() {
-                args.push("--effort".to_string());
-                args.push(thinking.to_string());
-            }
-            if !permission.is_empty() {
-                args.push("--permission-mode".to_string());
-                args.push(permission.to_string());
-            }
-            match bot.tools_preset.as_str() {
-                "read_only" => {
-                    args.push("--allowedTools".to_string());
-                    args.push("Read,Grep,Glob".to_string());
-                }
-                "no_tools" => {
-                    args.push("--tools".to_string());
-                    args.push(String::new());
-                }
-                "custom" => {
-                    let allow = bot.tools_allow.trim();
-                    let deny = bot.tools_deny.trim();
-                    if !allow.is_empty() {
-                        args.push("--allowedTools".to_string());
-                        args.push(allow.to_string());
-                    }
-                    if !deny.is_empty() {
-                        args.push("--disallowedTools".to_string());
-                        args.push(deny.to_string());
-                    }
-                }
-                _ => {}
-            }
-            if !system_prompt.is_empty() {
-                args.push("--append-system-prompt".to_string());
-                args.push(system_prompt.to_string());
-            }
-            if !max_turns.is_empty() {
-                args.push("--max-turns".to_string());
-                args.push(max_turns.to_string());
-            }
-            args.push("--no-session-persistence".to_string());
-            args.extend(extra);
-            args.push("-p".to_string());
-            stdin_prompt = true;
-        }
         Provider::Codex => {
             args.push("exec".to_string());
             if !model.is_empty() {
@@ -962,54 +769,24 @@ fn build_invocation_inner(bot: &BotConfig, structured: bool) -> Result<Invocatio
             args.push("-p".to_string());
             prompt_arg = true;
         }
-        Provider::Qwen => {
-            if structured {
-                args.push("--output-format".to_string());
-                args.push("stream-json".to_string());
-            }
-            if !model.is_empty() {
-                args.push("--model".to_string());
-                args.push(model.to_string());
-            }
-            if !permission.is_empty() {
-                args.push("--approval-mode".to_string());
-                args.push(permission.to_string());
-            }
-            if !system_prompt.is_empty() {
-                args.push("--append-system-prompt".to_string());
-                args.push(system_prompt.to_string());
-            }
-            if !max_turns.is_empty() {
-                args.push("--max-session-turns".to_string());
-                args.push(max_turns.to_string());
-            }
-            args.extend(extra);
-            args.push("-p".to_string());
-            prompt_arg = true;
-        }
-        Provider::Kimi => {
-            args.push("-p".to_string());
-            args.push("--stdin".to_string());
-            if !model.is_empty() {
-                args.push("-m".to_string());
-                args.push(model.to_string());
-            }
-            args.extend(extra);
-            stdin_prompt = true;
-        }
-        Provider::OpenCode => {
-            args.push("run".to_string());
-            if !model.is_empty() {
-                args.push("--model".to_string());
-                args.push(model.to_string());
-            }
-            args.extend(extra);
-            prompt_arg = true;
-        }
         Provider::Lac => {
             // 始终显式指定 inline，避免无终端时误入 TUI。
             args.push("--ui".to_string());
             args.push("inline".to_string());
+            // 每次任务都是独立的一次性调用：不写 ~/.lac/sessions、不建锁文件。
+            args.push("--no-session".to_string());
+            // 唯一实例名写进 lac 日志的 instance 字段（--no-session 时并发进程共用
+            // ephemeral 会话，用量归属需要靠 instance 区分）。
+            let has_instance = extra.iter().any(|arg| {
+                arg == "--instance"
+                    || arg == "--name"
+                    || arg.starts_with("--instance=")
+                    || arg.starts_with("--name=")
+            });
+            if !has_instance {
+                args.push("--instance".to_string());
+                args.push(lac_instance_name(bot));
+            }
             if !permission.is_empty() {
                 args.push("--approval".to_string());
                 args.push(permission.to_string());
@@ -1044,10 +821,7 @@ fn build_invocation_inner(bot: &BotConfig, structured: bool) -> Result<Invocatio
     let stream = if structured {
         match bot.provider {
             Provider::Pi => StreamFormat::Pi,
-            Provider::Qoder => StreamFormat::Qoder,
-            Provider::Dsh => StreamFormat::Dsh,
-            Provider::Claude | Provider::WorkBuddy => StreamFormat::Qoder,
-            Provider::Gemini | Provider::Qwen => StreamFormat::Gemini,
+            Provider::Gemini => StreamFormat::Gemini,
             Provider::Lac => StreamFormat::Lac,
             _ => StreamFormat::Plain,
         }
@@ -1483,6 +1257,9 @@ impl Cleaner {
 struct Pump {
     decoder: Utf8Decoder,
     cleaner: Cleaner,
+    /// 仅 lac 的 stderr 使用：丢弃思考、工具轨迹与统计行，只保留真实错误。
+    /// Used for lac stderr only: drops thinking, tool traces and stats lines, keeping real errors.
+    lac_stderr: Option<crate::stream::LacStderrFilter>,
     sent: usize,
     truncated: bool,
 }
@@ -1490,12 +1267,22 @@ struct Pump {
 impl Pump {
     /// 为单个输出流创建一个空的转发状态。
     /// Creates an empty forwarding state for one output stream.
-    fn new() -> Self {
+    fn new(lac_stderr: bool) -> Self {
         Pump {
             decoder: Utf8Decoder::default(),
             cleaner: Cleaner::default(),
+            lac_stderr: lac_stderr.then(crate::stream::LacStderrFilter::default),
             sent: 0,
             truncated: false,
+        }
+    }
+
+    /// 按需过滤一段输出（目前只有 lac 的 stderr 过滤）。
+    /// Filters one chunk when configured (currently only lac stderr).
+    fn filter(&mut self, text: &str) -> String {
+        match self.lac_stderr.as_mut() {
+            Some(filter) => filter.push(text),
+            None => text.to_string(),
         }
     }
 
@@ -1553,9 +1340,10 @@ fn spawn_pump<R: Read + Send + 'static>(
     stdout: bool,
     cap: usize,
     tx: Sender<RunEvent>,
+    lac_stderr: bool,
 ) -> thread::JoinHandle<bool> {
     thread::spawn(move || {
-        let mut pump = Pump::new();
+        let mut pump = Pump::new(lac_stderr);
         let mut usage = crate::usage::UsageScanner::new();
         let mut buf = [0u8; 8192];
         let mut receiver_open = true;
@@ -1571,7 +1359,8 @@ fn spawn_pump<R: Read + Send + 'static>(
                     if stdout && !emit_usage(&mut usage, &cleaned, &tx) {
                         receiver_open = false;
                     }
-                    if !pump.forward(&cleaned, stdout, cap, &tx) {
+                    let text = pump.filter(&cleaned);
+                    if !pump.forward(&text, stdout, cap, &tx) {
                         receiver_open = false;
                     }
                 }
@@ -1585,12 +1374,20 @@ fn spawn_pump<R: Read + Send + 'static>(
             if stdout {
                 let _ = emit_usage(&mut usage, &cleaned, &tx);
             }
-            let _ = pump.forward(&cleaned, stdout, cap, &tx);
+            let text = pump.filter(&cleaned);
+            let _ = pump.forward(&text, stdout, cap, &tx);
             let cleaned = pump.cleaner.finish();
             if stdout {
                 let _ = emit_usage(&mut usage, &cleaned, &tx);
             }
-            let _ = pump.forward(&cleaned, stdout, cap, &tx);
+            let text = pump.filter(&cleaned);
+            let _ = pump.forward(&text, stdout, cap, &tx);
+            let tail = pump
+                .lac_stderr
+                .as_mut()
+                .map(crate::stream::LacStderrFilter::finish)
+                .unwrap_or_default();
+            let _ = pump.forward(&tail, stdout, cap, &tx);
             if stdout && let Some(sample) = usage.finish() {
                 let _ = tx.try_send(RunEvent::Usage(sample));
             }
@@ -1885,15 +1682,17 @@ pub fn spawn_run(
 
     let stdout_handle = child.stdout.take().map(|stdout| {
         if invocation.stream == StreamFormat::Plain {
-            spawn_pump(stdout, true, STDOUT_CAP, tx.clone())
+            spawn_pump(stdout, true, STDOUT_CAP, tx.clone(), false)
         } else {
             spawn_structured_pump(stdout, invocation.stream, tx.clone())
         }
     });
+    // lac 在 stdout 非 TTY 时把思考、工具轨迹与统计行写到 stderr；只把真实错误转发到界面。
+    let lac_stderr = invocation.stream == StreamFormat::Lac;
     let stderr_handle = child
         .stderr
         .take()
-        .map(|stderr| spawn_pump(stderr, false, STDERR_CAP, tx.clone()));
+        .map(|stderr| spawn_pump(stderr, false, STDERR_CAP, tx.clone(), lac_stderr));
 
     if invocation.timeout_secs > 0 {
         let control_timeout = Arc::clone(&control);

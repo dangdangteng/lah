@@ -57,17 +57,6 @@ impl PromptBudget {
     }
 }
 
-/// 生成请求前预算拆分：记忆按字节/字符数估算，避免每次重绘读取全文。
-/// Builds the pre-flight budget split; memory is estimated from byte size so renders stay cheap.
-pub fn estimate_prompt(
-    fixed: &str,
-    skills_text: &str,
-    memory_bytes: usize,
-    task: &str,
-) -> PromptBudget {
-    estimate_prompt_calibrated(fixed, skills_text, memory_bytes, task, 1.0)
-}
-
 /// 带真实 usage 校准系数的请求前预算拆分。
 /// Builds the pre-flight budget split using a calibration ratio learned from real usage.
 pub fn estimate_prompt_calibrated(
@@ -103,8 +92,8 @@ pub fn today_total(usage_file: &UsageFile) -> u64 {
         .unwrap_or(0)
 }
 
-/// 检查自动触发（定时、任务队列、通知）的每日总预算；0 表示不限制。
-/// Checks automatic triggers (schedules, queue, notifications) against the daily total budget.
+/// 检查自动触发（定时、任务队列）的每日总预算；0 表示不限制。
+/// Checks automatic triggers (schedules, queue) against the daily total budget.
 pub fn check_auto_budget(
     global: &GlobalFile,
     usage_file: &UsageFile,
@@ -347,7 +336,7 @@ mod tests {
 
     #[test]
     fn estimate_prompt_splits_sources() {
-        let b = estimate_prompt("角色", "# Skill\n正文", 4_000, "做一件事");
+        let b = estimate_prompt_calibrated("角色", "# Skill\n正文", 4_000, "做一件事", 1.0);
         assert_eq!(b.fixed, 2);
         assert!(b.skills > 0 && b.memory > 0 && b.task > 0);
         assert_eq!(b.total(), b.fixed + b.skills + b.memory + b.task);

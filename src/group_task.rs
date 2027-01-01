@@ -90,15 +90,18 @@ pub struct GroupTask {
     /// Foreign key to tasks.json (`TaskRecord.id`).
     #[serde(default)]
     pub linked_task_id: String,
-    /// Notification rule chain that produced this forwarded message, preventing notify loops.
-    #[serde(default)]
-    pub chain_used: Vec<String>,
-    /// Bot that forwarded the message to "Me"; it never claims its own forwarded task.
-    #[serde(default)]
-    pub exclude_bot_id: String,
     /// Short summary posted back to the group on completion.
     #[serde(default)]
     pub result_summary: String,
+    /// Auto-dialogue chain id; empty for ordinary user group messages.
+    #[serde(default)]
+    pub chain_id: String,
+    /// Turn number inside the auto-dialogue chain (0 for ordinary messages).
+    #[serde(default)]
+    pub chain_round: u32,
+    /// Bot excluded from claiming an autonomous continuation (the previous speaker).
+    #[serde(default)]
+    pub exclude_bot_id: String,
     #[serde(default)]
     pub created_at: u64,
     #[serde(default)]
@@ -149,6 +152,7 @@ pub struct Claimant {
 }
 
 /// Request to post a new group task.
+#[derive(Default)]
 pub struct NewGroupTask {
     pub group_id: String,
     pub group_name: String,
@@ -159,9 +163,11 @@ pub struct NewGroupTask {
     pub speaker: String,
     pub target_bot_id: String,
     pub target_bot_name: String,
-    /// Notification rule chain carried into the resulting run.
-    pub chain_used: Vec<String>,
-    /// Bot excluded from claiming this task (the forwarding bot).
+    /// Optional auto-dialogue chain id.
+    pub chain_id: String,
+    /// Turn number inside the auto-dialogue chain.
+    pub chain_round: u32,
+    /// Bot excluded from claiming an autonomous continuation.
     pub exclude_bot_id: String,
 }
 
@@ -250,44 +256,32 @@ pub fn parse_mention(
     (message.trim().to_string(), None)
 }
 
-/// Prepares a bot-to-"Me" forwarded message for group dispatch exactly like a user message.
-/// Returns `(task_prompt, target_bot_id, target_bot_name)`; returns `None` when the message
-/// is directed at the forwarding bot itself so it can never self-trigger.
-pub fn prepare_forwarded_message(
-    message: &str,
-    members: &[(String, String)],
-    exclude_bot_id: &str,
-) -> Option<(String, String, String)> {
-    let (task_prompt, mention) = parse_mention(message, members);
-    let (target_bot_id, target_bot_name) = mention.unwrap_or_default();
-    if !target_bot_id.is_empty() && target_bot_id == exclude_bot_id {
-        return None;
-    }
-    Some((task_prompt, target_bot_id, target_bot_name))
+/// Picks an idle claimant for a broadcast or `@name` directed task.
+/// Directed tasks only match the named bot and stay queued while it is busy.
+pub fn pick_claimant(members: &[Claimant], target_bot_id: &str, cursor: usize) -> Option<usize> {
+    pick_claimant_excluding(members, target_bot_id, "", cursor)
 }
 
-/// Picks an idle claimant while never choosing `exclude_bot_id` (the forwarding bot).
-/// Directed tasks targeting the excluded bot are left queued rather than self-triggering.
+/// Picks an idle claimant while refusing `exclude_bot_id` (the previous speaker in a chain).
+/// 选择空闲接单者，并排除自动对话链路中的上一位发言机器人。
 pub fn pick_claimant_excluding(
     members: &[Claimant],
     target_bot_id: &str,
-    cursor: usize,
     exclude_bot_id: &str,
+    cursor: usize,
 ) -> Option<usize> {
     if members.is_empty() {
         return None;
     }
-    let eligible =
-        |m: &Claimant| !m.busy && (exclude_bot_id.is_empty() || m.bot_id != exclude_bot_id);
     if !target_bot_id.trim().is_empty() {
         return members
             .iter()
-            .position(|m| m.bot_id == target_bot_id && eligible(m));
+            .position(|m| m.bot_id == target_bot_id && !m.busy && m.bot_id != exclude_bot_id);
     }
     let len = members.len();
     for offset in 0..len {
         let idx = (cursor + offset) % len;
-        if eligible(&members[idx]) {
+        if !members[idx].busy && members[idx].bot_id != exclude_bot_id {
             return Some(idx);
         }
     }
@@ -317,9 +311,10 @@ pub fn enqueue(file: &mut GroupTasksFile, req: NewGroupTask) -> GroupTask {
         claimed_bot_id: String::new(),
         claimed_bot_name: String::new(),
         linked_task_id: String::new(),
-        chain_used: req.chain_used,
-        exclude_bot_id: req.exclude_bot_id.trim().to_string(),
         result_summary: String::new(),
+        chain_id: config::clip_chars(req.chain_id.trim(), 120),
+        chain_round: req.chain_round,
+        exclude_bot_id: config::clip_chars(req.exclude_bot_id.trim(), 120),
         created_at: now,
         claimed_at: None,
         finished_at: None,
@@ -357,9 +352,9 @@ pub fn sanitize(file: &mut GroupTasksFile) {
         task.claimed_bot_id = config::clip_chars(task.claimed_bot_id.trim(), 120);
         task.claimed_bot_name = config::clip_chars(task.claimed_bot_name.trim(), 120);
         task.linked_task_id = config::clip_chars(task.linked_task_id.trim(), 120);
-        task.exclude_bot_id = config::clip_chars(task.exclude_bot_id.trim(), 120);
-        task.chain_used.truncate(config::NOTIFY_MAX_CHAIN);
         task.result_summary = config::clip_chars(task.result_summary.trim(), DONE_SUMMARY_CHARS);
+        task.chain_id = config::clip_chars(task.chain_id.trim(), 120);
+        task.exclude_bot_id = config::clip_chars(task.exclude_bot_id.trim(), 120);
         if task.target_bot_id.is_empty() {
             task.source = GroupTaskSource::Broadcast;
         } else {
@@ -483,10 +478,6 @@ pub struct MeQueuedItem {
     pub target_bot_id: String,
     #[serde(default)]
     pub target_bot_name: String,
-    #[serde(default)]
-    pub chain_used: Vec<String>,
-    #[serde(default)]
-    pub exclude_bot_id: String,
     /// Non-empty while handed to `group_tasks.json`, awaiting a bot claim.
     #[serde(default)]
     pub linked_group_task_id: String,
@@ -499,6 +490,12 @@ pub struct MeQueuedItem {
     pub retry_at: Option<u64>,
     #[serde(default)]
     pub attempts: u32,
+    /// Auto-dialogue chain id associated with this queued user message.
+    #[serde(default)]
+    pub chain_id: String,
+    /// Turn number inside the auto-dialogue chain (0 for the user's first message).
+    #[serde(default)]
+    pub chain_round: u32,
 }
 
 /// Persisted unexecuted queues keyed by "Me" identity id.
@@ -511,6 +508,7 @@ pub struct MeQueuesFile {
 }
 
 /// Request to enqueue one "Me" message into its dedicated execution queue.
+#[derive(Default)]
 pub struct NewMeQueueItem {
     pub me_role_id: String,
     pub group_id: String,
@@ -520,8 +518,10 @@ pub struct NewMeQueueItem {
     pub speaker: String,
     pub target_bot_id: String,
     pub target_bot_name: String,
-    pub chain_used: Vec<String>,
-    pub exclude_bot_id: String,
+    /// Optional auto-dialogue chain id.
+    pub chain_id: String,
+    /// Turn number inside the auto-dialogue chain.
+    pub chain_round: u32,
 }
 
 /// Returns the retry backoff in seconds for an attempt count.
@@ -559,13 +559,13 @@ pub fn enqueue_me_item(
         speaker: config::clip_chars(req.speaker.trim(), 80),
         target_bot_id: config::clip_chars(req.target_bot_id.trim(), 120),
         target_bot_name: config::clip_chars(req.target_bot_name.trim(), 120),
-        chain_used: req.chain_used,
-        exclude_bot_id: config::clip_chars(req.exclude_bot_id.trim(), 120),
         linked_group_task_id: String::new(),
         created_at: now,
         dispatched_at: None,
         retry_at: None,
         attempts: 0,
+        chain_id: config::clip_chars(req.chain_id.trim(), 120),
+        chain_round: req.chain_round,
     };
     file.items.push(item.clone());
     Ok(item)
@@ -602,8 +602,7 @@ pub fn sanitize_me_queues(file: &mut MeQueuesFile) {
         item.prompt = config::clip_chars(item.prompt.trim(), MAX_GROUP_MESSAGE_CHARS);
         item.target_bot_id = config::clip_chars(item.target_bot_id.trim(), 120);
         item.target_bot_name = config::clip_chars(item.target_bot_name.trim(), 120);
-        item.exclude_bot_id = config::clip_chars(item.exclude_bot_id.trim(), 120);
-        item.chain_used.truncate(config::NOTIFY_MAX_CHAIN);
+        item.chain_id = config::clip_chars(item.chain_id.trim(), 120);
         if item.me_role_id.is_empty() {
             continue;
         }

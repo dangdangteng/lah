@@ -16,16 +16,6 @@ pub const GLOBAL_VERSION: u32 = 5;
 /// `boss.json` 版本号（展示自我模块的独立配置）。
 /// Schema version of `boss.json` (the independent 展示自我 module config).
 pub const BOSS_VERSION: u32 = 1;
-/// Limits for configured bot-to-bot notification (自我对话) messages.
-pub const NOTIFY_MAX_TEMPLATE_CHARS: usize = 4000;
-pub const NOTIFY_MAX_TASK_CHARS: usize = 1000;
-pub const NOTIFY_MAX_RESULT_CHARS: usize = 6000;
-pub const NOTIFY_MAX_MESSAGE_CHARS: usize = 12000;
-/// Max characters kept for a rule's stop-condition keywords.
-pub const NOTIFY_MAX_STOP_CHARS: usize = 200;
-/// Hard safety cap on how many notification hops one chain may take.
-pub const NOTIFY_MAX_CHAIN: usize = 16;
-
 // Deep, muted tones that stay comfortable on a dark surface while keeping white
 // avatar glyphs legible.
 pub const AVATAR_COLORS: [u32; 6] = [
@@ -55,22 +45,12 @@ pub fn normalize_avatar_style(style: &str) -> String {
     }
 }
 
-const BUNDLED_DSH: &str =
-    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     Pi,
-    Dsh,
-    Qoder,
-    Claude,
-    WorkBuddy,
     Codex,
     Gemini,
-    Qwen,
-    Kimi,
-    OpenCode,
     Lac,
     /// Declarative user-defined CLI loaded from custom_clis.json.
     Custom,
@@ -86,15 +66,8 @@ impl<'de> Deserialize<'de> for Provider {
         let raw = String::deserialize(deserializer)?;
         Ok(match raw.trim().to_ascii_lowercase().as_str() {
             "pi" => Provider::Pi,
-            "dsh" => Provider::Dsh,
-            "qoder" => Provider::Qoder,
-            "claude" => Provider::Claude,
-            "workbuddy" => Provider::WorkBuddy,
             "codex" => Provider::Codex,
             "gemini" => Provider::Gemini,
-            "qwen" => Provider::Qwen,
-            "kimi" => Provider::Kimi,
-            "opencode" => Provider::OpenCode,
             "lac" => Provider::Lac,
             "custom" => Provider::Custom,
             _ => Provider::Legacy,
@@ -104,42 +77,20 @@ impl<'de> Deserialize<'de> for Provider {
 
 impl Provider {
     /// CLI providers selectable on the create page.
-    pub const ALL: [Provider; 11] = [
+    pub const ALL: [Provider; 4] = [
         Provider::Pi,
-        Provider::Dsh,
-        Provider::Qoder,
-        Provider::Claude,
-        Provider::WorkBuddy,
         Provider::Codex,
         Provider::Gemini,
-        Provider::Qwen,
-        Provider::Kimi,
-        Provider::OpenCode,
         Provider::Lac,
     ];
-
-    /// Removed CLI provider names from earlier versions, mapped to `Provider::Legacy` on load.
-    pub fn is_removed_legacy_name(raw: &str) -> bool {
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "aider" | "cursor" | "copilot" | "goose" | "crush" | "amp" | "continue"
-        )
-    }
 
     /// 返回该 Provider 的稳定配置键（与 serde 小写名称一致），用于持久化按 CLI 聚合的数据。
     /// Returns the stable config key (matching the lowercase serde name) for per-CLI persisted data.
     pub fn key(self) -> &'static str {
         match self {
             Provider::Pi => "pi",
-            Provider::Dsh => "dsh",
-            Provider::Qoder => "qoder",
-            Provider::Claude => "claude",
-            Provider::WorkBuddy => "workbuddy",
             Provider::Codex => "codex",
             Provider::Gemini => "gemini",
-            Provider::Qwen => "qwen",
-            Provider::Kimi => "kimi",
-            Provider::OpenCode => "opencode",
             Provider::Lac => "lac",
             Provider::Custom => "custom",
             Provider::Legacy => "legacy",
@@ -151,15 +102,8 @@ impl Provider {
     pub fn label(self) -> &'static str {
         match self {
             Provider::Pi => "Pi CLI",
-            Provider::Dsh => "DSH CLI",
-            Provider::Qoder => "Qoder CLI",
-            Provider::Claude => "Claude Code",
-            Provider::WorkBuddy => "WorkBuddy CLI",
             Provider::Codex => "Codex CLI",
             Provider::Gemini => "Gemini CLI",
-            Provider::Qwen => "Qwen Code",
-            Provider::Kimi => "Kimi Code",
-            Provider::OpenCode => "OpenCode",
             Provider::Lac => "Lac CLI",
             Provider::Custom => "自定义 CLI",
             Provider::Legacy => "已移除的 CLI",
@@ -171,15 +115,8 @@ impl Provider {
     pub fn default_name(self) -> &'static str {
         match self {
             Provider::Pi => "Pi 助手",
-            Provider::Dsh => "DSH 助手",
-            Provider::Qoder => "Qoder 助手",
-            Provider::Claude => "Claude 助手",
-            Provider::WorkBuddy => "WorkBuddy 助手",
             Provider::Codex => "Codex 助手",
             Provider::Gemini => "Gemini 助手",
-            Provider::Qwen => "Qwen 助手",
-            Provider::Kimi => "Kimi 助手",
-            Provider::OpenCode => "OpenCode 助手",
             Provider::Lac => "Lac 助手",
             Provider::Custom => "自定义助手",
             Provider::Legacy => "旧版机器人",
@@ -191,15 +128,8 @@ impl Provider {
     pub fn default_avatar(self) -> &'static str {
         match self {
             Provider::Pi => "P",
-            Provider::Dsh => "D",
-            Provider::Qoder => "Q",
-            Provider::Claude => "C",
-            Provider::WorkBuddy => "Wb",
             Provider::Codex => "X",
             Provider::Gemini => "G",
-            Provider::Qwen => "W",
-            Provider::Kimi => "K",
-            Provider::OpenCode => "O",
             Provider::Lac => "L",
             Provider::Custom => "自",
             Provider::Legacy => "旧",
@@ -211,15 +141,8 @@ impl Provider {
     pub fn default_color(self) -> usize {
         match self {
             Provider::Pi => 0,
-            Provider::Dsh => 4,
-            Provider::Qoder => 2,
-            Provider::Claude => 1,
-            Provider::WorkBuddy => 4,
             Provider::Codex => 5,
             Provider::Gemini => 3,
-            Provider::Qwen => 2,
-            Provider::Kimi => 0,
-            Provider::OpenCode => 3,
             Provider::Lac => 5,
             Provider::Custom => 5,
             Provider::Legacy => 5,
@@ -231,21 +154,8 @@ impl Provider {
     pub fn default_command(self) -> String {
         match self {
             Provider::Pi => "pi".to_string(),
-            Provider::Qoder => "qoderclicn".to_string(),
-            Provider::Dsh => {
-                if Path::new(BUNDLED_DSH).is_file() {
-                    BUNDLED_DSH.to_string()
-                } else {
-                    "dsh".to_string()
-                }
-            }
-            Provider::Claude => "claude".to_string(),
-            Provider::WorkBuddy => "codebuddy".to_string(),
             Provider::Codex => "codex".to_string(),
             Provider::Gemini => "gemini".to_string(),
-            Provider::Qwen => "qwen".to_string(),
-            Provider::Kimi => "kimi".to_string(),
-            Provider::OpenCode => "opencode".to_string(),
             Provider::Lac => "lac".to_string(),
             Provider::Custom => String::new(),
             Provider::Legacy => String::new(),
@@ -257,15 +167,8 @@ impl Provider {
     pub fn install_command(self) -> &'static str {
         match self {
             Provider::Pi => "curl -fsSL https://pi.dev/install.sh | sh",
-            Provider::Qoder => "curl -fsSL https://qoder.com.cn/install | bash",
-            Provider::Dsh => "",
-            Provider::Claude => "curl -fsSL https://claude.ai/install.sh | bash",
-            Provider::WorkBuddy => "npm install -g @tencent-ai/codebuddy-code",
             Provider::Codex => "npm install -g @openai/codex",
             Provider::Gemini => "npm install -g @google/gemini-cli",
-            Provider::Qwen => "npm install -g @qwen-code/qwen-code",
-            Provider::Kimi => "",
-            Provider::OpenCode => "npm install -g @opencode/cli",
             Provider::Lac => "",
             Provider::Custom => "",
             Provider::Legacy => "",
@@ -279,32 +182,11 @@ impl Provider {
             Provider::Pi => {
                 "运行 Pi 官方安装脚本，或使用 npm 安装 @earendil-works/pi-coding-agent（需要 Node.js ≥ 22.19）。可点击“一键安装”自动执行官方安装命令，也可复制命令手动安装。"
             }
-            Provider::Dsh => {
-                "DSH CLI 随 DeepSeek Harness 桌面应用提供。请安装该应用，或在“设置”里把命令改为可用的 dsh 路径（例如已加入 PATH 的 dsh）。"
-            }
-            Provider::Qoder => {
-                "运行 Qoder CLI CN 官方安装脚本。安装后的命令通常为 qoderclicn（别名 qodercn），IsMe 会同时检测这两个名称。"
-            }
-            Provider::Claude => {
-                "使用 Anthropic 官方脚本或 npm 安装 @anthropic-ai/claude-code；命令名为 claude，使用前需在终端执行 claude /login 完成登录。"
-            }
-            Provider::WorkBuddy => {
-                "腾讯官方 WorkBuddy Code CLI：使用 npm 安装 @tencent-ai/codebuddy-code，或运行官方脚本 curl -fsSL https://copilot.tencent.com/cli/install.sh | bash；命令名为 codebuddy（别名 cbc），首次使用需运行 codebuddy 完成登录。"
-            }
             Provider::Codex => {
                 "使用 npm 安装 @openai/codex 或 brew install --cask codex；命令名为 codex，首次使用需完成 OpenAI 登录或配置 API Key。"
             }
             Provider::Gemini => {
                 "使用 npm 安装 @google/gemini-cli（需要 Node.js 20+）；命令名为 gemini，首次使用需登录或配置 GEMINI_API_KEY。"
-            }
-            Provider::Qwen => {
-                "使用 npm 安装 @qwen-code/qwen-code；命令名为 qwen，首次使用需配置 DashScope / OpenAI 兼容 API Key。"
-            }
-            Provider::Kimi => {
-                "按 Kimi Code 官方文档安装 Kimi CLI（提供独立安装脚本或 uv 安装），命令名为 kimi；首次使用需执行 kimi login 或配置 API Key。"
-            }
-            Provider::OpenCode => {
-                "使用 npm 安装 @opencode/cli 或运行官方安装脚本；命令名为 opencode，首次使用可通过 opencode auth 配置模型服务商。"
             }
             Provider::Lac => {
                 "本地 lac CLI（Rust 终端编码代理）：确保 lac 已安装并在 PATH（例如 ~/.local/bin/lac），也可在“设置”里把命令改为可执行文件的绝对路径；运行 lac doctor 可做环境自检。"
@@ -323,17 +205,8 @@ impl Provider {
     pub fn docs_url(self) -> &'static str {
         match self {
             Provider::Pi => "https://pi.dev/docs/latest",
-            Provider::Qoder => "https://docs.qoder.cn/cli/overview",
-            Provider::Dsh => "",
-            Provider::Claude => "https://code.claude.com/docs/zh-CN/cli-reference",
-            Provider::WorkBuddy => "https://cloud.tencent.com/document/product/280/137026",
             Provider::Codex => "https://developers.openai.com/codex/noninteractive",
             Provider::Gemini => "https://geminicli.com/docs/cli/headless/",
-            Provider::Qwen => "https://qwenlm.github.io/qwen-code-docs/zh/users/features/headless",
-            Provider::Kimi => {
-                "https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-command.html"
-            }
-            Provider::OpenCode => "https://opencode.ai/zh/docs/cli/commands",
             Provider::Lac => "",
             Provider::Custom => "",
             Provider::Legacy => "",
@@ -345,17 +218,10 @@ impl Provider {
     pub fn usage_line(self) -> &'static str {
         match self {
             Provider::Pi => "非交互调用：pi -p -- <任务>，读取最终答复",
-            Provider::Dsh => "非交互调用：dsh --profile headless，通过 stdin 传入任务",
-            Provider::Qoder => "非交互调用：qoderclicn -p -- <任务>，读取最终答复",
-            Provider::Claude => "非交互调用：claude -p（stdin 传入任务），读取 stream-json",
-            Provider::WorkBuddy => "非交互调用：codebuddy -p <任务>，读取 stream-json",
             Provider::Codex => "非交互调用：codex exec --skip-git-repo-check -（stdin 传入任务）",
             Provider::Gemini => "非交互调用：gemini -p <任务> --output-format stream-json",
-            Provider::Qwen => "非交互调用：qwen -p <任务> --output-format stream-json",
-            Provider::Kimi => "非交互调用：kimi -p --stdin，读取最终文本答复",
-            Provider::OpenCode => "非交互调用：opencode run --model <模型> <任务>",
             Provider::Lac => {
-                "非交互调用：lac --ui inline --approval <策略> [--model <模型>] <任务>"
+                "非交互调用：lac --ui inline --no-session --approval <策略> [--model <模型>] [--max-turns <轮数>] -- <任务>"
             }
             Provider::Custom => "按自定义参数模板调用非交互 CLI（{prompt} 或 stdin 传任务）",
             Provider::Legacy => "已移除的 CLI；仅保留旧配置以便查看与清理，不再支持执行",
@@ -367,8 +233,6 @@ impl Provider {
     pub fn thinking_levels(self) -> &'static [&'static str] {
         match self {
             Provider::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-            Provider::Qoder => &["low", "medium", "high", "xhigh", "max"],
-            Provider::Claude => &["low", "medium", "high", "max"],
             _ => &[],
         }
     }
@@ -378,26 +242,8 @@ impl Provider {
     pub fn permission_modes(self) -> &'static [&'static str] {
         match self {
             Provider::Pi => &[],
-            Provider::Qoder => &[
-                "default",
-                "accept_edits",
-                "auto",
-                "dont_ask",
-                "plan",
-                "bypass_permissions",
-            ],
-            Provider::Dsh => &["read-only", "workspace-write", "danger-full-access"],
-            Provider::Claude | Provider::WorkBuddy => &[
-                "default",
-                "acceptEdits",
-                "plan",
-                "auto",
-                "dontAsk",
-                "bypassPermissions",
-            ],
             Provider::Codex => &["read-only", "workspace-write", "danger-full-access"],
             Provider::Gemini => &["default", "auto_edit", "plan", "yolo"],
-            Provider::Qwen => &["plan", "default", "auto-edit", "auto", "yolo"],
             Provider::Lac => &["auto", "prompt", "strict"],
             _ => &[],
         }
@@ -406,53 +252,39 @@ impl Provider {
     /// 返回该 CLI 支持的审批策略列表。
     /// Approval policies supported by this provider.
     pub fn approval_policies(self) -> &'static [&'static str] {
-        match self {
-            Provider::Dsh => &["ask", "never"],
-            _ => &[],
-        }
+        &[]
     }
 
     /// 该 CLI 是否支持工具预设。
     /// Whether this provider supports a tools preset.
     pub fn supports_tools_preset(self) -> bool {
-        matches!(
-            self,
-            Provider::Pi | Provider::Qoder | Provider::Claude | Provider::WorkBuddy
-        )
+        matches!(self, Provider::Pi)
     }
 
     /// 该 CLI 是否允许选择模型。
     /// Whether this provider supports model selection.
     pub fn supports_model(self) -> bool {
-        !matches!(self, Provider::Dsh)
+        matches!(
+            self,
+            Provider::Pi
+                | Provider::Codex
+                | Provider::Gemini
+                | Provider::Lac
+                | Provider::Custom
+                | Provider::Legacy
+        )
     }
 
     /// 该 CLI 是否支持单独的系统提示词。
     /// Whether this provider accepts a separate system prompt.
     pub fn supports_system_prompt(self) -> bool {
-        matches!(
-            self,
-            Provider::Pi
-                | Provider::Qoder
-                | Provider::Claude
-                | Provider::WorkBuddy
-                | Provider::Qwen
-                | Provider::Custom
-        )
+        matches!(self, Provider::Pi | Provider::Custom)
     }
 
     /// 该 CLI 是否支持最大轮数限制。
     /// Whether this provider supports a max-turns limit.
     pub fn supports_max_turns(self) -> bool {
-        matches!(
-            self,
-            Provider::Qoder
-                | Provider::Claude
-                | Provider::WorkBuddy
-                | Provider::Qwen
-                | Provider::Lac
-                | Provider::Custom
-        )
+        matches!(self, Provider::Lac | Provider::Custom)
     }
 }
 
@@ -475,11 +307,11 @@ pub struct BotConfig {
     pub extra_args: String,
     pub model: String,
     pub thinking: String,
-    /// Qoder permission mode or DSH permission preset. Empty means "let the CLI decide".
+    /// Permission mode or permission preset for CLIs that accept one. Empty means "let the CLI decide".
     pub permission_mode: String,
     /// Pi: trust project-local configuration for this process (`--approve`).
     pub approve_project: bool,
-    /// DSH approval policy (`ask` / `never`). Empty means "let the CLI decide".
+    /// Approval policy for CLIs that accept one. Empty means "let the CLI decide".
     pub approval_policy: String,
     /// default | read_only | no_tools | custom
     pub tools_preset: String,
@@ -578,7 +410,6 @@ impl BotConfig {
             model: String::new(),
             thinking: String::new(),
             permission_mode: match provider {
-                Provider::Qoder => "accept_edits".to_string(),
                 Provider::Lac => "auto".to_string(),
                 _ => String::new(),
             },
@@ -670,11 +501,10 @@ pub struct Group {
 }
 
 /// 群聊内代表用户的轻量身份「我」：每个群聊自动创建一个，拥有跨群聊唯一 ID，
-/// 与群聊输入框发出的用户消息同权同源，可作为机器人完成任务的转发目标，
-/// 既可开启出站 webhook 向外推送，也可开启入站 webhook 接收外部消息并作为「我」发到群里；
+/// 与群聊输入框发出的用户消息同权同源，可开启入站 webhook 接收外部消息并作为「我」发到群里；
 /// 群聊机器人按群聊配置的轮次 / 时间周期读取思维沉淀记忆文件。
 /// Lightweight user identity "Me" in one group chat, with a unique ID per group,
-/// supporting both outbound and inbound webhooks.
+/// supporting an inbound webhook.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeRole {
     #[serde(default)]
@@ -682,10 +512,6 @@ pub struct MeRole {
     pub group_id: String,
     #[serde(default = "default_me_role_name")]
     pub name: String,
-    #[serde(default)]
-    pub webhook_enabled: bool,
-    #[serde(default)]
-    pub webhook_url: String,
     /// 是否允许通过本机入站 webhook 接收外部消息。
     /// Whether inbound webhook delivery is enabled for this "Me".
     #[serde(default)]
@@ -699,9 +525,6 @@ pub struct MeRole {
 /// 每个群聊内「我」的默认显示名；用户发言与该身份同权同源，均显示为「我」。
 /// Default display name of the user identity in every group chat; user messages and this identity share the same name and permissions.
 pub const ME_ROLE_NAME: &str = "我";
-/// Webhook 地址最大字符数。
-/// Maximum characters of a webhook URL.
-pub const MAX_WEBHOOK_URL_CHARS: usize = 512;
 /// 入站 webhook 令牌最大字符数。
 /// Maximum characters of an inbound webhook token.
 pub const MAX_INBOUND_TOKEN_CHARS: usize = 128;
@@ -749,8 +572,6 @@ pub fn make_me_role(group_id: &str) -> MeRole {
         id,
         group_id: group_id.trim().to_string(),
         name: ME_ROLE_NAME.to_string(),
-        webhook_enabled: false,
-        webhook_url: String::new(),
         inbound_enabled: false,
         inbound_token: new_session_id(),
     }
@@ -780,113 +601,10 @@ pub fn me_inbound_url(port: u16, role: &MeRole) -> String {
     )
 }
 
-/// 校验 webhook 地址：仅允许 http/https 且有主机名，修剪并返回规范文本。
-/// Validates a webhook URL: http/https only with a host, trimmed and bounded.
-pub fn validate_webhook_url(raw: &str) -> Result<String, String> {
-    let url = clip_chars(raw.trim(), MAX_WEBHOOK_URL_CHARS);
-    if url.is_empty() {
-        return Ok(String::new());
-    }
-    if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
-        return Err("Webhook 地址不能包含空格或控制字符".to_string());
-    }
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .ok_or_else(|| "Webhook 地址必须以 http:// 或 https:// 开头".to_string())?;
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = host.split('@').next_back().unwrap_or_default();
-    let host = host.split(':').next().unwrap_or_default();
-    if host.is_empty() || !host.chars().any(|ch| ch.is_ascii_alphanumeric()) {
-        return Err("Webhook 地址缺少有效主机名".to_string());
-    }
-    Ok(url)
-}
-
 /// 查找指定群聊对应的「我」身份。
 /// Finds the user identity bound to a group chat.
 pub fn me_role_for_group<'a>(roles: &'a [MeRole], group_id: &str) -> Option<&'a MeRole> {
     roles.iter().find(|role| role.group_id == group_id)
-}
-
-/// A configured notification edge: when `from_bot_id` finishes a task
-/// successfully, either `to_bot_id` receives `template` as a new task and
-/// starts running, or `to_me_id` receives the rendered message forwarded to
-/// its group chat (and optionally its webhook). Optional trigger keywords gate
-/// delivery, and stop keywords skip one delivery.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NotifyRule {
-    #[serde(default)]
-    pub id: String,
-    pub from_bot_id: String,
-    #[serde(default)]
-    pub to_bot_id: String,
-    /// 绑定的「我」ID；非空时目标为群聊内用户身份而非机器人。
-    /// Bound user identity ID; when set, the message is forwarded to its group chat.
-    #[serde(default)]
-    pub to_me_id: String,
-    /// Wording template; supports `{from}` `{to}` `{task}` `{result}` `{detail}`.
-    #[serde(default)]
-    pub template: String,
-    #[serde(default = "default_notify_enabled")]
-    pub enabled: bool,
-    /// Optional trigger condition: keywords separated by `|` (or newlines). When
-    /// non-empty, delivery happens only if the source bot's result contains any
-    /// keyword; when empty, every successful completion triggers the rule.
-    #[serde(default)]
-    pub trigger_keyword: String,
-    /// Optional stop condition: keywords separated by `|` (or newlines). When
-    /// the source bot's result contains any keyword, only that single
-    /// notification is skipped; the rule stays enabled and later runs are
-    /// judged again against their own results.
-    #[serde(default)]
-    pub stop_keyword: String,
-}
-
-/// 通知规则的默认启用状态。
-/// Default `enabled` flag for a new notification rule.
-fn default_notify_enabled() -> bool {
-    true
-}
-
-/// 返回规则模板留空时使用的内置通知话术。
-/// Built-in wording used when a rule's template is left empty.
-pub fn default_notify_template() -> String {
-    "【{from} → {to}】{from} 已完成任务：{task}\n\n执行结果：\n{result}\n\n请继续处理，完成后按设置通知下一位。".to_string()
-}
-
-/// 修剪通知模板，为空时回退内置话术。
-/// Trims a template and falls back to the built-in wording when empty.
-pub fn sanitize_notify_template(template: &str) -> String {
-    let trimmed = template.trim();
-    let text = if trimmed.is_empty() {
-        default_notify_template()
-    } else {
-        trimmed.to_string()
-    };
-    clip_chars(&text, NOTIFY_MAX_TEMPLATE_CHARS)
-}
-
-/// 展开通知模板为发给目标机器人的消息：先替换 `{from}` / `{to}` / `{detail}`，再替换 `{task}` / `{result}`。
-/// Expands a notification template into the message sent to the target bot: `{from}` / `{to}` / `{detail}` are substituted first, then `{task}` / `{result}`.
-pub fn render_notify_message(
-    template: &str,
-    from: &str,
-    to: &str,
-    task: &str,
-    result: &str,
-    detail: &str,
-) -> String {
-    let template = sanitize_notify_template(template);
-    let task = clip_chars(task.trim(), NOTIFY_MAX_TASK_CHARS);
-    let result = clip_chars(result.trim(), NOTIFY_MAX_RESULT_CHARS);
-    let rendered = template
-        .replace("{from}", from)
-        .replace("{to}", to)
-        .replace("{detail}", detail)
-        .replace("{task}", &task)
-        .replace("{result}", &result);
-    clip_chars(&rendered, NOTIFY_MAX_MESSAGE_CHARS)
 }
 
 /// 把机器人的角色与系统提示词合并成一段人设指令；两者可分别为空，均为空时返回空串。
@@ -900,133 +618,6 @@ pub fn compose_persona_prompt(role: &str, system_prompt: &str) -> String {
         (true, false) => prompt.to_string(),
         (false, false) => format!("你的角色：{role}\n\n{prompt}"),
     }
-}
-
-/// 清洗通知规则的触发 / 停止条件文本（修剪并限制长度）。
-/// Trims a rule's trigger / stop condition text and bounds its length.
-pub fn sanitize_notify_stop(raw: &str) -> String {
-    clip_chars(raw.trim(), NOTIFY_MAX_STOP_CHARS)
-}
-
-/// 清洗通知规则的触发条件文本（修剪并限制长度）。
-/// Trims a rule's trigger-condition text and bounds its length.
-pub fn sanitize_notify_trigger(raw: &str) -> String {
-    sanitize_notify_stop(raw)
-}
-
-/// 把触发 / 停止条件按 `|`、全角 `｜` 或换行拆分为去重后的关键词列表。
-/// Splits a trigger / stop condition string into keywords (`|`, full-width `｜` or newline), trimming each entry and deduplicating.
-fn notify_keywords(raw: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for part in raw.split(['|', '｜', '\n', '\r']) {
-        let keyword = part.trim();
-        if !keyword.is_empty() && !out.iter().any(|existing| existing.as_str() == keyword) {
-            out.push(keyword.to_string());
-        }
-    }
-    out
-}
-
-/// 把停止条件拆分为去重后的关键词列表。
-/// Splits a stop-condition string into keywords.
-pub fn notify_stop_keywords(raw: &str) -> Vec<String> {
-    notify_keywords(raw)
-}
-
-/// 把触发条件拆分为去重后的关键词列表。
-/// Splits a trigger-condition string into keywords.
-pub fn notify_trigger_keywords(raw: &str) -> Vec<String> {
-    notify_keywords(raw)
-}
-
-/// 返回结果中命中的第一个关键词（忽略大小写并排除否定语境）；未命中返回 `None`。
-/// Returns the first keyword matched by `result`, if any; case-insensitive and ignores negated occurrences.
-fn match_notify_keyword(conditions: &str, result: &str) -> Option<String> {
-    let keywords = notify_keywords(conditions);
-    if keywords.is_empty() || result.is_empty() {
-        return None;
-    }
-    let haystack = result.to_lowercase();
-    for keyword in keywords {
-        let needle = keyword.to_lowercase();
-        if needle.is_empty() {
-            continue;
-        }
-        let mut search = 0usize;
-        while search <= haystack.len() {
-            let Some(offset) = haystack[search..].find(&needle) else {
-                break;
-            };
-            let index = search + offset;
-            if !preceded_by_negation(&haystack, index) {
-                return Some(keyword);
-            }
-            search = index + needle.len();
-        }
-    }
-    None
-}
-
-/// 返回结果中命中的第一个停止关键词（忽略大小写并排除否定语境）；未命中返回 `None`。
-/// Returns the first stop keyword triggered by `result`, if any; matching is case-insensitive and ignores negated occurrences.
-pub fn match_notify_stop(stop: &str, result: &str) -> Option<String> {
-    match_notify_keyword(stop, result)
-}
-
-/// 返回结果中命中的第一个触发关键词；未命中返回 `None`。
-/// Returns the first trigger keyword matched by `result`, if any.
-pub fn match_notify_trigger(trigger: &str, result: &str) -> Option<String> {
-    match_notify_keyword(trigger, result)
-}
-
-/// 判断某条规则的结果是否满足触发条件；触发条件留空时始终为真。
-/// Returns whether `result` satisfies a rule's trigger condition; empty trigger always passes.
-pub fn notify_trigger_matches(trigger: &str, result: &str) -> bool {
-    notify_trigger_keywords(trigger).is_empty() || match_notify_trigger(trigger, result).is_some()
-}
-
-/// 判断命中位置之前是否有否定词（避免把「未通过」里的「通过」当作命中）。
-/// Heuristic guard against substring false positives such as a pass keyword inside negated phrases.
-fn preceded_by_negation(haystack: &str, byte_index: usize) -> bool {
-    let before = &haystack[..byte_index];
-    let tail: Vec<char> = before.chars().rev().take(2).collect();
-    let Some(&nearest) = tail.first() else {
-        return false;
-    };
-    if matches!(
-        nearest,
-        '不' | '未' | '没' | '非' | '无' | '否' | '别' | '莫' | '勿' | '免' | '拒' | '禁'
-    ) {
-        return true;
-    }
-    if tail.len() == 2 {
-        let pair: String = tail.into_iter().rev().collect();
-        if matches!(
-            pair.as_str(),
-            "无法"
-                | "没有"
-                | "不是"
-                | "不会"
-                | "不能"
-                | "不可"
-                | "不必"
-                | "无需"
-                | "不需"
-                | "否决"
-                | "拒绝"
-                | "禁止"
-                | "暂无"
-                | "不太"
-                | "不够"
-                | "尚未"
-                | "未能"
-                | "不要"
-                | "别要"
-        ) {
-            return true;
-        }
-    }
-    false
 }
 
 /// 读取机器人列表时跳过旧版「只记录对话」的 Leader 伪机器人。
@@ -1060,9 +651,6 @@ pub struct BotsFile {
     /// One lightweight "Me" identity per group chat.
     #[serde(default)]
     pub me_roles: Vec<MeRole>,
-    /// Directed notification edges between distinct bots or to a group's "Me".
-    #[serde(default)]
-    pub notify_rules: Vec<NotifyRule>,
     pub selected: usize,
 }
 
@@ -1076,7 +664,6 @@ impl Default for BotsFile {
             bots: Vec::new(),
             groups: Vec::new(),
             me_roles: Vec::new(),
-            notify_rules: Vec::new(),
             selected: 0,
         }
     }
@@ -1220,7 +807,7 @@ pub struct GlobalFile {
     /// Lean context: inject only a Skills manifest and memory excerpts instead of full text.
     #[serde(default)]
     pub lean_context: bool,
-    /// 每日总 token 预算，仅拦截定时/通知等自动触发；0 表示不限制。
+    /// 每日总 token 预算，仅拦截定时与任务队列等自动触发；0 表示不限制。
     /// Daily total token budget for automatic triggers only; zero means unlimited.
     #[serde(default)]
     pub daily_budget_tokens: u64,
@@ -1336,8 +923,8 @@ fn sanitize_skill_ids(ids: Vec<String>) -> Vec<String> {
 pub struct BossFile {
     #[serde(default)]
     pub version: u32,
-    /// 模块内独立配置的机器人（不参与 bots.json、通知、群聊与其它模块）。
-    /// The module's own bot, independent of bots.json, notifications, groups and other modules.
+    /// 模块内独立配置的机器人（不参与 bots.json、群聊与其它模块）。
+    /// The module's own bot, independent of bots.json, groups and other modules.
     #[serde(default)]
     pub bot: Option<BotConfig>,
 }
@@ -1608,10 +1195,6 @@ fn is_untouched_legacy_default(bot: &BotConfig) -> bool {
     let mut expected = BotConfig::default_for(provider);
     // Generated IDs are random, so ignore them while comparing defaults.
     expected.id = bot.id.clone();
-    // The DSH default command and the default cwd depend on what existed at first run.
-    if provider == Provider::Dsh && (bot.command == "dsh" || bot.command == BUNDLED_DSH) {
-        expected.command = bot.command.clone();
-    }
     if bot.cwd == "~" || bot.cwd == "~/Projects" {
         expected.cwd = bot.cwd.clone();
     }
@@ -1764,22 +1347,11 @@ pub fn normalize(mut file: BotsFile) -> BotsFile {
     dedupe_bot_names(&mut file.bots);
     normalize_groups(&mut file);
     normalize_me_roles(&mut file);
-    normalize_notify_rules(&mut file);
-    if previous_version == 7 {
-        // v7 briefly auto-disabled a rule once its stop condition matched.
-        // A stop condition now only skips one single notification, so restore
-        // those rules; plain disabled rules (no stop keyword) stay off.
-        for rule in &mut file.notify_rules {
-            if !rule.enabled && !rule.stop_keyword.is_empty() {
-                rule.enabled = true;
-            }
-        }
-    }
     file
 }
 
-/// 规范化「我」：每个群聊恰好一个唯一身份，保留已有出站/入站 webhook 设置并补齐有效令牌，清理失效身份。
-/// Normalises user identities: one unique identity per group, preserving outbound/inbound webhook settings and ensuring a valid token.
+/// 规范化「我」：每个群聊恰好一个唯一身份，保留入站 webhook 设置并补齐有效令牌，清理失效身份。
+/// Normalises user identities: one unique identity per group, preserving inbound webhook settings and ensuring a valid token.
 fn normalize_me_roles(file: &mut BotsFile) {
     let mut by_group: HashMap<String, MeRole> = HashMap::new();
     for mut role in file.me_roles.drain(..) {
@@ -1789,8 +1361,6 @@ fn normalize_me_roles(file: &mut BotsFile) {
         }
         role.group_id = group_id.clone();
         role.name = clean_me_role_name(&role.name);
-        role.webhook_url = role.webhook_url.trim().to_string();
-        role.webhook_enabled = role.webhook_enabled && !role.webhook_url.is_empty();
         role.inbound_token = clean_inbound_token(&role.inbound_token);
         if role.id.trim().is_empty() {
             role = make_me_role(&group_id);
@@ -1815,57 +1385,6 @@ fn normalize_me_roles(file: &mut BotsFile) {
         roles.push(role);
     }
     file.me_roles = roles;
-}
-
-/// 规范化通知规则：只保留有效机器人或「我」目标，补齐稳定 ID、按三元组去重并修复模板。
-/// Normalises notification rules: valid bot or user-identity targets, stable ids and dedupe.
-fn normalize_notify_rules(file: &mut BotsFile) {
-    let valid: HashSet<String> = file.bots.iter().map(|bot| bot.id.clone()).collect();
-    let me_ids: HashSet<String> = file.me_roles.iter().map(|role| role.id.clone()).collect();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut seen_pairs: HashSet<(String, String, String)> = HashSet::new();
-    let mut rules: Vec<NotifyRule> = Vec::new();
-    for mut rule in file.notify_rules.drain(..) {
-        rule.from_bot_id = rule.from_bot_id.trim().to_string();
-        rule.to_bot_id = rule.to_bot_id.trim().to_string();
-        rule.to_me_id = rule.to_me_id.trim().to_string();
-        let to_bot_ok = valid.contains(&rule.to_bot_id);
-        let to_me_ok = me_ids.contains(&rule.to_me_id);
-        if rule.from_bot_id == rule.to_bot_id
-            || !valid.contains(&rule.from_bot_id)
-            || to_bot_ok == to_me_ok
-        {
-            continue;
-        }
-        if !to_bot_ok {
-            rule.to_bot_id.clear();
-        }
-        if !to_me_ok {
-            rule.to_me_id.clear();
-        }
-        if !seen_pairs.insert((
-            rule.from_bot_id.clone(),
-            rule.to_bot_id.clone(),
-            rule.to_me_id.clone(),
-        )) {
-            continue;
-        }
-        let id = rule.id.trim().to_string();
-        if !id.is_empty() && seen_ids.insert(id.clone()) {
-            rule.id = id;
-        } else {
-            let mut candidate = new_session_id();
-            while !seen_ids.insert(candidate.clone()) {
-                candidate = new_session_id();
-            }
-            rule.id = candidate;
-        }
-        rule.template = sanitize_notify_template(&rule.template);
-        rule.trigger_keyword = sanitize_notify_trigger(&rule.trigger_keyword);
-        rule.stop_keyword = sanitize_notify_stop(&rule.stop_keyword);
-        rules.push(rule);
-    }
-    file.notify_rules = rules;
 }
 
 /// 规范化群聊：保证名称唯一并清理失效引用。
@@ -1932,7 +1451,6 @@ pub fn load_or_migrate(dir: &Path, legacy: Option<&Path>) -> (BotsFile, Option<S
                         || old.bots != file.bots
                         || old.groups != file.groups
                         || old.me_roles != file.me_roles
-                        || old.notify_rules != file.notify_rules
                 });
             let warning = if stale {
                 save_to(dir, &file).err()
@@ -2379,16 +1897,10 @@ pub fn configured_models_in(provider: Provider, home: &Path, cwd: Option<&Path>)
     let mut out = ModelCollector::default();
     match provider {
         Provider::Pi => collect_pi_models(&mut out, home),
-        Provider::OpenCode => collect_opencode_models(&mut out, home, cwd),
-        Provider::Qoder => collect_qoder_models(&mut out, home),
-        Provider::Claude => collect_claude_models(&mut out, home, cwd),
-        Provider::WorkBuddy => collect_codebuddy_models(&mut out, home),
         Provider::Codex => collect_codex_models(&mut out, home, cwd),
         Provider::Gemini => collect_gemini_models(&mut out, home, cwd),
-        Provider::Qwen => collect_qwen_models(&mut out, home, cwd),
-        Provider::Kimi => collect_kimi_models(&mut out, home),
         Provider::Lac => collect_lac_models(&mut out, home, cwd),
-        Provider::Dsh | Provider::Custom | Provider::Legacy => {}
+        Provider::Custom | Provider::Legacy => {}
     }
     out.models
 }
@@ -2436,7 +1948,7 @@ impl ModelCollector {
 
 /// 读取不超过上限的配置文件文本。
 /// Reads a config file as text when it exists and fits within `max_bytes`.
-fn read_config_text(path: &Path, max_bytes: u64) -> Option<String> {
+pub(crate) fn read_config_text(path: &Path, max_bytes: u64) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > max_bytes {
         return None;
@@ -2561,131 +2073,6 @@ fn collect_pi_models(out: &mut ModelCollector, home: &Path) {
     }
 }
 
-/// 从 OpenCode 本地配置收集模型。
-/// Collects models configured for OpenCode.
-fn collect_opencode_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Path>) {
-    let mut paths = vec![
-        home.join(".config/opencode/opencode.jsonc"),
-        home.join(".config/opencode/opencode.json"),
-        home.join(".config/opencode/config.json"),
-    ];
-    if let Some(dir) = cwd {
-        paths.push(dir.join("opencode.jsonc"));
-        paths.push(dir.join("opencode.json"));
-    }
-    for path in paths {
-        let jsonc = path.extension().and_then(|e| e.to_str()) == Some("jsonc");
-        if let Some(value) = read_json_file(&path, jsonc) {
-            if let Some(providers) = value.get("provider").and_then(|v| v.as_object()) {
-                for (provider_id, provider) in providers {
-                    collect_provider_models(out, provider_id, provider.get("models"));
-                }
-            }
-            if let Some(model) = value.get("model").and_then(|v| v.as_str()) {
-                out.push(model);
-            }
-        }
-    }
-}
-
-/// 从 Qoder 本地配置收集模型。
-/// Collects models configured for Qoder.
-fn collect_qoder_models(out: &mut ModelCollector, home: &Path) {
-    for path in [
-        home.join(".qoder-cn/settings.json"),
-        home.join(".qoder/settings.json"),
-    ] {
-        let Some(value) = read_json_file(&path, false) else {
-            continue;
-        };
-        if let Some(model) = value.get("model").and_then(|v| v.as_str()) {
-            out.push(model);
-        }
-        if let Some(providers) = value.get("providers").and_then(|v| v.as_object()) {
-            for (provider_id, provider) in providers {
-                if let Some(model) = provider.get("model").and_then(|v| v.as_str()) {
-                    out.push_qualified(provider_id, model);
-                }
-                collect_provider_models(out, provider_id, provider.get("models"));
-            }
-        }
-    }
-}
-
-/// 从 Claude Code 本地配置收集模型。
-/// Collects models configured for Claude Code.
-fn collect_claude_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Path>) {
-    let mut paths = vec![
-        home.join(".claude/settings.json"),
-        home.join(".claude.json"),
-    ];
-    if let Some(dir) = cwd {
-        paths.push(dir.join(".claude/settings.json"));
-        paths.push(dir.join(".claude/settings.local.json"));
-    }
-    for path in paths {
-        let Some(value) = read_json_file(&path, false) else {
-            continue;
-        };
-        if let Some(model) = value.get("model").and_then(|v| v.as_str()) {
-            out.push(model);
-        }
-        if let Some(env) = value.get("env").and_then(|v| v.as_object()) {
-            for key in [
-                "ANTHROPIC_MODEL",
-                "ANTHROPIC_DEFAULT_OPUS_MODEL",
-                "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-                "ANTHROPIC_SMALL_FAST_MODEL",
-            ] {
-                if let Some(model) = env.get(key).and_then(|v| v.as_str()) {
-                    out.push(model);
-                }
-            }
-        }
-    }
-}
-
-/// 从 WorkBuddy / CodeBuddy 本地配置收集模型。
-/// Collects models configured for WorkBuddy / CodeBuddy.
-fn collect_codebuddy_models(out: &mut ModelCollector, home: &Path) {
-    if let Some(value) = read_json_file(&home.join(".codebuddy/settings.json"), false)
-        && let Some(model) = value.get("model").and_then(|v| v.as_str())
-    {
-        out.push(model);
-    }
-    for name in [
-        "chat-model-preferences-v2.json",
-        "chat-model-preferences.json",
-    ] {
-        let Some(value) = read_json_file(&home.join(".codebuddy").join(name), false) else {
-            continue;
-        };
-        if let Some(global) = value.get("global") {
-            if let Some(model) = global.get("lastModelId").and_then(|v| v.as_str()) {
-                out.push(model);
-            }
-            if let Some(by_model) = global.get("byModel").and_then(|v| v.as_object()) {
-                for key in by_model.keys() {
-                    out.push(key);
-                }
-            }
-        }
-        if let Some(workspaces) = value.get("workspaces").and_then(|v| v.as_object()) {
-            for workspace in workspaces.values() {
-                if let Some(model) = workspace.get("lastModelId").and_then(|v| v.as_str()) {
-                    out.push(model);
-                }
-                if let Some(by_model) = workspace.get("byModel").and_then(|v| v.as_object()) {
-                    for key in by_model.keys() {
-                        out.push(key);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// 从 Codex 本地配置收集模型。
 /// Collects models configured for Codex.
 fn collect_codex_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Path>) {
@@ -2789,92 +2176,218 @@ fn collect_gemini_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Pat
     }
 }
 
-/// 从 Qwen Code 本地配置收集模型。
-/// Collects models configured for Qwen Code.
-fn collect_qwen_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Path>) {
-    let mut paths = vec![home.join(".qwen/settings.json")];
-    if let Some(dir) = cwd {
-        paths.push(dir.join(".qwen/settings.json"));
+/// lac 的默认配置（与 lac `src/config.rs` / `config.example.toml` 保持一致）。
+/// Defaults mirrored from lac's own config module and example template.
+pub const LAC_DEFAULT_PROVIDER: &str = "openai";
+/// lac 默认审批策略。
+pub const LAC_DEFAULT_APPROVAL: &str = "prompt";
+/// lac 默认最大推理轮次。
+pub const LAC_DEFAULT_MAX_TURNS: u32 = 24;
+
+/// 按 lac 的 Provider 推断默认模型（与 lac `ProviderKind::default_model` 同步）。
+/// Provider default model mirroring lac's `ProviderKind::default_model`.
+pub fn lac_default_model(provider: &str) -> &'static str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "anthropic" => "claude-sonnet-4-20250514",
+        "ollama" => "qwen2.5-coder:7b",
+        "magpie" => "group/freeauto",
+        _ => "gpt-4o",
     }
-    for path in paths {
-        let Some(value) = read_json_file(&path, false) else {
-            continue;
-        };
-        match value.get("model") {
-            Some(serde_json::Value::String(name)) => out.push(name),
-            Some(model) => {
-                if let Some(name) = model.get("name").and_then(|v| v.as_str()) {
-                    out.push(name);
-                }
-            }
-            None => {}
-        }
-        if let Some(providers) = value.get("modelProviders").and_then(|v| v.as_object()) {
-            for (provider_id, provider) in providers {
-                let items: Vec<&serde_json::Value> = match provider {
-                    serde_json::Value::Array(items) => items.iter().collect(),
-                    serde_json::Value::Object(map) => map
-                        .get("models")
-                        .and_then(|v| v.as_array())
-                        .map(|items| items.iter().collect())
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
-                };
-                let builtin = matches!(
-                    provider_id.as_str(),
-                    "openai" | "anthropic" | "gemini" | "vertex-ai" | "qwen-oauth"
-                );
-                for item in items {
-                    let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    if builtin {
-                        out.push(id);
-                    } else {
-                        out.push_qualified(provider_id, id);
-                        out.push(id);
-                    }
-                }
-            }
-        }
-        if let Some(providers) = value.get("providers").and_then(|v| v.as_object()) {
-            for (provider_id, provider) in providers {
-                if let Some(model) = provider.get("model").and_then(|v| v.as_str()) {
-                    out.push_qualified(provider_id, model);
-                }
-                if let Some(items) = provider.get("models").and_then(|v| v.as_array()) {
-                    for item in items {
-                        let model = item
-                            .get("model")
-                            .and_then(|v| v.as_str())
-                            .or_else(|| item.get("id").and_then(|v| v.as_str()));
-                        if let Some(model) = model {
-                            out.push_qualified(provider_id, model);
-                        }
-                    }
-                }
-            }
+}
+
+/// 从 lac 配置文件读取到的有效设置（全局配置 < 项目 `.lac/config.toml`，可再叠加 `LAC_*` 环境变量）。
+/// Effective settings read from lac's config files (global < project `.lac/config.toml`), optionally overlaid with `LAC_*` env vars.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LacConfig {
+    pub provider: String,
+    /// 配置文件中显式写入的 `model`；留空表示使用 Provider 默认模型。
+    pub model: String,
+    pub approval: String,
+    pub max_turns: u32,
+    pub log_enabled: bool,
+    pub log_dir: Option<String>,
+}
+
+impl Default for LacConfig {
+    fn default() -> Self {
+        Self {
+            provider: LAC_DEFAULT_PROVIDER.to_string(),
+            model: String::new(),
+            approval: LAC_DEFAULT_APPROVAL.to_string(),
+            max_turns: LAC_DEFAULT_MAX_TURNS,
+            log_enabled: true,
+            log_dir: None,
         }
     }
 }
 
-/// 从 lac CLI 本地配置收集模型（全局配置与项目级 `.lac/config.toml` 的根级 `model`）。
-/// Collects models configured for the lac CLI (root `model` of the global config and project `.lac/config.toml`).
-fn collect_lac_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Path>) {
-    let mut paths = vec![
-        home.join(".lac/config/config.toml"),
+impl LacConfig {
+    /// 实际生效的模型：显式 `model` 优先，否则按 Provider 推断默认模型。
+    /// Effective model: configured `model` when set, otherwise the provider default.
+    pub fn effective_model(&self) -> &str {
+        if self.model.trim().is_empty() {
+            lac_default_model(&self.provider)
+        } else {
+            self.model.trim()
+        }
+    }
+}
+
+/// lac 全局配置候选路径（旧布局在前、当前 `~/.lac/config/config.toml` 在后，后者覆盖前者）。
+/// Candidate global lac config paths: legacy layouts first, current `~/.lac/config/config.toml` last so it wins.
+fn lac_global_config_files(home: &Path) -> Vec<PathBuf> {
+    vec![
         home.join("Library/Application Support/lac/config.toml"),
         home.join(".config/lac/config.toml"),
-    ];
+        home.join(".lac/config/config.toml"),
+    ]
+}
+
+/// 按 lac 合并顺序（低 → 高）返回配置文件路径。
+/// Config files in lac's merge order (lowest to highest priority).
+fn lac_config_files(home: &Path, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut files = lac_global_config_files(home);
     if let Some(dir) = cwd {
-        paths.push(dir.join(".lac/config.toml"));
+        files.push(dir.join(".lac/config.toml"));
     }
-    for path in paths {
-        if let Some(text) = read_config_text(&path, MODEL_CONFIG_MAX_BYTES)
-            && let Some(model) = parse_toml_root_string(&text, "model")
-        {
-            out.push(&model);
+    files
+}
+
+/// 读取 lac 配置（仅文件：全局 < 项目 `.lac/config.toml`），不读环境变量。
+/// Reads lac settings from config files only (global < project `.lac/config.toml`), without env vars.
+pub fn lac_config_in(home: &Path, cwd: Option<&Path>) -> LacConfig {
+    let mut cfg = LacConfig::default();
+    for path in lac_config_files(home, cwd) {
+        let Some(text) = read_config_text(&path, MODEL_CONFIG_MAX_BYTES) else {
+            continue;
+        };
+        if let Some(value) = parse_toml_root_string(&text, "provider") {
+            let provider = value.trim().to_ascii_lowercase();
+            if !provider.is_empty() {
+                cfg.provider = provider;
+            }
         }
+        if let Some(value) = parse_toml_root_string(&text, "model") {
+            cfg.model = value.trim().to_string();
+        }
+        if let Some(value) = parse_toml_root_string(&text, "approval") {
+            let approval = value.trim().to_ascii_lowercase();
+            if matches!(approval.as_str(), "auto" | "prompt" | "strict") {
+                cfg.approval = approval;
+            }
+        }
+        if let Some(value) = parse_toml_root_raw(&text, "max_turns")
+            && let Ok(turns) = value.trim().parse::<u32>()
+        {
+            cfg.max_turns = turns;
+        }
+        if let Some(value) = parse_toml_root_raw(&text, "log_enabled") {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "true" => cfg.log_enabled = true,
+                "false" => cfg.log_enabled = false,
+                _ => {}
+            }
+        }
+        if let Some(value) = parse_toml_root_string(&text, "log_dir") {
+            let dir = value.trim();
+            cfg.log_dir = (!dir.is_empty()).then(|| dir.to_string());
+        }
+    }
+    cfg
+}
+
+/// 读取 lac 在本机生效的配置（配置文件 + 进程 `LAC_*` 环境变量），供界面展示生效值。
+/// Reads the effective local lac settings (config files + `LAC_*` process env) for UI hints.
+pub fn lac_config(cwd: Option<&Path>) -> LacConfig {
+    let home = home_dir().unwrap_or_default();
+    let mut cfg = lac_config_in(&home, cwd);
+    lac_config_apply_env(&mut cfg, |key| std::env::var(key).ok());
+    cfg
+}
+
+/// 按 lac `merge_env` 的规则叠加 `LAC_*` 环境变量（环境变量优先于配置文件）。
+/// Applies `LAC_*` env vars with lac's merge priority (env overrides config files).
+fn lac_config_apply_env(cfg: &mut LacConfig, get: impl Fn(&str) -> Option<String>) {
+    if let Some(value) = get("LAC_PROVIDER") {
+        let provider = value.trim().to_ascii_lowercase();
+        if !provider.is_empty() {
+            cfg.provider = provider;
+        }
+    }
+    if let Some(value) = get("LAC_MODEL") {
+        let model = value.trim();
+        if !model.is_empty() {
+            cfg.model = model.to_string();
+        }
+    }
+    if let Some(value) = get("LAC_APPROVAL") {
+        let approval = value.trim().to_ascii_lowercase();
+        if matches!(approval.as_str(), "auto" | "prompt" | "strict") {
+            cfg.approval = approval;
+        }
+    }
+    if let Some(value) = get("LAC_MAX_TURNS")
+        && let Ok(turns) = value.trim().parse::<u32>()
+        && turns > 0
+    {
+        cfg.max_turns = turns;
+    }
+    if let Some(value) = get("LAC_LOG") {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" => cfg.log_enabled = false,
+            "1" | "true" | "on" | "yes" => cfg.log_enabled = true,
+            _ => {}
+        }
+    }
+    if let Some(value) = get("LAC_LOG_DIR") {
+        let dir = value.trim();
+        if !dir.is_empty() {
+            cfg.log_dir = Some(dir.to_string());
+        }
+    }
+}
+
+/// 从 lac CLI 本地配置收集模型（各候选配置的根级 `model` 以及当前生效模型）。
+/// Collects lac models: every root `model` in the candidate configs plus the effective model.
+///
+/// 只有配置里写了 `model` 或 `provider` 时才补充按 Provider 推断的生效模型；
+/// 完全没有 lac 配置时不凭空给出默认模型（与其它 CLI 的「无配置则空」一致）。
+fn collect_lac_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Path>) {
+    let mut configured = false;
+    for path in lac_config_files(home, cwd) {
+        if let Some(text) = read_config_text(&path, MODEL_CONFIG_MAX_BYTES) {
+            if let Some(model) = parse_toml_root_string(&text, "model") {
+                configured = true;
+                out.push(&model);
+            }
+            if parse_toml_root_string(&text, "provider").is_some_and(|p| !p.trim().is_empty()) {
+                configured = true;
+            }
+        }
+    }
+    if configured {
+        let effective = lac_config_in(home, cwd);
+        out.push(effective.effective_model());
+    }
+}
+
+/// 把 lac 的目录值展开（支持 `~`）；相对路径按 lac 进程工作目录（即机器人工作目录）解析。
+/// Expands a lac directory value (`~` supported); relative paths resolve against lac's working directory (the bot cwd).
+pub(crate) fn expand_lac_dir(home: &Path, cwd: Option<&Path>, raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let path = if trimmed == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if path.is_absolute() {
+        path
+    } else if let Some(dir) = cwd {
+        dir.join(path)
+    } else {
+        path
     }
 }
 
@@ -2882,33 +2395,25 @@ fn collect_lac_models(out: &mut ModelCollector, home: &Path, cwd: Option<&Path>)
 /// Returns candidate directories where lac writes its run logs, in priority order.
 ///
 /// 优先级与 lac 一致：`LAC_LOG_DIR` 环境变量 > 项目 `.lac/config.toml` 的根级 `log_dir`
-/// > 全局配置的 `log_dir` > 默认 `~/.lac/log`（附带旧版 `~/Library/Application Support/lac/log`）。
+/// 高于全局配置（旧布局低于 `~/.lac/config/config.toml`）的 `log_dir`，默认 `~/.lac/log`
+///（附带旧版 `~/Library/Application Support/lac/log`）。
 pub fn lac_log_dirs(home: &Path, cwd: Option<&Path>, env_dir: Option<&str>) -> Vec<PathBuf> {
-    let expand = |raw: &str| -> PathBuf {
-        let trimmed = raw.trim();
-        if trimmed == "~" {
-            return home.to_path_buf();
-        }
-        if let Some(rest) = trimmed.strip_prefix("~/") {
-            return home.join(rest);
-        }
-        PathBuf::from(trimmed)
-    };
     if let Some(raw) = env_dir.map(str::trim).filter(|raw| !raw.is_empty()) {
-        return vec![expand(raw)];
+        return vec![expand_lac_dir(home, cwd, raw)];
     }
     let mut configs = Vec::new();
     if let Some(dir) = cwd {
         configs.push(dir.join(".lac/config.toml"));
     }
-    configs.push(home.join(".lac/config/config.toml"));
-    configs.push(home.join(".config/lac/config.toml"));
-    configs.push(home.join("Library/Application Support/lac/config.toml"));
+    for path in lac_global_config_files(home).into_iter().rev() {
+        configs.push(path);
+    }
     for path in configs {
         if let Some(text) = read_config_text(&path, MODEL_CONFIG_MAX_BYTES)
             && let Some(dir) = parse_toml_root_string(&text, "log_dir")
+            && !dir.trim().is_empty()
         {
-            return vec![expand(&dir)];
+            return vec![expand_lac_dir(home, cwd, &dir)];
         }
     }
     vec![
@@ -2917,9 +2422,9 @@ pub fn lac_log_dirs(home: &Path, cwd: Option<&Path>, env_dir: Option<&str>) -> V
     ]
 }
 
-/// 读取 TOML 根级（首个 `[section]` 之前）字符串键的值；忽略注释行。
-/// Reads a root-level (before the first `[section]`) TOML string key, ignoring comments.
-fn parse_toml_root_string(text: &str, key: &str) -> Option<String> {
+/// 读取 TOML 根级（首个 `[section]` 之前）键的原始标量文本（去注释，未解析引号）。
+/// Reads the raw root-level (before the first `[section]`) scalar text of a TOML key without parsing quotes.
+pub(crate) fn parse_toml_root_raw(text: &str, key: &str) -> Option<String> {
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -2932,118 +2437,21 @@ fn parse_toml_root_string(text: &str, key: &str) -> Option<String> {
             continue;
         };
         if name.trim() == key {
-            return parse_toml_string(value);
+            return Some(strip_toml_comment(value).trim().to_string());
         }
     }
     None
 }
 
-/// 从 Kimi CLI 本地配置收集模型。
-/// Collects models configured for Kimi CLI.
-fn collect_kimi_models(out: &mut ModelCollector, home: &Path) {
-    for dir in [".kimi", ".kimi-code"] {
-        if let Some(text) =
-            read_config_text(&home.join(dir).join("config.toml"), MODEL_CONFIG_MAX_BYTES)
-        {
-            collect_kimi_toml(out, &text);
-        }
-        if let Some(value) = read_json_file(&home.join(dir).join("config.json"), false) {
-            if let Some(model) = value.get("default_model").and_then(|v| v.as_str()) {
-                out.push(model);
-            }
-            if let Some(models) = value.get("models").and_then(|v| v.as_object()) {
-                for key in models.keys() {
-                    out.push(key);
-                }
-            }
-            if let Some(providers) = value.get("providers").and_then(|v| v.as_object()) {
-                for provider in providers.values() {
-                    if let Some(items) = provider.get("models").and_then(|v| v.as_array()) {
-                        for item in items {
-                            let model = item
-                                .as_str()
-                                .or_else(|| item.get("model").and_then(|v| v.as_str()));
-                            if let Some(model) = model {
-                                out.push(model);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// 从 Kimi 的 TOML 配置文本中解析模型。
-/// Parses models from a Kimi TOML config text.
-fn collect_kimi_toml(out: &mut ModelCollector, text: &str) {
-    let mut collecting = false;
-    let mut array_text = String::new();
-    let mut section: Option<Vec<String>> = None;
-    for raw in text.lines() {
-        let line = strip_toml_comment(raw).trim();
-        if collecting {
-            array_text.push(' ');
-            array_text.push_str(line);
-            if line.contains(']') {
-                for item in parse_toml_string_list(&array_text) {
-                    out.push(&item);
-                }
-                collecting = false;
-                array_text.clear();
-            }
-            continue;
-        }
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with("[[") {
-            section = Some(vec!["[".to_string()]);
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let parts = split_toml_path(&line[1..line.len() - 1]);
-            if parts.len() == 2
-                && parts[0] == "models"
-                && let Some(alias) = unquote_toml_key(&parts[1])
-            {
-                out.push(&alias);
-            }
-            section = Some(parts);
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.trim();
-        let in_root = match section.as_deref() {
-            None => true,
-            Some(parts) => parts.is_empty(),
-        };
-        if key == "default_model" && in_root {
-            if let Some(model) = parse_toml_string(value) {
-                out.push(&model);
-            }
-            continue;
-        }
-        if key == "models" && value.starts_with('[') {
-            if value.contains(']') {
-                for item in parse_toml_string_list(value) {
-                    out.push(&item);
-                }
-            } else {
-                collecting = true;
-                array_text.clear();
-                array_text.push_str(value);
-            }
-        }
-    }
+/// 读取 TOML 根级（首个 `[section]` 之前）字符串键的值；忽略注释行。
+/// Reads a root-level (before the first `[section]`) TOML string key, ignoring comments.
+pub(crate) fn parse_toml_root_string(text: &str, key: &str) -> Option<String> {
+    parse_toml_root_raw(text, key).and_then(|value| parse_toml_string(&value))
 }
 
 /// 去掉一行中的 TOML 注释（尊重引号内的 `#`）。
 /// Strips a TOML line comment while respecting quoted `#`.
-fn strip_toml_comment(line: &str) -> &str {
+pub(crate) fn strip_toml_comment(line: &str) -> &str {
     let mut quote: Option<char> = None;
     let mut escaped = false;
     for (index, c) in line.char_indices() {
@@ -3105,26 +2513,9 @@ fn split_toml_path(section: &str) -> Vec<String> {
     parts
 }
 
-/// 去掉 TOML 键两侧的引号。
-/// Unquotes a TOML key when quoted.
-fn unquote_toml_key(key: &str) -> Option<String> {
-    let key = key.trim();
-    if let Some(inner) = key.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return Some(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
-    }
-    if let Some(inner) = key.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        return Some(inner.to_string());
-    }
-    if key.is_empty() {
-        None
-    } else {
-        Some(key.to_string())
-    }
-}
-
 /// 解析 TOML 字符串值（支持基本转义）。
 /// Parses a TOML string value with basic escapes.
-fn parse_toml_string(value: &str) -> Option<String> {
+pub(crate) fn parse_toml_string(value: &str) -> Option<String> {
     let mut chars = value.trim().chars();
     match chars.next()? {
         '"' => {
@@ -3160,50 +2551,6 @@ fn parse_toml_string(value: &str) -> Option<String> {
         }
         _ => None,
     }
-}
-
-/// 解析 TOML 字符串数组。
-/// Parses a TOML array of strings.
-fn parse_toml_string_list(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '"' && c != '\'' {
-            continue;
-        }
-        let quote = c;
-        let mut value = String::new();
-        let mut escaped = false;
-        let mut closed = false;
-        for n in chars.by_ref() {
-            if quote == '"' {
-                if escaped {
-                    value.push(match n {
-                        'n' => '\n',
-                        't' => '\t',
-                        other => other,
-                    });
-                    escaped = false;
-                } else if n == '\\' {
-                    escaped = true;
-                } else if n == '"' {
-                    closed = true;
-                    break;
-                } else {
-                    value.push(n);
-                }
-            } else if n == '\'' {
-                closed = true;
-                break;
-            } else {
-                value.push(n);
-            }
-        }
-        if closed && !value.trim().is_empty() {
-            out.push(value.trim().to_string());
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -3248,7 +2595,6 @@ mod tests {
                 .collect(),
             groups: Vec::new(),
             me_roles: Vec::new(),
-            notify_rules: Vec::new(),
             selected: 2,
         };
         let migrated = normalize(legacy);
@@ -3264,7 +2610,6 @@ mod tests {
                 .collect(),
             groups: Vec::new(),
             me_roles: Vec::new(),
-            notify_rules: Vec::new(),
             selected: 0,
         };
         customized.bots[0].name = "我的 Pi".to_string();
@@ -3279,10 +2624,9 @@ mod tests {
     fn current_version_keeps_even_pristine_bots() {
         let file = BotsFile {
             version: CONFIG_VERSION,
-            bots: vec![BotConfig::default_for(Provider::Dsh)],
+            bots: vec![BotConfig::default_for(Provider::Codex)],
             groups: Vec::new(),
             me_roles: Vec::new(),
-            notify_rules: Vec::new(),
             selected: 0,
         };
         let normalized = normalize(file);
@@ -3399,7 +2743,6 @@ mod tests {
                 memory_interval_secs: DEFAULT_GROUP_MEMORY_INTERVAL_SECS,
             }],
             me_roles: Vec::new(),
-            notify_rules: Vec::new(),
             selected: 0,
         };
         let fixed = normalize(file);
@@ -3470,225 +2813,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 验证通知规则的校验与模板占位符展开。
-    /// Checks notification rule validation and template placeholder rendering.
-    #[test]
-    fn notify_rules_validate_and_render_placeholders() {
-        let a = BotConfig {
-            name: "甲".to_string(),
-            ..BotConfig::default_for(Provider::Pi)
-        };
-        let b = BotConfig {
-            name: "乙".to_string(),
-            ..BotConfig::default_for(Provider::Claude)
-        };
-        let c = BotConfig {
-            name: "丙".to_string(),
-            ..BotConfig::default_for(Provider::Qwen)
-        };
-        let file = BotsFile {
-            version: 6,
-            bots: vec![a.clone(), b.clone(), c.clone()],
-            groups: Vec::new(),
-            me_roles: Vec::new(),
-            notify_rules: vec![
-                NotifyRule {
-                    id: String::new(),
-                    from_bot_id: a.id.clone(),
-                    to_bot_id: b.id.clone(),
-                    to_me_id: String::new(),
-                    template: "   ".to_string(),
-                    enabled: true,
-                    trigger_keyword: String::new(),
-                    stop_keyword: "  通过  ".to_string(),
-                },
-                NotifyRule {
-                    id: "r2".to_string(),
-                    from_bot_id: a.id.clone(),
-                    to_bot_id: b.id.clone(),
-                    to_me_id: String::new(),
-                    template: "重复".to_string(),
-                    enabled: false,
-                    trigger_keyword: String::new(),
-                    stop_keyword: String::new(),
-                },
-                NotifyRule {
-                    id: "r3".to_string(),
-                    from_bot_id: a.id.clone(),
-                    to_bot_id: a.id.clone(),
-                    to_me_id: String::new(),
-                    template: String::new(),
-                    enabled: true,
-                    trigger_keyword: String::new(),
-                    stop_keyword: String::new(),
-                },
-                NotifyRule {
-                    id: "r4".to_string(),
-                    from_bot_id: a.id.clone(),
-                    to_bot_id: "missing-bot".to_string(),
-                    to_me_id: String::new(),
-                    template: String::new(),
-                    enabled: true,
-                    trigger_keyword: String::new(),
-                    stop_keyword: String::new(),
-                },
-                NotifyRule {
-                    id: "r5".to_string(),
-                    from_bot_id: b.id.clone(),
-                    to_bot_id: a.id.clone(),
-                    to_me_id: String::new(),
-                    template: "请 {from} 查看：{result}（{detail}）".to_string(),
-                    enabled: false,
-                    trigger_keyword: String::new(),
-                    stop_keyword: "通过|done".to_string(),
-                },
-            ],
-            selected: 0,
-        };
-        let fixed = normalize(file);
-        assert_eq!(fixed.version, CONFIG_VERSION);
-        assert_eq!(fixed.notify_rules.len(), 2);
-        assert_eq!(fixed.notify_rules[0].from_bot_id, a.id);
-        assert_eq!(fixed.notify_rules[0].to_bot_id, b.id);
-        assert!(!fixed.notify_rules[0].id.is_empty());
-        assert_eq!(fixed.notify_rules[0].template, default_notify_template());
-        assert!(fixed.notify_rules[0].enabled);
-        assert_eq!(fixed.notify_rules[0].stop_keyword, "通过");
-        assert_eq!(fixed.notify_rules[1].id, "r5");
-        assert!(!fixed.notify_rules[1].enabled);
-        assert_eq!(fixed.notify_rules[1].stop_keyword, "通过|done");
-        let rendered = render_notify_message(
-            &fixed.notify_rules[1].template,
-            "乙",
-            "甲",
-            "做任务",
-            "结果 {from}",
-            "完成 · 1s",
-        );
-        assert_eq!(rendered, "请 乙 查看：结果 {from}（完成 · 1s）");
-        let default_rendered = render_notify_message("", "甲", "乙", "任务A", "答案B", "完成");
-        assert!(default_rendered.contains("甲 → 乙"));
-        assert!(default_rendered.contains("任务A"));
-        assert!(default_rendered.contains("答案B"));
-        // v7 files may contain rules the retired "auto-disable on stop"
-        // behaviour switched off; v8 restores those (only when a stop keyword
-        // is set) while leaving plain disabled rules off.
-        let v7 = BotsFile {
-            version: 7,
-            bots: vec![a.clone(), b.clone()],
-            groups: Vec::new(),
-            me_roles: Vec::new(),
-            notify_rules: vec![
-                NotifyRule {
-                    id: "stop".to_string(),
-                    from_bot_id: a.id.clone(),
-                    to_bot_id: b.id.clone(),
-                    to_me_id: String::new(),
-                    template: String::new(),
-                    enabled: false,
-                    trigger_keyword: String::new(),
-                    stop_keyword: "通过".to_string(),
-                },
-                NotifyRule {
-                    id: "off".to_string(),
-                    from_bot_id: b.id.clone(),
-                    to_bot_id: a.id.clone(),
-                    to_me_id: String::new(),
-                    template: String::new(),
-                    enabled: false,
-                    trigger_keyword: String::new(),
-                    stop_keyword: String::new(),
-                },
-            ],
-            selected: 0,
-        };
-        let repaired = normalize(v7);
-        assert_eq!(repaired.version, CONFIG_VERSION);
-        assert_eq!(repaired.notify_rules.len(), 2);
-        assert_eq!(repaired.notify_rules[0].id, "stop");
-        assert!(repaired.notify_rules[0].enabled);
-        assert_eq!(repaired.notify_rules[1].id, "off");
-        assert!(!repaired.notify_rules[1].enabled);
-        let mut current = repaired.clone();
-        current.notify_rules[0].enabled = false;
-        assert!(!normalize(current).notify_rules[0].enabled);
-    }
-
-    /// 验证停止关键词匹配与否定词保护。
-    /// Checks stop keyword matching with the negation guard.
-    #[test]
-    fn notify_stop_keywords_match_with_negation_guard() {
-        assert_eq!(sanitize_notify_stop("  通过 | done  "), "通过 | done");
-        assert_eq!(
-            notify_stop_keywords("通过 | done｜失败\n通过"),
-            vec!["通过".to_string(), "done".to_string(), "失败".to_string()]
-        );
-        assert!(notify_stop_keywords("  |  \n ").is_empty());
-        assert_eq!(
-            match_notify_stop("通过", "验收结论：通过").as_deref(),
-            Some("通过")
-        );
-        assert!(match_notify_stop("通过", "验收结论：未通过").is_none());
-        assert!(match_notify_stop("通过", "验收结论：不通过").is_none());
-        assert!(match_notify_stop("通过", "验收结论：尚未通过").is_none());
-        assert!(match_notify_stop("通过", "验收结论：无法通过").is_none());
-        assert!(match_notify_stop("通过", "验收结论：没有通过").is_none());
-        assert_eq!(
-            match_notify_stop("通过", "先未通过，重试后通过").as_deref(),
-            Some("通过")
-        );
-        assert_eq!(
-            match_notify_stop("PASS|通过", "result: pass").as_deref(),
-            Some("PASS")
-        );
-        assert_eq!(
-            match_notify_stop("通过|验证失败", "验证失败：3 项").as_deref(),
-            Some("验证失败")
-        );
-        assert!(match_notify_stop("", "通过").is_none());
-        assert!(match_notify_stop("通过", "").is_none());
-        let long = "x".repeat(NOTIFY_MAX_STOP_CHARS + 20);
-        assert_eq!(
-            sanitize_notify_stop(&long).chars().count(),
-            NOTIFY_MAX_STOP_CHARS
-        );
-    }
-
-    /// 验证触发条件关键词匹配与留空放行。
-    /// Checks trigger keyword matching and pass-through when empty.
-    #[test]
-    fn notify_trigger_keywords_gate_delivery() {
-        assert_eq!(sanitize_notify_trigger("  通过 | done  "), "通过 | done");
-        assert_eq!(
-            notify_trigger_keywords("通过 | done｜失败\n通过"),
-            vec!["通过".to_string(), "done".to_string(), "失败".to_string()]
-        );
-        assert!(notify_trigger_keywords("  |  \n ").is_empty());
-        assert!(notify_trigger_matches("", "任何结果"));
-        assert!(notify_trigger_matches("  |  ", "任何结果"));
-        assert_eq!(
-            match_notify_trigger("通过 | done", "验收结论：通过").as_deref(),
-            Some("通过")
-        );
-        assert_eq!(
-            match_notify_trigger("通过 | done", "RESULT: DONE").as_deref(),
-            Some("done")
-        );
-        assert!(match_notify_trigger("通过", "验收结论：未通过").is_none());
-        assert!(match_notify_trigger("通过", "验收结论：无需通过").is_none());
-        assert!(notify_trigger_matches(
-            "通过 | done",
-            "结果：未通过，重试后通过"
-        ));
-        assert!(!notify_trigger_matches("通过 | done", "结果：未通过"));
-        assert!(!notify_trigger_matches("通过", ""));
-        let long = "x".repeat(NOTIFY_MAX_STOP_CHARS + 20);
-        assert_eq!(
-            sanitize_notify_trigger(&long).chars().count(),
-            NOTIFY_MAX_STOP_CHARS
-        );
-    }
-
     /// 验证能从本地 CLI 配置文件发现模型。
     /// Checks that models are discovered from local CLI config files.
     #[test]
@@ -3701,11 +2825,7 @@ mod tests {
             std::env::temp_dir().join(format!("isme-models-test-{}-{nanos}", std::process::id()));
         let cwd = home.join("project");
         fs::create_dir_all(home.join(".pi/agent")).unwrap();
-        fs::create_dir_all(home.join(".qoder-cn")).unwrap();
-        fs::create_dir_all(home.join(".config/opencode")).unwrap();
-        fs::create_dir_all(home.join(".kimi")).unwrap();
         fs::create_dir_all(home.join(".gemini")).unwrap();
-        fs::create_dir_all(home.join(".qwen")).unwrap();
         fs::create_dir_all(cwd.join(".codex")).unwrap();
         fs::write(
             home.join(".pi/agent/models.json"),
@@ -3718,28 +2838,8 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            home.join(".qoder-cn/settings.json"),
-            r#"{"providers":{"qoder-custom-abc":{"model":"auto","models":[{"model":"auto"}]}}}"#,
-        )
-        .unwrap();
-        fs::write(
-            home.join(".config/opencode/opencode.json"),
-            r#"{"model":"freellmapi/auto","provider":{"freellmapi":{"models":{"auto":{},"glm-5.3-flash":{}}}}}"#,
-        )
-        .unwrap();
-        fs::write(
-            home.join(".kimi/config.toml"),
-            "default_model = \"kimi-for-coding\"\n[models.kimi-for-coding]\nprovider = \"kimi\"\n[models.k3-max.overrides]\neffort = \"max\"\n[providers.old]\nmodels = [\"old-a\", \"old-b\"]\n",
-        )
-        .unwrap();
-        fs::write(
             home.join(".gemini/settings.json"),
             r#"{"model":{"name":"gemini-2.5-pro"},"modelConfigs":{"customAliases":{"my-gemini":{"modelConfig":{"model":"gemini-3-flash"}}}}}"#,
-        )
-        .unwrap();
-        fs::write(
-            home.join(".qwen/settings.json"),
-            r#"{"modelProviders":{"openai":[{"id":"qwen3.5-plus"}],"gateway":[{"id":"local-model"}]},"providers":{"gw2":{"models":[{"model":"m3"}]}}}"#,
         )
         .unwrap();
         fs::write(
@@ -3753,31 +2853,14 @@ mod tests {
         assert!(pi.contains(&"freellmapi/fusion".to_string()));
         assert!(pi.contains(&"local/qwen-local".to_string()));
         assert_eq!(pi.iter().filter(|m| *m == "freellmapi/auto").count(), 1);
-        let qoder = configured_models_in(Provider::Qoder, &home, None);
-        assert_eq!(qoder, vec!["qoder-custom-abc/auto".to_string()]);
-        let opencode = configured_models_in(Provider::OpenCode, &home, None);
-        assert!(opencode.contains(&"freellmapi/glm-5.3-flash".to_string()));
-        assert!(
-            !opencode
-                .iter()
-                .any(|m| m.contains("auto/") || m == "freellmapi/auto/auto")
-        );
-        let kimi = configured_models_in(Provider::Kimi, &home, None);
-        assert!(kimi.contains(&"kimi-for-coding".to_string()));
-        assert!(kimi.contains(&"old-a".to_string()));
-        assert!(!kimi.contains(&"k3-max".to_string()));
         let gemini = configured_models_in(Provider::Gemini, &home, None);
         assert!(gemini.contains(&"gemini-2.5-pro".to_string()));
         assert!(gemini.contains(&"my-gemini".to_string()));
-        let qwen = configured_models_in(Provider::Qwen, &home, None);
-        assert!(qwen.contains(&"qwen3.5-plus".to_string()));
-        assert!(qwen.contains(&"gateway/local-model".to_string()));
-        assert!(qwen.contains(&"gw2/m3".to_string()));
         let codex = configured_models_in(Provider::Codex, &home, Some(&cwd));
         assert!(codex.contains(&"gpt-5.6-luna".to_string()));
         assert!(codex.contains(&"gpt-5.4-mini".to_string()));
         assert!(!codex.iter().any(|m| m.contains("localhost")));
-        assert!(configured_models_in(Provider::Dsh, &home, None).is_empty());
+        assert!(configured_models_in(Provider::Legacy, &home, None).is_empty());
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -3827,7 +2910,6 @@ mod tests {
             bots: vec![bot],
             groups: Vec::new(),
             me_roles: Vec::new(),
-            notify_rules: Vec::new(),
             selected: 0,
         });
         assert_eq!(normalized.bots[0].role, "资深前端工程师");
@@ -3851,7 +2933,6 @@ mod tests {
             bots: vec![capped],
             groups: Vec::new(),
             me_roles: Vec::new(),
-            notify_rules: Vec::new(),
             selected: 0,
         });
         assert_eq!(
@@ -3874,7 +2955,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("isme-boss-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(load_boss(&dir), BossFile::default());
-        let mut bot = BotConfig::default_for(Provider::Claude);
+        let mut bot = BotConfig::default_for(Provider::Codex);
         bot.name = "  展示自我  ".to_string();
         bot.command = "   ".to_string();
         bot.group_id = "g1".to_string();
@@ -3892,5 +2973,76 @@ mod tests {
         assert!(bot.group_id.is_empty());
         assert_eq!(bot.skill_ids, Some(vec!["s1".to_string()]));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 校验 lac 配置合并顺序、Provider 默认模型、环境变量叠加与相对日志目录解析。
+    /// Verifies lac config merge order, provider default model, env overlay and relative log dir resolution.
+    #[test]
+    fn lac_config_merges_files_and_relative_log_dir() {
+        let root = std::env::temp_dir().join(format!("isme-lac-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let project = root.join("project");
+        let legacy = home.join("Library/Application Support/lac/config.toml");
+        let global = home.join(".lac/config/config.toml");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::create_dir_all(global.parent().unwrap()).unwrap();
+        fs::create_dir_all(project.join(".lac")).unwrap();
+        fs::write(&legacy, "model = \"legacy-model\"\napproval = \"strict\"\n").unwrap();
+        fs::write(
+            &global,
+            "provider = \"magpie\"\n# model = \"commented\"\napproval = \"prompt\"\nmax_turns = 24\n[compact]\nmodel = \"ignored\"\n",
+        )
+        .unwrap();
+        fs::write(
+            project.join(".lac/config.toml"),
+            "model = \"group/project\"\napproval = \"auto\"\nmax_turns = 8\nlog_dir = \"relative-logs\"\n",
+        )
+        .unwrap();
+
+        let cfg = lac_config_in(&home, Some(&project));
+        assert_eq!(cfg.provider, "magpie");
+        assert_eq!(cfg.effective_model(), "group/project");
+        assert_eq!(cfg.approval, "auto");
+        assert_eq!(cfg.max_turns, 8);
+        assert_eq!(cfg.log_dir.as_deref(), Some("relative-logs"));
+        assert_eq!(
+            lac_log_dirs(&home, Some(&project), None),
+            vec![project.join("relative-logs")]
+        );
+
+        let mut env_cfg = cfg.clone();
+        lac_config_apply_env(&mut env_cfg, |key| match key {
+            "LAC_PROVIDER" => Some("openai".into()),
+            "LAC_MODEL" => Some("gpt-env".into()),
+            "LAC_APPROVAL" => Some("strict".into()),
+            "LAC_MAX_TURNS" => Some("3".into()),
+            "LAC_LOG_DIR" => Some("env-logs".into()),
+            "LAC_LOG" => Some("off".into()),
+            _ => None,
+        });
+        assert_eq!(env_cfg.provider, "openai");
+        assert_eq!(env_cfg.effective_model(), "gpt-env");
+        assert_eq!(env_cfg.approval, "strict");
+        assert_eq!(env_cfg.max_turns, 3);
+        assert!(!env_cfg.log_enabled);
+        assert_eq!(
+            lac_log_dirs(&home, Some(&project), Some("env-logs")),
+            vec![project.join("env-logs")]
+        );
+
+        // 项目配置移除后回落到全局配置（旧布局的 model 仍有效，审批与轮数回到全局值）。
+        fs::remove_file(project.join(".lac/config.toml")).unwrap();
+        let cfg = lac_config_in(&home, Some(&project));
+        assert_eq!(cfg.provider, "magpie");
+        assert_eq!(cfg.effective_model(), "legacy-model");
+        assert_eq!(cfg.approval, "prompt");
+        assert_eq!(cfg.max_turns, 24);
+        // 再移除旧布局后 model 为空，按 provider 推断默认模型。
+        fs::remove_file(&legacy).unwrap();
+        let cfg = lac_config_in(&home, Some(&project));
+        assert_eq!(cfg.provider, "magpie");
+        assert_eq!(cfg.effective_model(), "group/freeauto");
+        let _ = fs::remove_dir_all(&root);
     }
 }

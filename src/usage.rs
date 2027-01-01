@@ -403,7 +403,15 @@ fn lac_usage_in_dir(
     }
 
     // 第一遍：定位本次进程的 app.start 记录（取最后一条匹配，避免 pid 复用命中旧记录）。
-    let mut start: Option<(usize, usize, String, Option<String>)> = None;
+    struct LacStart {
+        file: usize,
+        line: usize,
+        ts: String,
+        workdir: Option<String>,
+        no_session: bool,
+        instance: Option<String>,
+    }
+    let mut start: Option<LacStart> = None;
     for (file_index, (_, path)) in files.iter().enumerate() {
         let Ok(text) = fs::read_to_string(path) else {
             continue;
@@ -431,14 +439,37 @@ fn lac_usage_in_dir(
                 .and_then(|d| d.get("workdir"))
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            start = Some((file_index, line_index, ts, workdir));
+            let no_session = data
+                .and_then(|d| d.get("no_session"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
+            let instance = value
+                .get("instance")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            start = Some(LacStart {
+                file: file_index,
+                line: line_index,
+                ts,
+                workdir,
+                no_session,
+                instance,
+            });
         }
     }
-    let (start_file, start_line, start_ts, start_workdir) = start?;
+    let LacStart {
+        file: start_file,
+        line: start_line,
+        ts: start_ts,
+        workdir: start_workdir,
+        no_session,
+        instance: start_instance,
+    } = start?;
     let prefix = lac_session_prefix(&start_ts);
 
     // 第二遍：扫描 app.start 之后的记录，按会话汇总真实 token。
     let mut sessions: Vec<(String, Option<String>)> = Vec::new();
+    let mut ephemeral_session = no_session;
     let mut llm_tokens: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut run_tokens: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for (file_index, (_, path)) in files.iter().enumerate().skip(start_file) {
@@ -452,6 +483,7 @@ fn lac_usage_in_dir(
         };
         for line in text.lines().skip(skip) {
             let interesting = line.contains("\"session.create\"")
+                || line.contains("\"session.ephemeral\"")
                 || line.contains("\"llm.response\"")
                 || line.contains("\"agent.run.end\"")
                 || line.contains("\"agent.run.interrupted\"");
@@ -461,8 +493,21 @@ fn lac_usage_in_dir(
             let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
+            // 只统计同一实例的记录：--no-session 的并发进程共用 `ephemeral` 会话名，
+            // 必须靠 instance 避免互相串账；旧版 lac 的 app.start 没有 instance，
+            // 其记录也不带 instance，因此同一日志文件里带 instance 的新记录一律跳过。
+            let record_instance = value.get("instance").and_then(|v| v.as_str());
+            if record_instance != start_instance.as_deref() {
+                continue;
+            }
             let event = value.get("event").and_then(|v| v.as_str()).unwrap_or("");
             let data = value.get("data");
+            // 子智能体的日志带 scope（`subagent:<call>:<index>`），其 token 单独统计，
+            // 不计入父会话的 Usage（与 lac 自身的口径一致）。
+            let is_subagent = data
+                .and_then(|d| d.get("scope"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|scope| scope.starts_with("subagent"));
             let token_pair = || {
                 let prompt = data
                     .and_then(|d| d.get("prompt_tokens"))
@@ -476,6 +521,9 @@ fn lac_usage_in_dir(
             };
             match event {
                 "session.create" => {
+                    if is_subagent {
+                        continue;
+                    }
                     let Some(session_id) = data
                         .and_then(|d| d.get("session_id"))
                         .and_then(|v| v.as_str())
@@ -488,7 +536,13 @@ fn lac_usage_in_dir(
                         .map(str::to_string);
                     sessions.push((session_id.to_string(), workdir));
                 }
+                "session.ephemeral" => {
+                    ephemeral_session = true;
+                }
                 "llm.response" => {
+                    if is_subagent {
+                        continue;
+                    }
                     let Some(session) = value.get("session").and_then(|v| v.as_str()) else {
                         continue;
                     };
@@ -498,6 +552,9 @@ fn lac_usage_in_dir(
                     entry.1 = entry.1.saturating_add(completion);
                 }
                 "agent.run.end" | "agent.run.interrupted" => {
+                    if is_subagent {
+                        continue;
+                    }
                     let Some(session) = value.get("session").and_then(|v| v.as_str()) else {
                         continue;
                     };
@@ -511,22 +568,27 @@ fn lac_usage_in_dir(
         }
     }
 
-    let workdir_matches = |workdir: &Option<String>| match (&start_workdir, workdir) {
-        (Some(expected), Some(actual)) => expected == actual,
-        _ => false,
+    // `--no-session` 不产生 session.create，会话 id 固定为 `ephemeral`。
+    let session = if ephemeral_session {
+        "ephemeral".to_string()
+    } else {
+        let workdir_matches = |workdir: &Option<String>| match (&start_workdir, workdir) {
+            (Some(expected), Some(actual)) => expected == actual,
+            _ => false,
+        };
+        let prefix_matches =
+            |session_id: &str| prefix.as_deref().is_some_and(|p| session_id.starts_with(p));
+        sessions
+            .iter()
+            .find(|(id, workdir)| prefix_matches(id) && workdir_matches(workdir))
+            .or_else(|| {
+                sessions
+                    .iter()
+                    .find(|(_, workdir)| workdir_matches(workdir))
+            })
+            .or_else(|| sessions.iter().find(|(id, _)| prefix_matches(id)))
+            .map(|(id, _)| id.clone())?
     };
-    let prefix_matches =
-        |session_id: &str| prefix.as_deref().is_some_and(|p| session_id.starts_with(p));
-    let session = sessions
-        .iter()
-        .find(|(id, workdir)| prefix_matches(id) && workdir_matches(workdir))
-        .or_else(|| {
-            sessions
-                .iter()
-                .find(|(_, workdir)| workdir_matches(workdir))
-        })
-        .or_else(|| sessions.iter().find(|(id, _)| prefix_matches(id)))
-        .map(|(id, _)| id.clone())?;
     let (input, output) = llm_tokens
         .get(&session)
         .copied()
@@ -1047,6 +1109,7 @@ mod tests {
                 r#"{"ts":"2026-12-30 14:05:38.065","level":"info","event":"app.start","data":{"pid":4242,"workdir":"/private/tmp"}}"#,
                 r#"{"ts":"2026-12-30 14:05:38.067","level":"info","event":"session.create","data":{"session_id":"20261230-140538-77ec","workdir":"/private/tmp"}}"#,
                 r#"{"ts":"2026-12-30 14:05:39.000","level":"info","event":"llm.response","session":"20261230-140538-77ec","data":{"prompt_tokens":1554,"completion_tokens":2}}"#,
+                r#"{"ts":"2026-12-30 14:05:39.001","level":"info","event":"llm.response","session":"20261230-140538-77ec","data":{"scope":"subagent:0:0","prompt_tokens":888,"completion_tokens":88}}"#,
                 r#"{"ts":"2026-12-30 14:05:40.000","level":"info","event":"llm.response","session":"20261230-140538-77ec","data":{"prompt_tokens":1600,"completion_tokens":30}}"#,
                 r#"{"ts":"2026-12-30 14:05:40.001","level":"info","event":"agent.run.end","session":"20261230-140538-77ec","data":{"prompt_tokens":3154,"completion_tokens":32}}"#,
                 r#"{"ts":"2026-12-30 14:05:40.002","level":"info","event":"session.create","data":{"session_id":"20261230-140539-other","workdir":"/other"}}"#,
@@ -1085,6 +1148,46 @@ mod tests {
             lac_usage_from_logs(std::slice::from_ref(&dir), 5555, SystemTime::now()),
             Some(UsageSample {
                 input_tokens: 700,
+                output_tokens: 30,
+                estimated: false,
+            })
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lac_usage_matches_instance_and_skips_subagent_scope() {
+        let dir = std::env::temp_dir().join(format!("isme-lac-ephemeral-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("lac-2027-01-01.jsonl");
+        fs::write(
+            &log,
+            [
+                r#"{"ts":"2027-01-01 11:34:18.529","level":"info","event":"app.start","instance":"isme-a-1","data":{"pid":7001,"workdir":"/w","no_session":true}}"#,
+                r#"{"ts":"2027-01-01 11:34:18.534","level":"info","event":"session.ephemeral","instance":"isme-a-1","data":{"model":"gpt-4o","workdir":"/w"}}"#,
+                r#"{"ts":"2027-01-01 11:34:27.541","level":"info","event":"llm.response","session":"ephemeral","instance":"isme-a-1","data":{"prompt_tokens":100,"completion_tokens":20}}"#,
+                r#"{"ts":"2027-01-01 11:34:27.542","level":"info","event":"llm.response","session":"ephemeral","instance":"isme-a-1","data":{"scope":"subagent:0:0","prompt_tokens":900,"completion_tokens":90}}"#,
+                r#"{"ts":"2027-01-01 11:34:27.543","level":"info","event":"llm.response","session":"ephemeral","instance":"isme-b-2","data":{"prompt_tokens":5000,"completion_tokens":500}}"#,
+                r#"{"ts":"2027-01-01 11:35:00.000","level":"info","event":"app.start","instance":"isme-b-2","data":{"pid":7002,"workdir":"/w","no_session":true}}"#,
+                r#"{"ts":"2027-01-01 11:35:00.001","level":"info","event":"session.ephemeral","instance":"isme-b-2","data":{"model":"gpt-4o","workdir":"/w"}}"#,
+                r#"{"ts":"2027-01-01 11:35:01.000","level":"info","event":"llm.response","session":"ephemeral","instance":"isme-b-2","data":{"prompt_tokens":300,"completion_tokens":30}}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            lac_usage_from_logs(std::slice::from_ref(&dir), 7001, SystemTime::now()),
+            Some(UsageSample {
+                input_tokens: 100,
+                output_tokens: 20,
+                estimated: false,
+            })
+        );
+        assert_eq!(
+            lac_usage_from_logs(std::slice::from_ref(&dir), 7002, SystemTime::now()),
+            Some(UsageSample {
+                input_tokens: 300,
                 output_tokens: 30,
                 estimated: false,
             })

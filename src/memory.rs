@@ -452,7 +452,7 @@ fn write_memory_file(
         .mode(0o700)
         .create(&folder)
         .map_err(|e| format!("创建记忆目录失败：{e}"))?;
-    let base = format!("{folder_label}_{stamp}.md");
+    let base = record_file_name(label, &stamp);
     for attempt in 1..=99 {
         let name = if attempt == 1 {
             base.clone()
@@ -952,16 +952,6 @@ impl MergeMode {
     }
 }
 
-/// 构造多份记忆的合并提示词（按从早到晚排列来源），总输入超过 160 KiB 时返回错误。
-/// Builds the prompt for merging several memories ordered oldest first; rejects inputs over the 160 KiB budget.
-pub fn build_merge_prompt(
-    bot_name: &str,
-    mode: MergeMode,
-    sources: &[(String, String)],
-) -> Result<String, String> {
-    build_merge_prompt_with_custom(bot_name, mode, sources, "")
-}
-
 /// 构造带自定义提示词的合并提示词：自定义提示词非空时替代内置合并方式说明，为空时保持内置说明。
 /// Builds the merge prompt with a custom prompt: non-empty custom text replaces the built-in mode instruction.
 pub fn build_merge_prompt_with_custom(
@@ -1355,8 +1345,10 @@ mod tests {
                 "第二轮内容".to_string(),
             ),
         ];
-        let lossless = build_merge_prompt("研发助手", MergeMode::Lossless, &sources).unwrap();
-        let compact = build_merge_prompt("研发助手", MergeMode::Compact, &sources).unwrap();
+        let lossless =
+            build_merge_prompt_with_custom("研发助手", MergeMode::Lossless, &sources, "").unwrap();
+        let compact =
+            build_merge_prompt_with_custom("研发助手", MergeMode::Compact, &sources, "").unwrap();
         assert!(lossless.contains("无损合并"));
         assert!(lossless.contains("完整保留"));
         assert!(compact.contains("压缩合并"));
@@ -1374,7 +1366,8 @@ mod tests {
         }
 
         let huge = vec![("big.md".to_string(), "x".repeat(MAX_MERGE_INPUT_BYTES + 1))];
-        let err = build_merge_prompt("研发助手", MergeMode::Lossless, &huge).unwrap_err();
+        let err =
+            build_merge_prompt_with_custom("研发助手", MergeMode::Lossless, &huge, "").unwrap_err();
         assert!(err.contains("超过单次合并上限"));
     }
 
@@ -1529,7 +1522,8 @@ mod tests {
     #[test]
     fn merge_prompt_uses_custom_prompt() {
         let sources = vec![("a.md".to_string(), "# 记忆 A\n内容".to_string())];
-        let default = build_merge_prompt("研发助手", MergeMode::Lossless, &sources).unwrap();
+        let default =
+            build_merge_prompt_with_custom("研发助手", MergeMode::Lossless, &sources, "").unwrap();
         assert!(default.contains("无损合并：完整保留每份记忆的全部信息与细节"));
         let custom = build_merge_prompt_with_custom(
             "研发助手",

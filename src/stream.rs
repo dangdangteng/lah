@@ -1,7 +1,6 @@
 //! Incremental decoders for the CLIs' structured stdout streams.
 //!
-//! Pi (`--mode json`), DSH (`--json`), Qoder (`--output-format stream-json`) and
-//! Gemini/Qwen/Claude-style CLI streams all emit newline-delimited JSON on stdout. Each decoder turns that stream
+//! Pi (`--mode json`) and Gemini-style CLI streams emit newline-delimited JSON on stdout. Each decoder turns that stream
 //! into a small set of display events: answer text and diagnostic logs. When stdout does not start with a JSON object the decoder
 //! permanently falls back to plain text, so older CLIs, user overrides such as
 //! `--mode text`, and fake test scripts keep working unchanged.
@@ -21,8 +20,6 @@ pub enum StreamFormat {
     /// Plain text output that drops lac's trailing `[N turns · N tool calls · N tokens]` stats line.
     Lac,
     Pi,
-    Dsh,
-    Qoder,
     Gemini,
 }
 
@@ -70,35 +67,6 @@ fn content_text(value: &Value) -> String {
         },
         _ => String::new(),
     }
-}
-
-/// 追加最终答复文本，同时避免重复已从提交事件显示过的内容。
-/// Append the terminal answer text without duplicating content already shown from committed events.
-fn emit_final_text(visible: &mut String, text: &str, out: &mut Vec<StreamItem>) {
-    if text.is_empty() {
-        return;
-    }
-    if *visible == text {
-        return;
-    }
-    if !visible.is_empty() {
-        if let Some(suffix) = text.strip_prefix(visible.as_str()) {
-            if !suffix.is_empty() {
-                out.push(StreamItem::Text(suffix.to_string()));
-                visible.push_str(suffix);
-            }
-            return;
-        }
-        if visible.ends_with(text) {
-            return;
-        }
-    }
-    if !visible.is_empty() && !visible.ends_with('\n') && !text.starts_with('\n') {
-        out.push(StreamItem::Text("\n".to_string()));
-        visible.push('\n');
-    }
-    out.push(StreamItem::Text(text.to_string()));
-    visible.push_str(text);
 }
 
 // ---------- Pi (`--mode json`) ----------
@@ -269,263 +237,6 @@ impl PiParser {
     }
 }
 
-// ---------- DSH (`--json`) ----------
-
-#[derive(Default)]
-struct DshParser {
-    /// Exact answer text shown so far (committed `text` events plus separators).
-    /// The terminal `final.text` repeats or extends it and must not duplicate it.
-    visible_text: String,
-    error_seq: usize,
-}
-
-impl DshParser {
-    /// 追加 Dsh 解析器的流式文本。
-    /// Appends streamed text for the Dsh parser.
-    fn push_text(&mut self, text: &str, out: &mut Vec<StreamItem>) {
-        if text.is_empty() {
-            return;
-        }
-        if !self.visible_text.is_empty()
-            && !self.visible_text.ends_with('\n')
-            && !text.starts_with('\n')
-        {
-            out.push(StreamItem::Text("\n".to_string()));
-            self.visible_text.push('\n');
-        }
-        out.push(StreamItem::Text(text.to_string()));
-        self.visible_text.push_str(text);
-    }
-
-    /// 分派一条 Dsh JSONL 事件。
-    /// Dispatches one Dsh JSONL event.
-    fn handle(&mut self, value: &Value, out: &mut Vec<StreamItem>) {
-        match str_at(value, "type") {
-            "text" => {
-                let text = str_at(value, "text");
-                self.push_text(text, out);
-            }
-            "error" => {
-                self.error_seq += 1;
-                let message = str_at(value, "message");
-                if !message.is_empty() {
-                    out.push(StreamItem::Log(format!("{message}\n")));
-                }
-            }
-            "final" => {
-                let text = str_at(value, "text");
-                let reason = value.get("reason");
-                let kind = reason.map(|r| str_at(r, "kind")).unwrap_or("");
-                if !text.is_empty() {
-                    emit_final_text(&mut self.visible_text, text, out);
-                }
-                if kind == "error" && self.error_seq == 0 {
-                    self.error_seq += 1;
-                    let error = reason.and_then(|r| r.get("error"));
-                    let code = error.map(|e| str_at(e, "code")).unwrap_or("");
-                    let message = error.map(|e| str_at(e, "message")).unwrap_or("");
-                    let detail = [code, message]
-                        .iter()
-                        .filter(|part| !part.is_empty())
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    if !detail.is_empty() {
-                        out.push(StreamItem::Log(format!("{detail}\n")));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-// ---------- Qoder (`--output-format stream-json`) ----------
-
-/// Defensive decoder for Qoder's stream-json: accepts the Claude-Code-style
-/// `system` / `assistant` / `user` / `result` envelope as well as bare
-/// `text` / `tool_use` / `tool_result` objects and partial
-/// `stream_event` deltas. Qoder's exact schema is not published, so unknown
-/// shapes are ignored and `result` provides the final answer fallback.
-#[derive(Default)]
-struct QoderParser {
-    /// Exact answer text shown so far (committed blocks, separators, deltas).
-    visible_text: String,
-    pending_text: String,
-    streamed_text: usize,
-}
-
-impl QoderParser {
-    /// 追加 Qoder 解析器的流式文本。
-    /// Appends streamed text for the Qoder parser.
-    fn push_text(&mut self, text: &str, out: &mut Vec<StreamItem>) {
-        if text.is_empty() {
-            return;
-        }
-        if !self.visible_text.is_empty()
-            && !self.visible_text.ends_with('\n')
-            && !text.starts_with('\n')
-        {
-            out.push(StreamItem::Text("\n".to_string()));
-            self.visible_text.push('\n');
-        }
-        out.push(StreamItem::Text(text.to_string()));
-        self.visible_text.push_str(text);
-    }
-
-    /// 收回尚未提交的临时输出。
-    /// Retracts pending text that was not committed.
-    fn rollback_pending(&mut self, out: &mut Vec<StreamItem>) {
-        if self.streamed_text > 0 {
-            out.push(StreamItem::Rollback {
-                text_bytes: self.streamed_text,
-            });
-        }
-        self.pending_text.clear();
-        self.streamed_text = 0;
-    }
-
-    /// 用完整文本快照校正已流式输出的答复内容。
-    /// Reconciles streamed answer text against a full snapshot.
-    fn reconcile_text(&mut self, full: &str, out: &mut Vec<StreamItem>) {
-        if full == self.pending_text {
-            // Already shown from deltas.
-        } else if let Some(suffix) = full.strip_prefix(&self.pending_text) {
-            if !suffix.is_empty() {
-                out.push(StreamItem::Text(suffix.to_string()));
-                self.visible_text.push_str(suffix);
-            }
-        } else {
-            if self.streamed_text > 0 {
-                out.push(StreamItem::Rollback {
-                    text_bytes: self.streamed_text,
-                });
-                // Retract the streamed pending bytes from the visible tail.
-                let mut keep = self.visible_text.len().saturating_sub(self.streamed_text);
-                while keep > 0 && !self.visible_text.is_char_boundary(keep) {
-                    keep -= 1;
-                }
-                self.visible_text.truncate(keep);
-            }
-            // After the rollback the previously committed messages are intact;
-            // emit this completed message as a fresh block.
-            if !full.is_empty() {
-                if !self.visible_text.is_empty()
-                    && !self.visible_text.ends_with('\n')
-                    && !full.starts_with('\n')
-                {
-                    out.push(StreamItem::Text("\n".to_string()));
-                    self.visible_text.push('\n');
-                }
-                out.push(StreamItem::Text(full.to_string()));
-                self.visible_text.push_str(full);
-            }
-        }
-        self.pending_text = full.to_string();
-        self.streamed_text = full.len();
-    }
-
-    /// 处理一条 Qoder assistant 事件。
-    /// Handles a Qoder assistant event.
-    fn handle_assistant(&mut self, value: &Value, out: &mut Vec<StreamItem>) {
-        let message = value.get("message").unwrap_or(value);
-        let mut full_text = String::new();
-        match message.get("content") {
-            Some(Value::String(text)) => full_text.push_str(text),
-            Some(Value::Array(blocks)) => {
-                for block in blocks {
-                    if str_at(block, "type") == "text" {
-                        full_text.push_str(str_at(block, "text"));
-                    }
-                }
-            }
-            _ => {}
-        }
-        if self.streamed_text > 0 || !self.pending_text.is_empty() {
-            self.reconcile_text(&full_text, out);
-        } else if !full_text.is_empty() {
-            self.push_text(&full_text, out);
-        }
-        self.pending_text.clear();
-        self.streamed_text = 0;
-    }
-
-    /// 处理一条 Qoder result 事件（最终答复 / 状态）。
-    /// Handles a Qoder result event (final answer / status).
-    fn handle_result(&mut self, value: &Value, out: &mut Vec<StreamItem>) {
-        let subtype = str_at(value, "subtype");
-        let failed = value
-            .get("is_error")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || subtype.starts_with("error");
-        let text = str_at(value, "result");
-        if failed {
-            if !text.is_empty() {
-                out.push(StreamItem::Log(format!("{text}\n")));
-            } else if !subtype.is_empty() {
-                out.push(StreamItem::Log(format!("{subtype}\n")));
-            }
-            return;
-        }
-        if !text.is_empty() {
-            emit_final_text(&mut self.visible_text, text, out);
-        }
-    }
-
-    /// 分派一条 Qoder JSONL 事件。
-    /// Dispatches one Qoder JSONL event.
-    fn handle(&mut self, value: &Value, out: &mut Vec<StreamItem>) {
-        match str_at(value, "type") {
-            "stream_event" => {
-                let Some(event) = value.get("event") else {
-                    return;
-                };
-                match str_at(event, "type") {
-                    "message_start" => self.rollback_pending(out),
-                    "content_block_delta" => {
-                        let delta = event.get("delta").cloned().unwrap_or(Value::Null);
-                        if str_at(&delta, "type") == "text_delta" {
-                            let text = str_at(&delta, "text");
-                            if !text.is_empty() {
-                                if self.pending_text.is_empty()
-                                    && !self.visible_text.is_empty()
-                                    && !self.visible_text.ends_with('\n')
-                                {
-                                    out.push(StreamItem::Text("\n".to_string()));
-                                    self.visible_text.push('\n');
-                                }
-                                self.pending_text.push_str(text);
-                                self.streamed_text += text.len();
-                                out.push(StreamItem::Text(text.to_string()));
-                                self.visible_text.push_str(text);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            "assistant" => self.handle_assistant(value, out),
-            "result" => self.handle_result(value, out),
-            "error" => {
-                let error = value.get("error");
-                let message = error
-                    .map(|e| str_at(e, "message"))
-                    .filter(|m| !m.is_empty())
-                    .unwrap_or_else(|| str_at(value, "message"));
-                if !message.is_empty() {
-                    out.push(StreamItem::Log(format!("{message}\n")));
-                }
-            }
-            "text" => {
-                let text = str_at(value, "text");
-                self.push_text(text, out);
-            }
-            _ => {}
-        }
-    }
-}
-
 // ---------- Decoder ----------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -536,7 +247,7 @@ enum Mode {
 }
 
 /// Push-based decoder: feed it cleaned stdout chunks, collect display items.
-/// Decoder for Gemini CLI / Qwen Code `--output-format stream-json`: NDJSON with
+/// Decoder for Gemini CLI `--output-format stream-json`: NDJSON with
 /// `init` / `message` / `tool_use` / `tool_result` / `error` / `result` events.
 #[derive(Default)]
 struct GeminiParser {
@@ -649,8 +360,6 @@ pub struct StreamDecoder {
     skip_line: bool,
     skipped_bytes: usize,
     pi: PiParser,
-    dsh: DshParser,
-    qoder: QoderParser,
     gemini: GeminiParser,
 }
 
@@ -669,8 +378,6 @@ impl StreamDecoder {
             skip_line: false,
             skipped_bytes: 0,
             pi: PiParser::default(),
-            dsh: DshParser::default(),
-            qoder: QoderParser::default(),
             gemini: GeminiParser::default(),
         }
     }
@@ -814,8 +521,6 @@ impl StreamDecoder {
     fn dispatch(&mut self, value: &Value, out: &mut Vec<StreamItem>) {
         match self.format {
             StreamFormat::Pi => self.pi.handle(value, out),
-            StreamFormat::Dsh => self.dsh.handle(value, out),
-            StreamFormat::Qoder => self.qoder.handle(value, out),
             StreamFormat::Gemini => self.gemini.handle(value, out),
             StreamFormat::Plain | StreamFormat::Lac => {}
         }
@@ -842,32 +547,143 @@ impl StreamDecoder {
     }
 }
 
-/// lac inline 结束时的统计行（去 ANSI 后）形如 `[1 轮 · 0 次工具调用 · 1884 tokens]`。
-/// lac's trailing inline stats line, after ANSI cleaning, looks like `[1 轮 · 0 次工具调用 · 1884 tokens]`.
+/// lac inline 结束时的统计行（去 ANSI 后）形如 `[1 轮 · 0 次工具调用 · 1884 tokens]`，
+/// 新版可能追加 ` · 缓存命中 A/B`、` · 已中断`、` · 达到轮次上限` 等后缀。
+/// lac's trailing inline stats line, optionally with cache-hit / interrupted / limit-reached suffixes.
 fn is_lac_stats_line(line: &str) -> bool {
-    lac_stats_prefix(line) && line.ends_with(']')
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return false;
+    }
+    let Some(rest) = lac_stats_head(&trimmed[1..]) else {
+        return false;
+    };
+    // `rest` starts right after the ` tokens` head and still includes the closing `]`.
+    rest == "]" || (rest.starts_with(" · ") && rest.ends_with(']'))
+}
+
+/// 匹配 `N 轮 · N 次工具调用 · N tokens` 固定头部；完整匹配时返回头部之后的文本。
+/// Matches the fixed `N 轮 · N 次工具调用 · N tokens` head; returns the remaining text on a full match.
+fn lac_stats_head(text: &str) -> Option<&str> {
+    let mut rest = text;
+    for sep in [" 轮 · ", " 次工具调用 · ", " tokens"] {
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits == 0 {
+            return None;
+        }
+        rest = &rest[digits..];
+        let after = rest.strip_prefix(sep)?;
+        rest = after;
+    }
+    Some(rest)
 }
 
 /// 判断文本是否仍可能是上述统计行的前缀（用于决定暂存还是立即转发）。
 /// Whether the text could still be a prefix of the stats line (used to hold back or flush).
 fn lac_stats_prefix(text: &str) -> bool {
-    const PARTS: [&str; 4] = ["[", " 轮 · ", " 次工具调用 · ", " tokens]"];
-    let mut rest = text;
-    for (index, part) in PARTS.iter().enumerate() {
-        if index > 0 {
-            let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-            rest = &rest[digits..];
-            if digits == 0 {
-                return rest.is_empty() || part.starts_with(rest);
-            }
+    if text.is_empty() {
+        return true;
+    }
+    let Some(mut rest) = text.strip_prefix('[') else {
+        return false;
+    };
+    for sep in [" 轮 · ", " 次工具调用 · ", " tokens"] {
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits == 0 {
+            // Still waiting for the round/call/token digits: only an empty remainder can grow into them.
+            return rest.is_empty();
         }
-        if let Some(after) = rest.strip_prefix(part) {
+        rest = &rest[digits..];
+        if let Some(after) = rest.strip_prefix(sep) {
             rest = after;
         } else {
-            return part.starts_with(rest);
+            return sep.starts_with(rest);
         }
     }
-    rest.is_empty()
+    // Text after ` tokens`: `]` or a ` · ...` suffix could still complete a stats line.
+    rest.is_empty() || rest == "]" || " · ".starts_with(rest) || rest.starts_with(" · ")
+}
+
+/// 过滤 lac inline 在 stdout 非 TTY 时写到 stderr 的侧栏输出（思考、工具轨迹、提示与统计行），
+/// 只保留真正的错误信息，避免每条成功回复下都出现 stderr 卡片。
+/// Filters lac's inline side-band stderr (thinking, tool trace, notices, stats) and keeps only real errors.
+#[derive(Default)]
+pub struct LacStderrFilter {
+    pending: String,
+    in_thinking: bool,
+    in_tool: bool,
+}
+
+impl LacStderrFilter {
+    /// 追加一段 stderr 文本，返回可转发的真实错误文本（未完成行暂存到下一次）。
+    /// Appends stderr text and returns the real error text to forward (incomplete lines are buffered).
+    pub fn push(&mut self, text: &str) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        self.pending.push_str(text);
+        let mut out = String::new();
+        while let Some(pos) = self.pending.find('\n') {
+            let line: String = self.pending.drain(..=pos).collect();
+            let content = line.trim_end_matches(['\r', '\n']);
+            if self.keep_line(content) {
+                out.push_str(&line);
+            }
+        }
+        out
+    }
+
+    /// 流结束时处理末尾未换行的残留行。
+    /// Processes the trailing unterminated line at end of stream.
+    pub fn finish(&mut self) -> String {
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return String::new();
+        }
+        let content = pending.trim_end_matches(['\r', '\n']);
+        if self.keep_line(content) {
+            pending
+        } else {
+            String::new()
+        }
+    }
+
+    /// 判断一行 stderr 是否应保留（维护思考块 / 工具块状态）。
+    /// Whether a stderr line should be kept, tracking the thinking and tool-trace blocks.
+    fn keep_line(&mut self, line: &str) -> bool {
+        let trimmed = line.trim_end_matches('\r');
+        let is_thinking = trimmed.starts_with("✎ 思考:");
+        let is_tool = trimmed.starts_with("⏺ ");
+        let is_notice = trimmed.starts_with("• ");
+        let is_stats = is_lac_stats_line(trimmed);
+        let is_error = trimmed.starts_with("错误:")
+            || trimmed.starts_with("Error:")
+            || trimmed.starts_with("thread '")
+            || trimmed.contains("panicked at");
+        if is_thinking {
+            self.in_thinking = true;
+            self.in_tool = false;
+            return false;
+        }
+        if self.in_thinking {
+            if is_tool || is_notice || is_stats || is_error {
+                self.in_thinking = false;
+            } else {
+                return false;
+            }
+        }
+        if is_tool {
+            self.in_tool = true;
+            return false;
+        }
+        if self.in_tool {
+            if trimmed.starts_with("  ") || trimmed.trim().is_empty() {
+                return false;
+            }
+            self.in_tool = false;
+        }
+        !(is_notice || is_stats)
+    }
 }
 
 /// 解析一行 JSON 对象，非对象时返回 `None`。

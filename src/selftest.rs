@@ -10,8 +10,8 @@ use async_channel::Receiver;
 
 use crate::cli_models;
 use crate::cli_update::{
-    self, UpdateStatus, UpdateTarget, compare_versions, parse_check_output, parse_version,
-    update_command, version_source,
+    self, UpdateStatus, UpdateTarget, compare_versions, parse_version, update_command,
+    version_source,
 };
 use crate::config::{self, BotConfig, Provider, StoredMessage};
 use crate::group_context;
@@ -20,7 +20,7 @@ use crate::memory;
 use crate::project::{self, ChangeKind, DiffLineKind};
 use crate::runner::{self, Cleaner, Invocation, RunEvent, Utf8Decoder};
 use crate::skills::{self, TranscriptMessage};
-use crate::stream::{StreamDecoder, StreamFormat, StreamItem};
+use crate::stream::{LacStderrFilter, StreamDecoder, StreamFormat, StreamItem};
 use crate::usage::{self, UsageScanner, parse_usage_line};
 use crate::webhook;
 
@@ -131,8 +131,8 @@ pub fn run() -> i32 {
     test_group_task_dispatch(&mut h);
     println!("== shared group context & unique names ==");
     test_group_context_and_names(&mut h);
-    println!("== My Role identities & webhook forwarding ==");
-    test_me_roles_and_forwarding(&mut h);
+    println!("== My Role identities & legacy config ==");
+    test_me_roles_and_legacy_config(&mut h);
     println!("== group transcript parsing ==");
     test_group_transcript_parsing(&mut h);
     println!("== Me name & webhook settings ==");
@@ -147,6 +147,10 @@ pub fn run() -> i32 {
     test_bot_lifecycle_and_agents_md(&mut h);
     println!("== removed CLI providers & legacy config compatibility ==");
     test_removed_cli_compatibility(&mut h);
+    println!("== lac control centre ==");
+    test_lac_control(&mut h);
+    println!("== cli control centre ==");
+    test_cli_center(&mut h);
 
     let _ = fs::remove_dir_all(&root);
     println!();
@@ -207,14 +211,14 @@ fn test_config(h: &mut Harness) {
         "pi default has no role and follows global skill bindings",
     );
     h.check_eq(
-        BotConfig::default_for(Provider::Qoder)
+        BotConfig::default_for(Provider::Lac)
             .permission_mode
             .as_str(),
-        "accept_edits",
-        "qoder defaults to accept_edits",
+        "auto",
+        "lac defaults to auto approval",
     );
     h.check(
-        BotConfig::default_for(Provider::Dsh).provider == Provider::Dsh,
+        BotConfig::default_for(Provider::Codex).provider == Provider::Codex,
         "default_for builds the requested provider",
     );
 
@@ -228,7 +232,7 @@ fn test_config(h: &mut Harness) {
         "fake-list-cli",
         "#!/bin/sh\n\
          if [ \"$1\" = \"--list-models\" ]; then\n\
-           printf 'MODEL  DESCRIPTION\\nanthropic/claude-sonnet-4-5  Sonnet\\nopenai/gpt-5.4  GPT\\n';\n\
+           printf 'MODEL  DESCRIPTION\\nanthropic/sonnet-4-5  Sonnet\\nopenai/gpt-5.4  GPT\\n';\n\
          else\n\
            exit 1;\n\
          fi\n",
@@ -243,13 +247,12 @@ fn test_config(h: &mut Harness) {
     h.check_eq(
         list_models,
         vec![
-            "anthropic/claude-sonnet-4-5".to_string(),
+            "anthropic/sonnet-4-5".to_string(),
             "openai/gpt-5.4".to_string(),
         ],
         "dynamic model probe reads the CLI's --list-models output",
     );
-    let help_models =
-        crate::cli_models::probe(Provider::WorkBuddy, help_cli.to_str().unwrap(), None);
+    let help_models = crate::cli_models::probe(Provider::Codex, help_cli.to_str().unwrap(), None);
     h.check_eq(
         help_models,
         vec![
@@ -260,8 +263,8 @@ fn test_config(h: &mut Harness) {
         "dynamic model probe parses the CLI's --help supported list",
     );
     h.check(
-        crate::cli_models::probe(Provider::Dsh, list_cli.to_str().unwrap(), None).is_empty(),
-        "DSH exposes no models",
+        crate::cli_models::probe(Provider::Custom, list_cli.to_str().unwrap(), None).is_empty(),
+        "custom CLI exposes no built-in models",
     );
 
     // Models configured in each CLI's own local files (custom providers,
@@ -269,11 +272,7 @@ fn test_config(h: &mut Harness) {
     let models_home = h.root.join("models-home");
     let models_cwd = models_home.join("project");
     fs::create_dir_all(models_home.join(".pi/agent")).unwrap();
-    fs::create_dir_all(models_home.join(".qoder-cn")).unwrap();
-    fs::create_dir_all(models_home.join(".config/opencode")).unwrap();
-    fs::create_dir_all(models_home.join(".kimi")).unwrap();
     fs::create_dir_all(models_home.join(".gemini")).unwrap();
-    fs::create_dir_all(models_home.join(".qwen")).unwrap();
     fs::create_dir_all(models_cwd.join(".codex")).unwrap();
     fs::create_dir_all(models_home.join("Library/Application Support/lac")).unwrap();
     fs::create_dir_all(models_cwd.join(".lac")).unwrap();
@@ -288,21 +287,6 @@ fn test_config(h: &mut Harness) {
     )
     .unwrap();
     fs::write(
-        models_home.join(".qoder-cn/settings.json"),
-        r#"{"providers":{"qoder-custom-abc":{"model":"auto","models":[{"model":"auto"}]}}}"#,
-    )
-    .unwrap();
-    fs::write(
-        models_home.join(".config/opencode/opencode.json"),
-        r#"{"model":"freellmapi/auto","provider":{"freellmapi":{"models":{"auto":{},"glm-5.3-flash":{}}}}}"#,
-    )
-    .unwrap();
-    fs::write(
-        models_home.join(".kimi/config.toml"),
-        "default_model = \"kimi-for-coding\"\n[models.kimi-for-coding]\nprovider = \"kimi\"\n[models.k3-max.overrides]\neffort = \"max\"\n[providers.old]\nmodels = [\"old-a\", \"old-b\"]\n",
-    )
-    .unwrap();
-    fs::write(
         models_cwd.join(".codex/config.toml"),
         "model = \"gpt-5.6-luna\"\n[profiles.fast]\nmodel = \"gpt-5.4-mini\"\n[model_providers.custom]\nbase_url = \"http://localhost:1234\"\n",
     )
@@ -310,11 +294,6 @@ fn test_config(h: &mut Harness) {
     fs::write(
         models_home.join(".gemini/settings.json"),
         r#"{"model":{"name":"gemini-2.5-pro"},"modelConfigs":{"customAliases":{"my-gemini":{"modelConfig":{"model":"gemini-3-flash"}}}}}"#,
-    )
-    .unwrap();
-    fs::write(
-        models_home.join(".qwen/settings.json"),
-        r#"{"modelProviders":{"openai":[{"id":"qwen3.5-plus"}],"gateway":[{"id":"local-model"}]},"providers":{"gw2":{"models":[{"model":"m3"}]}}}"#,
     )
     .unwrap();
     fs::write(
@@ -336,36 +315,20 @@ fn test_config(h: &mut Harness) {
             && pi_models.contains(&"local/qwen-local".to_string()),
         "pi local config models are discovered with provider prefixes",
     );
-    let qoder_models = config::configured_models_in(Provider::Qoder, &models_home, None);
-    let opencode_models = config::configured_models_in(Provider::OpenCode, &models_home, None);
-    h.check(
-        qoder_models == vec!["qoder-custom-abc/auto".to_string()]
-            && opencode_models.contains(&"freellmapi/glm-5.3-flash".to_string())
-            && opencode_models.contains(&"freellmapi/auto".to_string()),
-        "qoder and opencode local config models are discovered",
-    );
-    let kimi_models = config::configured_models_in(Provider::Kimi, &models_home, None);
     let codex_models =
         config::configured_models_in(Provider::Codex, &models_home, Some(&models_cwd));
     h.check(
-        kimi_models.contains(&"kimi-for-coding".to_string())
-            && kimi_models.contains(&"old-a".to_string())
-            && !kimi_models.contains(&"k3-max".to_string())
-            && codex_models.contains(&"gpt-5.6-luna".to_string())
+        codex_models.contains(&"gpt-5.6-luna".to_string())
             && codex_models.contains(&"gpt-5.4-mini".to_string())
             && !codex_models.iter().any(|m| m.contains("localhost")),
-        "kimi and codex TOML configs are parsed for models",
+        "codex TOML configs are parsed for models",
     );
     let gemini_models = config::configured_models_in(Provider::Gemini, &models_home, None);
-    let qwen_models = config::configured_models_in(Provider::Qwen, &models_home, None);
     h.check(
         gemini_models.contains(&"gemini-2.5-pro".to_string())
             && gemini_models.contains(&"my-gemini".to_string())
-            && gemini_models.contains(&"gemini-3-flash".to_string())
-            && qwen_models.contains(&"qwen3.5-plus".to_string())
-            && qwen_models.contains(&"gateway/local-model".to_string())
-            && qwen_models.contains(&"gw2/m3".to_string()),
-        "gemini and qwen configured models are discovered",
+            && gemini_models.contains(&"gemini-3-flash".to_string()),
+        "gemini configured models are discovered",
     );
     let lac_models = config::configured_models_in(Provider::Lac, &models_home, Some(&models_cwd));
     h.check(
@@ -394,7 +357,7 @@ fn test_config(h: &mut Harness) {
         .all(|p| config::configured_models_in(*p, &missing_home, None).is_empty());
     h.check(
         empty_without_config
-            && config::configured_models_in(Provider::Dsh, &models_home, None).is_empty(),
+            && config::configured_models_in(Provider::Legacy, &models_home, None).is_empty(),
         "configured models stay empty without matching local config",
     );
 
@@ -412,13 +375,12 @@ fn test_config(h: &mut Harness) {
                 ..BotConfig::default_for(Provider::Pi)
             },
             BotConfig {
-                name: "Qoder 机器人".to_string(),
-                ..BotConfig::default_for(Provider::Qoder)
+                name: "Codex 机器人".to_string(),
+                ..BotConfig::default_for(Provider::Codex)
             },
         ],
         groups: Vec::new(),
         me_roles: Vec::new(),
-        notify_rules: Vec::new(),
         selected: 99,
     };
     let normalized = config::normalize(multi);
@@ -439,7 +401,7 @@ fn test_config(h: &mut Harness) {
     );
     h.check_eq(
         normalized.bots[2].name.as_str(),
-        "Qoder 机器人",
+        "Codex 机器人",
         "normalize preserves bot order",
     );
     h.check_eq(normalized.selected, 0, "normalize clamps selected");
@@ -458,7 +420,6 @@ fn test_config(h: &mut Harness) {
         }],
         groups: Vec::new(),
         me_roles: Vec::new(),
-        notify_rules: Vec::new(),
         selected: 0,
     };
     let sparse = config::normalize(sparse);
@@ -512,7 +473,6 @@ fn test_config(h: &mut Harness) {
         bots: vec![bound],
         groups: Vec::new(),
         me_roles: Vec::new(),
-        notify_rules: Vec::new(),
         selected: 0,
     });
     h.check_eq(
@@ -540,7 +500,6 @@ fn test_config(h: &mut Harness) {
             .collect(),
         groups: Vec::new(),
         me_roles: Vec::new(),
-        notify_rules: Vec::new(),
         selected: 2,
     };
     let migrated = config::normalize(legacy);
@@ -568,7 +527,6 @@ fn test_config(h: &mut Harness) {
             .collect(),
         groups: Vec::new(),
         me_roles: Vec::new(),
-        notify_rules: Vec::new(),
         selected: 1,
     };
     legacy_custom.bots[0].name = "我的 Pi".to_string();
@@ -586,8 +544,8 @@ fn test_config(h: &mut Harness) {
     );
     h.check_eq(
         migrated.bots[1].provider,
-        Provider::Qoder,
-        "v1 customized qoder bot kept",
+        Provider::Gemini,
+        "v1 customized gemini bot kept",
     );
     h.check_eq(migrated.selected, 1, "v1 selected index stays in range");
 
@@ -613,8 +571,8 @@ fn test_config(h: &mut Harness) {
         "unique name skips taken names",
     );
     h.check_eq(
-        config::unique_default_name(&taken, Provider::Dsh),
-        Provider::Dsh.default_name().to_string(),
+        config::unique_default_name(&taken, Provider::Codex),
+        Provider::Codex.default_name().to_string(),
         "unique name is scoped per CLI",
     );
 
@@ -627,11 +585,10 @@ fn test_config(h: &mut Harness) {
                 model: "sonnet".to_string(),
                 ..BotConfig::default_for(Provider::Pi)
             },
-            BotConfig::default_for(Provider::Qoder),
+            BotConfig::default_for(Provider::Codex),
         ],
         groups: Vec::new(),
         me_roles: Vec::new(),
-        notify_rules: Vec::new(),
         selected: 1,
     };
     let dir = h.root.join("config-a");
@@ -714,14 +671,13 @@ fn test_persistence_and_skills(h: &mut Harness) {
         ..BotConfig::default_for(Provider::Pi)
     };
     let first_id = first.id.clone();
-    let mut missing_id = BotConfig::default_for(Provider::Qoder);
+    let mut missing_id = BotConfig::default_for(Provider::Codex);
     missing_id.id.clear();
     let upgraded = config::normalize(config::BotsFile {
         version: 2,
         bots: vec![first.clone(), missing_id],
         groups: Vec::new(),
         me_roles: Vec::new(),
-        notify_rules: Vec::new(),
         selected: 0,
     });
     h.check_eq(
@@ -759,16 +715,15 @@ fn test_persistence_and_skills(h: &mut Harness) {
     );
 
     let dup_a = BotConfig::default_for(Provider::Pi);
-    let mut dup_b = BotConfig::default_for(Provider::Dsh);
+    let mut dup_b = BotConfig::default_for(Provider::Codex);
     dup_b.id = dup_a.id.clone();
-    let mut empty_id = BotConfig::default_for(Provider::Qoder);
+    let mut empty_id = BotConfig::default_for(Provider::Gemini);
     empty_id.id.clear();
     let repaired = config::normalize(config::BotsFile {
         version: config::CONFIG_VERSION,
         bots: vec![dup_a.clone(), dup_b, empty_id],
         groups: Vec::new(),
         me_roles: Vec::new(),
-        notify_rules: Vec::new(),
         selected: 0,
     });
     h.check_eq(
@@ -803,7 +758,6 @@ fn test_persistence_and_skills(h: &mut Harness) {
         bots: vec![legacy_bot],
         groups: Vec::new(),
         me_roles: Vec::new(),
-        notify_rules: Vec::new(),
         selected: 0,
     };
     config::save_to(&legacy_dir, &legacy_file).expect("save legacy config");
@@ -979,7 +933,7 @@ fn test_persistence_and_skills(h: &mut Harness) {
         "local_distill description mentions source bot",
     );
 
-    let empty_draft = skills::local_distill("DSH 助手", Provider::Dsh, &[]);
+    let empty_draft = skills::local_distill("Codex 助手", Provider::Codex, &[]);
     h.check(
         !empty_draft.name.is_empty() && empty_draft.content.contains("## 要点"),
         "local_distill tolerates empty conversations",
@@ -1035,10 +989,10 @@ fn test_persistence_and_skills(h: &mut Harness) {
     h.check(skill.created_at > 0, "skill records creation timestamp");
 
     let local_skill = skills::make_skill(
-        "DSH 助手",
-        Provider::Dsh,
+        "Codex 助手",
+        Provider::Codex,
         &transcript,
-        skills::local_distill("DSH 助手", Provider::Dsh, &transcript),
+        skills::local_distill("Codex 助手", Provider::Codex, &transcript),
         "other",
     );
     h.check_eq(
@@ -1181,7 +1135,7 @@ fn test_persistence_and_skills(h: &mut Harness) {
         is_user: false,
         content: "长".repeat(7000),
     }];
-    let long_prompt = skills::build_distill_prompt_budgeted("B", Provider::Qoder, &long_message);
+    let long_prompt = skills::build_distill_prompt_budgeted("B", Provider::Lac, &long_message);
     h.check(
         long_prompt.contains('…'),
         "distill prompt clips overly long messages",
@@ -1334,7 +1288,7 @@ fn test_validation_and_invocation(h: &mut Harness) {
     bad.permission_mode = "accept_edits".to_string();
     h.check(
         runner::validate_bot(&bad).is_err(),
-        "pi rejects qoder permission mode",
+        "pi rejects permission mode of another CLI",
     );
 
     let mut bad = bot.clone();
@@ -1355,44 +1309,32 @@ fn test_validation_and_invocation(h: &mut Harness) {
     bad.max_turns = "3".to_string();
     h.check(runner::validate_bot(&bad).is_err(), "pi rejects max_turns");
 
-    let mut qoder = base_bot(
-        Provider::Qoder,
+    let mut lac = base_bot(
+        Provider::Lac,
         &fake,
         &dir,
         &dir.join("unused.log"),
         "normal",
     );
-    qoder.max_turns = "0".to_string();
+    lac.max_turns = "0".to_string();
     h.check(
-        runner::validate_bot(&qoder).is_err(),
-        "qoder rejects max_turns 0",
+        runner::validate_bot(&lac).is_err(),
+        "lac rejects max_turns 0",
     );
-    qoder.max_turns = "1001".to_string();
+    lac.max_turns = "1001".to_string();
     h.check(
-        runner::validate_bot(&qoder).is_err(),
-        "qoder rejects max_turns 1001",
+        runner::validate_bot(&lac).is_err(),
+        "lac rejects max_turns 1001",
     );
-    qoder.max_turns = "abc".to_string();
+    lac.max_turns = "abc".to_string();
     h.check(
-        runner::validate_bot(&qoder).is_err(),
-        "qoder rejects non-numeric max_turns",
+        runner::validate_bot(&lac).is_err(),
+        "lac rejects non-numeric max_turns",
     );
-    qoder.max_turns.clear();
+    lac.max_turns.clear();
     h.check(
-        runner::validate_bot(&qoder).is_ok(),
-        "qoder validates without session settings",
-    );
-
-    let dsh = base_bot(
-        Provider::Dsh,
-        &fake,
-        &dir,
-        &dir.join("unused.log"),
-        "normal",
-    );
-    h.check(
-        runner::validate_bot(&dsh).is_ok(),
-        "dsh validates without session settings",
+        runner::validate_bot(&lac).is_ok(),
+        "lac validates without session settings",
     );
 
     // ---- build_invocation argument mapping ----
@@ -1495,250 +1437,6 @@ fn test_validation_and_invocation(h: &mut Harness) {
         "pi read_only tool list",
     );
 
-    let mut qoder = base_bot(
-        Provider::Qoder,
-        &fake,
-        &dir,
-        &dir.join("unused.log"),
-        "normal",
-    );
-    qoder.permission_mode = "accept_edits".to_string();
-    qoder.tools_preset = "no_tools".to_string();
-    qoder.model = "qwen".to_string();
-    qoder.thinking = "medium".to_string();
-    qoder.system_prompt = "sys".to_string();
-    qoder.max_turns = "5".to_string();
-    let inv = runner::build_invocation(&qoder).expect("qoder invocation");
-    h.check_eq(
-        inv.args,
-        vec![
-            "--output-format",
-            "stream-json",
-            "--tools",
-            "",
-            "--model",
-            "qwen",
-            "--reasoning-effort",
-            "medium",
-            "--permission-mode",
-            "accept_edits",
-            "--append-system-prompt",
-            "sys",
-            "--max-turns",
-            "5",
-            "--no-session-persistence",
-            "-p",
-            "--",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect::<Vec<_>>(),
-        "qoder invocation args",
-    );
-    h.check(
-        inv.prompt_arg && !inv.stdin_prompt,
-        "qoder uses prompt argument",
-    );
-    h.check(
-        inv.stream == StreamFormat::Qoder,
-        "qoder requests structured stream-json",
-    );
-
-    let inv_plain = runner::build_invocation_plain(&qoder).expect("qoder plain invocation");
-    h.check(
-        !inv_plain.args.iter().any(|a| a == "--output-format"),
-        "plain qoder invocation omits --output-format",
-    );
-    h.check(
-        inv_plain.stream == StreamFormat::Plain,
-        "plain qoder stream is Plain",
-    );
-
-    let mut qoder_read = qoder.clone();
-    qoder_read.tools_preset = "read_only".to_string();
-    qoder_read.max_turns.clear();
-    let inv = runner::build_invocation(&qoder_read).expect("qoder read_only invocation");
-    h.check_eq(
-        &inv.args[..6],
-        &[
-            "--output-format".to_string(),
-            "stream-json".to_string(),
-            "--tools".to_string(),
-            "Read,Grep,Glob".to_string(),
-            "--allowed-tools".to_string(),
-            "Read,Grep,Glob".to_string(),
-        ],
-        "qoder read_only tools prefix",
-    );
-    h.check(
-        inv.args.iter().any(|a| a == "--no-session-persistence"),
-        "qoder always disables session persistence",
-    );
-    h.check(
-        !inv.args.iter().any(|a| a == "--session-id"),
-        "qoder never passes a session id",
-    );
-
-    let mut qoder_custom = qoder.clone();
-    qoder_custom.tools_preset = "custom".to_string();
-    qoder_custom.tools_allow = "Read,Grep".to_string();
-    qoder_custom.tools_deny = "Bash(rm)".to_string();
-    let inv = runner::build_invocation(&qoder_custom).expect("qoder custom invocation");
-    h.check(
-        inv.args
-            .windows(2)
-            .any(|w| w == ["--allowed-tools", "Read,Grep"]),
-        "qoder custom allowed tools",
-    );
-    h.check(
-        inv.args
-            .windows(2)
-            .any(|w| w == ["--disallowed-tools", "Bash(rm)"]),
-        "qoder custom disallowed tools",
-    );
-
-    let mut wb = base_bot(
-        Provider::WorkBuddy,
-        &fake,
-        &dir,
-        &dir.join("unused.log"),
-        "normal",
-    );
-    wb.permission_mode = "auto".to_string();
-    wb.tools_preset = "no_tools".to_string();
-    wb.model = "glm-4.6".to_string();
-    wb.system_prompt = "sys".to_string();
-    wb.max_turns = "4".to_string();
-    let inv = runner::build_invocation(&wb).expect("workbuddy invocation");
-    h.check_eq(
-        inv.args,
-        vec![
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            "--model",
-            "glm-4.6",
-            "--permission-mode",
-            "auto",
-            "--tools",
-            "",
-            "--append-system-prompt",
-            "sys",
-            "--max-turns",
-            "4",
-            "--no-session-persistence",
-            "-p",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect::<Vec<_>>(),
-        "workbuddy invocation args",
-    );
-    h.check(
-        inv.prompt_arg && !inv.stdin_prompt,
-        "workbuddy uses prompt argument after -p",
-    );
-    h.check(
-        inv.stream == StreamFormat::Qoder,
-        "workbuddy requests structured stream-json",
-    );
-    h.check_eq(
-        Provider::WorkBuddy.default_command().as_str(),
-        "codebuddy",
-        "workbuddy default command is codebuddy",
-    );
-
-    let mut wb_read = wb.clone();
-    wb_read.tools_preset = "read_only".to_string();
-    wb_read.max_turns.clear();
-    let inv = runner::build_invocation(&wb_read).expect("workbuddy read_only invocation");
-    h.check(
-        inv.args
-            .windows(2)
-            .any(|w| w == ["--allowedTools", "Read,Grep,Glob"]),
-        "workbuddy read_only allowed tools",
-    );
-    h.check(
-        inv.args.iter().any(|a| a == "--no-session-persistence"),
-        "workbuddy always disables session persistence",
-    );
-    h.check(
-        !inv.args
-            .iter()
-            .any(|a| a == "--resume" || a == "--continue"),
-        "workbuddy never resumes a session",
-    );
-
-    let mut wb_custom = wb.clone();
-    wb_custom.tools_preset = "custom".to_string();
-    wb_custom.tools_allow = "Read,Grep".to_string();
-    wb_custom.tools_deny = "Bash(rm)".to_string();
-    let inv = runner::build_invocation(&wb_custom).expect("workbuddy custom invocation");
-    h.check(
-        inv.args
-            .windows(2)
-            .any(|w| w == ["--allowedTools", "Read,Grep"]),
-        "workbuddy custom allowed tools",
-    );
-    h.check(
-        inv.args
-            .windows(2)
-            .any(|w| w == ["--disallowedTools", "Bash(rm)"]),
-        "workbuddy custom disallowed tools",
-    );
-
-    let mut dsh = base_bot(
-        Provider::Dsh,
-        &fake,
-        &dir,
-        &dir.join("unused.log"),
-        "normal",
-    );
-    dsh.permission_mode = "workspace-write".to_string();
-    dsh.approval_policy = "never".to_string();
-    dsh.extra_args = "--foo bar".to_string();
-    let inv = runner::build_invocation(&dsh).expect("dsh invocation");
-    h.check_eq(
-        inv.args,
-        vec![
-            "--profile",
-            "headless",
-            "--json",
-            "--permission-mode",
-            "workspace-write",
-            "--approval-policy",
-            "never",
-            "--foo",
-            "bar",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect::<Vec<_>>(),
-        "dsh invocation args",
-    );
-    h.check(inv.stdin_prompt && !inv.prompt_arg, "dsh uses stdin prompt");
-    h.check(
-        inv.stream == StreamFormat::Dsh,
-        "dsh requests structured json stream",
-    );
-
-    let inv_plain = runner::build_invocation_plain(&dsh).expect("dsh plain invocation");
-    h.check(
-        !inv_plain.args.iter().any(|a| a == "--json"),
-        "plain dsh invocation omits --json",
-    );
-    h.check(
-        inv_plain.stream == StreamFormat::Plain,
-        "plain dsh stream is Plain",
-    );
-
-    let inv = runner::build_invocation(&dsh).expect("dsh stateless invocation");
-    h.check(
-        !inv.args.iter().any(|a| a == "--session-id"),
-        "dsh never passes a session id",
-    );
-
     // ---- lac CLI ----
     let mut lac = base_bot(
         Provider::Lac,
@@ -1752,25 +1450,59 @@ fn test_validation_and_invocation(h: &mut Harness) {
     lac.max_turns = "6".to_string();
     lac.extra_args = "--workdir /tmp".to_string();
     let inv = runner::build_invocation(&lac).expect("lac invocation");
+    let instance_name = inv
+        .args
+        .iter()
+        .position(|arg| arg == "--instance")
+        .and_then(|pos| inv.args.get(pos + 1))
+        .cloned()
+        .unwrap_or_default();
     h.check_eq(
         inv.args,
         vec![
-            "--ui",
-            "inline",
-            "--approval",
-            "auto",
-            "--model",
-            "group/freeauto",
-            "--max-turns",
-            "6",
-            "--workdir",
-            "/tmp",
-            "--",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect::<Vec<_>>(),
+            "--ui".to_string(),
+            "inline".to_string(),
+            "--no-session".to_string(),
+            "--instance".to_string(),
+            instance_name.clone(),
+            "--approval".to_string(),
+            "auto".to_string(),
+            "--model".to_string(),
+            "group/freeauto".to_string(),
+            "--max-turns".to_string(),
+            "6".to_string(),
+            "--workdir".to_string(),
+            "/tmp".to_string(),
+            "--".to_string(),
+        ],
         "lac invocation args",
+    );
+    let instance_prefix = format!("isme-{}-{}-", lac.id, std::process::id());
+    h.check(
+        instance_name.starts_with(&instance_prefix)
+            && instance_name[instance_prefix.len()..]
+                .chars()
+                .all(|c| c.is_ascii_digit())
+            && !instance_name[instance_prefix.len()..].is_empty(),
+        "lac instance name carries bot id, process id and a per-run sequence",
+    );
+    let mut lac_instance = lac.clone();
+    lac_instance.extra_args = "--instance custom --workdir /tmp".to_string();
+    let inv_instance = runner::build_invocation(&lac_instance).expect("lac instance invocation");
+    let instance_count = inv_instance
+        .args
+        .iter()
+        .filter(|arg| arg.as_str() == "--instance")
+        .count();
+    let instance_value = inv_instance
+        .args
+        .iter()
+        .position(|arg| arg == "--instance")
+        .and_then(|pos| inv_instance.args.get(pos + 1))
+        .cloned();
+    h.check(
+        instance_count == 1 && instance_value.as_deref() == Some("custom"),
+        "lac keeps a user-supplied --instance in extra args",
     );
     h.check(
         inv.prompt_arg && !inv.stdin_prompt,
@@ -1808,9 +1540,8 @@ fn test_validation_and_invocation(h: &mut Harness) {
         "lac rejects unsupported approval modes",
     );
     h.check(
-        serde_json::from_str::<Provider>("\"lac\"").ok() == Some(Provider::Lac)
-            && !Provider::is_removed_legacy_name("lac"),
-        "lac round-trips through serde and is not treated as a removed CLI",
+        serde_json::from_str::<Provider>("\"lac\"").ok() == Some(Provider::Lac),
+        "lac round-trips through serde",
     );
 
     // ---- SSH remote invocation ----
@@ -1883,24 +1614,24 @@ fn test_validation_and_invocation(h: &mut Harness) {
         "remote command escapes single quotes in prompts",
     );
 
-    let mut remote_claude = BotConfig::default_for(Provider::Claude);
-    remote_claude.ssh_host = "build-box".to_string();
-    remote_claude.command = "claude".to_string();
-    remote_claude.cwd = "/srv/project".to_string();
-    remote_claude.env.clear();
-    let inv = runner::build_invocation(&remote_claude).expect("remote claude invocation");
-    let spec = inv.remote.as_ref().expect("remote claude spec");
+    let mut remote_codex = BotConfig::default_for(Provider::Codex);
+    remote_codex.ssh_host = "build-box".to_string();
+    remote_codex.command = "codex".to_string();
+    remote_codex.cwd = "/srv/project".to_string();
+    remote_codex.env.clear();
+    let inv = runner::build_invocation(&remote_codex).expect("remote codex invocation");
+    let spec = inv.remote.as_ref().expect("remote codex spec");
     h.check(
         !spec.prompt_arg && inv.stdin_prompt,
         "stdin-prompt CLI keeps stdin through ssh",
     );
     let line = runner::remote_command_line(spec, None);
     h.check(
-        line.starts_with("cd /srv/project && env NO_COLOR=1 claude "),
+        line.starts_with("cd /srv/project && env NO_COLOR=1 codex "),
         "remote stdin CLI gets default NO_COLOR and no prompt argument",
     );
     h.check(
-        runner::detect_bot(&remote_claude).found,
+        runner::detect_bot(&remote_codex).found,
         "remote bot detection reports ready",
     );
 
@@ -2100,34 +1831,6 @@ printf 'warn line\n' >&2
 "#,
     );
 
-    let qoder_script = write_executable(
-        &dir,
-        "fake-qoder",
-        r#"#!/bin/sh
-{
-  echo "PROGRAM=qoder"
-  echo "NO_COLOR=${NO_COLOR:-}"
-  for a in "$@"; do printf 'ARG=%s\n' "$a"; done
-} > "$FAKE_LOG"
-echo "qoder answer"
-"#,
-    );
-
-    let dsh_script = write_executable(
-        &dir,
-        "fake-dsh",
-        r#"#!/bin/sh
-task=$(cat)
-{
-  echo "PROGRAM=dsh"
-  echo "NO_COLOR=${NO_COLOR:-}"
-  for a in "$@"; do printf 'ARG=%s\n' "$a"; done
-  printf 'STDIN=%s\n' "$task"
-} > "$FAKE_LOG"
-printf 'DSH got: %s\n' "$task"
-"#,
-    );
-
     // ---- Pi run: args, streaming, stderr, cleaning ----
     let log = dir.join("pi.log");
     let bot = base_bot(Provider::Pi, &pi_script, &dir, &log, "normal");
@@ -2202,71 +1905,6 @@ printf 'DSH got: %s\n' "$task"
         collected.stdout.len(),
         runner::STDOUT_CAP,
         "pi big stdout capped at STDOUT_CAP",
-    );
-
-    // ---- Qoder run ----
-    let q_log = dir.join("qoder.log");
-    let mut q_bot = base_bot(Provider::Qoder, &qoder_script, &dir, &q_log, "normal");
-    q_bot.permission_mode = "accept_edits".to_string();
-    let inv = runner::build_invocation(&q_bot).expect("qoder build");
-    let (rx, _control) = runner::spawn_run(&inv, "qoder task").expect("qoder spawn");
-    let collected = collect_run(spawn_collector(rx), Duration::from_secs(10));
-    h.check(
-        collected.finished && collected.code == Some(0),
-        "qoder run finished",
-    );
-    h.check_eq(collected.stdout.as_str(), "qoder answer\n", "qoder stdout");
-    let logged = fs::read_to_string(&q_log).unwrap_or_default();
-    h.check(
-        logged.contains("ARG=--output-format\nARG=stream-json"),
-        "qoder stream-json output format requested",
-    );
-    h.check(
-        logged.contains("ARG=--no-session-persistence"),
-        "qoder omits persisted session",
-    );
-    h.check(
-        logged.contains("ARG=--permission-mode\nARG=accept_edits"),
-        "qoder permission mode passed",
-    );
-    h.check(
-        logged.lines().last() == Some("ARG=qoder task"),
-        "qoder prompt after --",
-    );
-
-    // ---- DSH run via stdin ----
-    let d_log = dir.join("dsh.log");
-    let mut d_bot = base_bot(Provider::Dsh, &dsh_script, &dir, &d_log, "normal");
-    d_bot.permission_mode = "workspace-write".to_string();
-    d_bot.approval_policy = "never".to_string();
-    let inv = runner::build_invocation(&d_bot).expect("dsh build");
-    let (rx, _control) = runner::spawn_run(&inv, "打印当前目录").expect("dsh spawn");
-    let collected = collect_run(spawn_collector(rx), Duration::from_secs(10));
-    h.check(
-        collected.finished && collected.code == Some(0),
-        "dsh run finished",
-    );
-    h.check_eq(
-        collected.stdout.as_str(),
-        "DSH got: 打印当前目录\n",
-        "dsh echoed stdin prompt",
-    );
-    let logged = fs::read_to_string(&d_log).unwrap_or_default();
-    h.check(logged.contains("PROGRAM=dsh"), "dsh script ran");
-    h.check(
-        logged.contains("ARG=--profile\nARG=headless"),
-        "dsh headless profile passed",
-    );
-    h.check(logged.contains("ARG=--json"), "dsh --json stream requested");
-    h.check(
-        logged.contains("STDIN=打印当前目录"),
-        "dsh received prompt on stdin",
-    );
-    h.check(logged.contains("NO_COLOR=1"), "dsh NO_COLOR injected");
-    h.check(
-        !logged.contains("STDIN=打印当前目录\n")
-            || logged.lines().all(|l| !l.starts_with("ARG=打印当前目录")),
-        "dsh prompt is not passed as an argument",
     );
 
     // ---- Cancellation ----
@@ -2445,6 +2083,27 @@ fn test_stream_decoders(h: &mut Harness) {
         "[1] 引用\n结果\n",
         "Lac format keeps bracket citation lines and later text",
     );
+    let lac_cache_stats = decode_chunked(
+        StreamFormat::Lac,
+        "答案\n[2 轮 · 1 次工具调用 · 30 tokens · 缓存命中 12/20]\n[3 轮 · 0 次工具调用 · 40 tokens · 已中断]\n",
+        5,
+    );
+    h.check_eq(
+        lac_cache_stats.text.as_str(),
+        "答案\n",
+        "Lac format drops stats lines with cache-hit and interrupt suffixes",
+    );
+    let mut lac_err = LacStderrFilter::default();
+    let mut filtered = lac_err.push("✎ 思考: 先看");
+    filtered.push_str(&lac_err.push(
+        "文件\n正在分析上下文\n⏺ read_file(path=a.rs)\n  [read_file 完成]\n  预览行\n• 已压缩上下文\n[2 轮 · 1 次工具调用 · 30 tokens · 缓存命中 5/20]\n错误: 模型调用失败\n",
+    ));
+    filtered.push_str(&lac_err.finish());
+    h.check_eq(
+        filtered.as_str(),
+        "错误: 模型调用失败\n",
+        "lac stderr filter keeps only real errors and drops traces, notices and stats",
+    );
 
     let fallback = decode_chunked(StreamFormat::Pi, "你好，世界\n第二行\n", 3);
     h.check_eq(
@@ -2454,7 +2113,7 @@ fn test_stream_decoders(h: &mut Harness) {
     );
 
     let mixed = decode_chunked(
-        StreamFormat::Dsh,
+        StreamFormat::Pi,
         "hello\n{\"type\":\"text\",\"text\":\"x\"}\n",
         4,
     );
@@ -2546,88 +2205,12 @@ fn test_stream_decoders(h: &mut Harness) {
         retry.logs.contains("模型错误：overloaded"),
         "pi error is logged for stderr diagnostics",
     );
-    // ---- DSH stream ----
-    let dsh_input = concat!(
-        r#"{"type":"session","sessionId":"s-1","cwd":"/tmp/w"}"#,
-        "\n",
-        r#"{"type":"status","phase":"turn_start","turn":1}"#,
-        "\n",
-        r#"{"type":"status","phase":"step_start","turn":1,"step":1}"#,
-        "\n",
-        r#"{"type":"text","text":"先看代码"}"#,
-        "\n",
-        r#"{"type":"tool_call","callId":"c1","tool":"read","input":{"path":"a.rs"}}"#,
-        "\n",
-        r#"{"type":"tool_result","callId":"c1","status":"error","result":"","error":{"code":"EACCES","message":"denied"}}"#,
-        "\n",
-        r#"{"type":"status","phase":"step_end","turn":1,"step":1}"#,
-        "\n",
-        r#"{"type":"text","text":"完成修改"}"#,
-        "\n",
-        r#"{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"completed"}}"#,
-        "\n",
-        r#"{"type":"final","sessionId":"s-1","reason":{"kind":"completed"},"text":"先看代码\n完成修改"}"#,
-        "\n",
-    );
-    let dsh = decode_chunked(StreamFormat::Dsh, dsh_input, 8);
-    h.check_eq(
-        dsh.text.as_str(),
-        "先看代码\n完成修改",
-        "dsh joins text blocks and final does not duplicate them",
-    );
-    h.check(dsh.rollbacks.is_empty(), "dsh emits only committed content");
-    let qoder_input = concat!(
-        r#"{"type":"system","subtype":"init","model":"qwen3"}"#,
-        "\n",
-        r#"{"type":"stream_event","event":{"type":"message_start"}}"#,
-        "\n",
-        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}}"#,
-        "\n",
-        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"世界"}}}"#,
-        "\n",
-        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"你好世界"},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"a.txt"}}]}}"#,
-        "\n",
-        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-1","content":"body text","is_error":false}]}}"#,
-        "\n",
-        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"最终结果"}]}}"#,
-        "\n",
-        r#"{"type":"result","subtype":"success","is_error":false,"result":"最终结果"}"#,
-        "\n",
-    );
-    let qoder = decode_chunked(StreamFormat::Qoder, qoder_input, 6);
-    h.check_eq(
-        qoder.text.as_str(),
-        "你好世界\n最终结果",
-        "qoder merges streamed deltas with committed blocks",
-    );
-    h.check(
-        qoder.rollbacks.is_empty(),
-        "qoder committed stream needs no rollback",
-    );
-    let qoder_rollback = concat!(
-        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"草稿"}}}"#,
-        "\n",
-        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"定稿"}]}}"#,
-        "\n",
-    );
-    let qr = decode_chunked(StreamFormat::Qoder, qoder_rollback, 3);
-    h.check_eq(
-        qr.text.as_str(),
-        "定稿",
-        "qoder mismatched envelope rolls back streamed deltas",
-    );
-    h.check_eq(
-        qr.rollbacks,
-        vec![6],
-        "qoder rollback reports streamed text bytes",
-    );
-
     // ---- Overlong JSONL line is skipped with a diagnostic note ----
     let huge = format!(
-        "{{\"type\":\"text\",\"text\":\"{}\"}}\n{{\"type\":\"text\",\"text\":\"恢复\"}}\n",
+        "{{\"type\":\"message_update\",\"assistantMessageEvent\":{{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"{}\"}}}}\n{{\"type\":\"message_update\",\"assistantMessageEvent\":{{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"恢复\"}}}}\n",
         "a".repeat(crate::stream::MAX_LINE_BYTES + 16)
     );
-    let over = decode_chunked(StreamFormat::Dsh, &huge, 8192);
+    let over = decode_chunked(StreamFormat::Pi, &huge, 8192);
     h.check_eq(
         over.text.as_str(),
         "恢复",
@@ -3270,69 +2853,6 @@ JSON
         collected.stderr.contains("模型错误：overloaded"),
         "pi json error log is routed to stderr",
     );
-    let dsh_script = write_executable(
-        &dir,
-        "fake-dsh-json",
-        r#"#!/bin/sh
-cat > /dev/null
-cat <<'JSON'
-{"type":"session","sessionId":"s-1","cwd":"/tmp/w"}
-{"type":"status","phase":"turn_start","turn":1}
-{"type":"status","phase":"step_start","turn":1,"step":1}
-{"type":"text","text":"先看代码"}
-{"type":"tool_call","callId":"c1","tool":"read","input":{"path":"a.rs"}}
-{"type":"tool_result","callId":"c1","status":"completed","result":"file body"}
-{"type":"text","text":"完成修改"}
-{"type":"status","phase":"step_end","turn":1,"step":1}
-{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"completed"}}
-{"type":"final","sessionId":"s-1","reason":{"kind":"completed"},"text":"先看代码\n完成修改"}
-JSON
-"#,
-    );
-    let log = dir.join("dsh-json.log");
-    let bot = base_bot(Provider::Dsh, &dsh_script, &dir, &log, "normal");
-    let inv = runner::build_invocation(&bot).expect("dsh json build");
-    let (rx, _control) = runner::spawn_run(&inv, "改一下").expect("dsh json spawn");
-    let collected = collect_run(spawn_collector(rx), Duration::from_secs(10));
-    h.check(
-        collected.finished && collected.finished_last,
-        "dsh json run finishes cleanly",
-    );
-    h.check_eq(
-        collected.stdout.as_str(),
-        "先看代码\n完成修改",
-        "dsh json streams committed text only",
-    );
-    let qoder_script = write_executable(
-        &dir,
-        "fake-qoder-json",
-        r#"#!/bin/sh
-cat <<'JSON'
-{"type":"system","subtype":"init","model":"qwen3"}
-{"type":"stream_event","event":{"type":"message_start"}}
-{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}}
-{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"世界"}}}
-{"type":"assistant","message":{"content":[{"type":"text","text":"你好世界"},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"a.txt"}}]}}
-{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-1","content":"body text","is_error":false}]}}
-{"type":"assistant","message":{"content":[{"type":"text","text":"最终结果"}]}}
-{"type":"result","subtype":"success","is_error":false,"result":"最终结果"}
-JSON
-"#,
-    );
-    let log = dir.join("qoder-json.log");
-    let bot = base_bot(Provider::Qoder, &qoder_script, &dir, &log, "normal");
-    let inv = runner::build_invocation(&bot).expect("qoder json build");
-    let (rx, _control) = runner::spawn_run(&inv, "跑一下").expect("qoder json spawn");
-    let collected = collect_run(spawn_collector(rx), Duration::from_secs(10));
-    h.check(
-        collected.finished && collected.finished_last,
-        "qoder json run finishes cleanly",
-    );
-    h.check_eq(
-        collected.stdout.as_str(),
-        "你好世界\n最终结果",
-        "qoder json merges deltas and final result",
-    );
 }
 
 /// 自检 SSH 远程运行的端到端流程。
@@ -3396,7 +2916,7 @@ fn test_workspace_override(h: &mut Harness) {
     let chosen_dir = h.root.join("ws-chosen");
     fs::create_dir_all(&default_dir).unwrap();
     fs::create_dir_all(&chosen_dir).unwrap();
-    let mut bot = BotConfig::default_for(Provider::Dsh);
+    let mut bot = BotConfig::default_for(Provider::Codex);
     bot.cwd = default_dir.display().to_string();
     h.check_eq(
         crate::workspace_dir_for(&bot, None, &config::default_cwd()),
@@ -3455,7 +2975,7 @@ fn test_workspace_creation(h: &mut Harness) {
         project::create_workspace_dir(&parent_str, "demo-space").is_err(),
         "existing workspace name is refused instead of overwritten",
     );
-    let mut bot = BotConfig::default_for(Provider::Dsh);
+    let mut bot = BotConfig::default_for(Provider::Codex);
     bot.cwd = created.display().to_string();
     let invocation = runner::build_invocation(&bot).expect("new workspace invocation");
     h.check_eq(
@@ -3519,7 +3039,7 @@ fn test_global_settings(h: &mut Harness) {
         "project pane resolves an empty bot cwd to the global default directory",
     );
 
-    let mut bound = BotConfig::default_for(Provider::Dsh);
+    let mut bound = BotConfig::default_for(Provider::Codex);
     bound.cwd = h.root.display().to_string();
     bound.env = "SHARED=bot; BOT_ONLY=2".to_string();
     let effective = runner::effective_bot(&bound, &global).expect("effective bound");
@@ -3606,185 +3126,6 @@ fn test_global_settings(h: &mut Harness) {
         config::load_global(&store),
         config::GlobalFile::default(),
         "corrupt global.json falls back to defaults",
-    );
-
-    // ---- notification (自我对话) rules: validate, normalize, render ----
-    let mut from_bot = BotConfig::default_for(Provider::Pi);
-    from_bot.name = "甲".to_string();
-    let mut to_bot = BotConfig::default_for(Provider::Claude);
-    to_bot.name = "乙".to_string();
-    let mut third_bot = BotConfig::default_for(Provider::Qwen);
-    third_bot.name = "丙".to_string();
-    let raw_rules = config::BotsFile {
-        version: 6,
-        bots: vec![from_bot.clone(), to_bot.clone(), third_bot.clone()],
-        groups: Vec::new(),
-        me_roles: Vec::new(),
-        notify_rules: vec![
-            config::NotifyRule {
-                id: String::new(),
-                from_bot_id: from_bot.id.clone(),
-                to_bot_id: to_bot.id.clone(),
-                to_me_id: String::new(),
-                template: String::new(),
-                enabled: true,
-                trigger_keyword: String::new(),
-                stop_keyword: "  通过  ".to_string(),
-            },
-            config::NotifyRule {
-                id: "dup".to_string(),
-                from_bot_id: from_bot.id.clone(),
-                to_bot_id: to_bot.id.clone(),
-                to_me_id: String::new(),
-                template: "不应保留".to_string(),
-                enabled: true,
-                trigger_keyword: String::new(),
-                stop_keyword: String::new(),
-            },
-            config::NotifyRule {
-                id: "stale-edge".to_string(),
-                from_bot_id: from_bot.id.clone(),
-                to_bot_id: "missing-bot".to_string(),
-                to_me_id: String::new(),
-                template: String::new(),
-                enabled: true,
-                trigger_keyword: String::new(),
-                stop_keyword: String::new(),
-            },
-            config::NotifyRule {
-                id: "back".to_string(),
-                from_bot_id: to_bot.id.clone(),
-                to_bot_id: from_bot.id.clone(),
-                to_me_id: String::new(),
-                template: "请 {from} 检查：{result}".to_string(),
-                enabled: false,
-                trigger_keyword: String::new(),
-                stop_keyword: "通过|done".to_string(),
-            },
-        ],
-        selected: 0,
-    };
-    let fixed = config::normalize(raw_rules);
-    h.check_eq(
-        fixed.version,
-        config::CONFIG_VERSION,
-        "v6 config upgrades to current version",
-    );
-    h.check_eq(
-        fixed.notify_rules.len(),
-        2,
-        "notify rules drop duplicates and self edges",
-    );
-    h.check_eq(
-        fixed.notify_rules[0].from_bot_id.as_str(),
-        from_bot.id.as_str(),
-        "notify rule keeps its source bot",
-    );
-    h.check(
-        !fixed.notify_rules[0].id.is_empty(),
-        "notify rule without id gets one",
-    );
-    h.check_eq(
-        fixed.notify_rules[0].template.as_str(),
-        config::default_notify_template().as_str(),
-        "empty notify template falls back to default wording",
-    );
-    h.check(
-        !fixed.notify_rules[1].enabled,
-        "notify rule keeps its disabled flag",
-    );
-    let rendered = config::render_notify_message(
-        &fixed.notify_rules[1].template,
-        "乙",
-        "甲",
-        "整理需求",
-        "已完成整理",
-        "完成 · 2s",
-    );
-    h.check_eq(
-        rendered.as_str(),
-        "请 乙 检查：已完成整理",
-        "notify template expands placeholders",
-    );
-    h.check(
-        config::render_notify_message("", "甲", "乙", "任务A", "答案B", "完成").contains("任务A"),
-        "default notify wording includes the task",
-    );
-    h.check_eq(
-        fixed.notify_rules[0].stop_keyword.as_str(),
-        "通过",
-        "notify stop keywords are trimmed by normalize",
-    );
-    h.check(
-        config::match_notify_stop("通过", "验收结论：未通过").is_none()
-            && config::match_notify_stop("通过", "验收结论：不通过").is_none()
-            && config::match_notify_stop("通过", "验收结论：无法通过").is_none(),
-        "notify stop keyword ignores negated mentions such as 未通过",
-    );
-    h.check_eq(
-        config::match_notify_stop("通过 | done", "验收结论：通过").as_deref(),
-        Some("通过"),
-        "notify stop keyword matches affirmative result",
-    );
-    h.check_eq(
-        config::notify_stop_keywords("通过 | done｜失败").len(),
-        3,
-        "notify stop keywords split on pipe variants",
-    );
-    h.check(
-        config::match_notify_stop("通过", "").is_none()
-            && config::match_notify_stop("", "通过").is_none(),
-        "empty stop keyword or empty result never stops",
-    );
-    h.check(
-        config::notify_trigger_matches("", "任意输出")
-            && config::notify_trigger_matches("  |  ", "任意输出")
-            && config::notify_trigger_matches("通过 | done", "验收结论：通过")
-            && config::notify_trigger_matches("通过 | done", "RESULT: DONE")
-            && !config::notify_trigger_matches("通过 | done", "验收结论：未通过")
-            && !config::notify_trigger_matches("通过", "验收结论：无需通过")
-            && !config::notify_trigger_matches("通过", ""),
-        "notify trigger keyword gates delivery with negation guard",
-    );
-    let v7 = config::BotsFile {
-        version: 7,
-        bots: vec![from_bot.clone(), to_bot.clone()],
-        groups: Vec::new(),
-        me_roles: Vec::new(),
-        notify_rules: vec![
-            config::NotifyRule {
-                id: "stop".to_string(),
-                from_bot_id: from_bot.id.clone(),
-                to_bot_id: to_bot.id.clone(),
-                to_me_id: String::new(),
-                template: String::new(),
-                enabled: false,
-                trigger_keyword: String::new(),
-                stop_keyword: "通过".to_string(),
-            },
-            config::NotifyRule {
-                id: "off".to_string(),
-                from_bot_id: to_bot.id.clone(),
-                to_bot_id: from_bot.id.clone(),
-                to_me_id: String::new(),
-                template: String::new(),
-                enabled: false,
-                trigger_keyword: String::new(),
-                stop_keyword: String::new(),
-            },
-        ],
-        selected: 0,
-    };
-    let repaired = config::normalize(v7);
-    h.check(
-        repaired.version == config::CONFIG_VERSION
-            && repaired.notify_rules[0].id == "stop"
-            && repaired.notify_rules[0].enabled,
-        "v7 auto-disabled stop rules are re-enabled by the v8 migration",
-    );
-    h.check(
-        repaired.notify_rules[1].id == "off" && !repaired.notify_rules[1].enabled,
-        "v7 plain disabled notify rules stay disabled after migration",
     );
 }
 
@@ -4100,8 +3441,18 @@ fn test_memory(h: &mut Harness) {
             "第二轮记忆".to_string(),
         ),
     ];
-    let lossless = memory::build_merge_prompt("研发助手", memory::MergeMode::Lossless, &sources);
-    let compact = memory::build_merge_prompt("研发助手", memory::MergeMode::Compact, &sources);
+    let lossless = memory::build_merge_prompt_with_custom(
+        "研发助手",
+        memory::MergeMode::Lossless,
+        &sources,
+        "",
+    );
+    let compact = memory::build_merge_prompt_with_custom(
+        "研发助手",
+        memory::MergeMode::Compact,
+        &sources,
+        "",
+    );
     h.check(
         lossless
             .as_ref()
@@ -4119,13 +3470,14 @@ fn test_memory(h: &mut Harness) {
         "merge prompts include every source and differ per mode",
     );
     h.check(
-        memory::build_merge_prompt(
+        memory::build_merge_prompt_with_custom(
             "研发助手",
             memory::MergeMode::Lossless,
             &[(
                 "big.md".to_string(),
                 "x".repeat(memory::MAX_MERGE_INPUT_BYTES + 1),
             )],
+            "",
         )
         .is_err(),
         "merge prompt rejects oversized selections",
@@ -4225,7 +3577,7 @@ fn test_memory(h: &mut Harness) {
     );
 }
 
-/// 合并工作台五标签与直接返回对话的自检。
+/// 合并工作台六标签与直接返回对话的自检。
 /// Self-checks for the unified studio workbench tabs and direct return to chat.
 fn test_studio_window(h: &mut Harness) {
     use crate::StudioTab;
@@ -4239,18 +3591,24 @@ fn test_studio_window(h: &mut Harness) {
         StudioTab::Tasks,
         StudioTab::CliUpdates,
         StudioTab::Memory,
+        StudioTab::Lac,
+        StudioTab::Cli,
     ];
     let labels: HashSet<&str> = tabs.iter().map(|tab| tab.label()).collect();
     let ids: HashSet<&str> = tabs.iter().map(|tab| tab.id()).collect();
     h.check(
-        labels.len() == 5
+        labels.len() == 7
             && labels.contains("凝练精华")
             && labels.contains("展示自我")
             && labels.contains("任务队列")
             && labels.contains("CLI 更新")
             && labels.contains("思维沉淀")
-            && ids.len() == 5,
-        "workbench tabs cover all five merged modules with unique IDs",
+            && labels.contains("lac 控制")
+            && labels.contains("CLI 控制")
+            && ids.len() == 7
+            && ids.contains("studio-tab-lac")
+            && ids.contains("studio-tab-cli"),
+        "workbench tabs cover all seven merged modules with unique IDs",
     );
     h.check(
         crate::View::Chat.label() == "对话"
@@ -4262,7 +3620,7 @@ fn test_studio_window(h: &mut Harness) {
         [
             "工作台",
             "台",
-            "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀",
+            "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · lac 控制 · CLI 控制",
             "← 返回对话",
             "排队 {} · 运行中 {}",
             "思维沉淀 · {} 个条目",
@@ -4319,11 +3677,19 @@ fn test_usage_tracking(h: &mut Harness) {
             r#"{"ts":"2026-12-30 14:05:40.001","level":"info","event":"agent.run.end","session":"20261230-140538-77ec","data":{"prompt_tokens":3154,"completion_tokens":32}}"#,
             r#"{"ts":"2026-12-30 14:05:40.002","level":"info","event":"session.create","data":{"session_id":"20261230-140539-other","workdir":"/other"}}"#,
             r#"{"ts":"2026-12-30 14:05:40.003","level":"info","event":"llm.response","session":"20261230-140539-other","data":{"prompt_tokens":9999,"completion_tokens":9999}}"#,
+            r#"{"ts":"2026-12-30 14:05:41.000","level":"info","event":"app.start","instance":"isme-a-1","data":{"pid":5151,"workdir":"/private/tmp","no_session":true}}"#,
+            r#"{"ts":"2026-12-30 14:05:41.001","level":"info","event":"session.ephemeral","instance":"isme-a-1","data":{"model":"gpt-4o","workdir":"/private/tmp"}}"#,
+            r#"{"ts":"2026-12-30 14:05:42.000","level":"info","event":"llm.response","instance":"isme-a-1","session":"ephemeral","data":{"prompt_tokens":100,"completion_tokens":10}}"#,
+            r#"{"ts":"2026-12-30 14:05:42.100","level":"info","event":"llm.response","instance":"isme-a-1","session":"ephemeral","data":{"scope":"subagent:0:0","prompt_tokens":999,"completion_tokens":99}}"#,
+            r#"{"ts":"2026-12-30 14:05:42.200","level":"info","event":"llm.response","instance":"isme-b-2","session":"ephemeral","data":{"prompt_tokens":7777,"completion_tokens":77}}"#,
+            r#"{"ts":"2026-12-30 14:05:42.300","level":"info","event":"agent.run.end","instance":"isme-a-1","session":"ephemeral","data":{"prompt_tokens":100,"completion_tokens":10}}"#,
         ]
         .join("\n"),
     );
     let lac_sample =
         usage::lac_usage_from_logs(std::slice::from_ref(&lac_dir), 4242, SystemTime::now());
+    let lac_ephemeral =
+        usage::lac_usage_from_logs(std::slice::from_ref(&lac_dir), 5151, SystemTime::now());
     h.check(
         lac_sample
             == Some(UsageSample {
@@ -4332,8 +3698,14 @@ fn test_usage_tracking(h: &mut Harness) {
                 estimated: false,
             })
             && usage::lac_usage_from_logs(std::slice::from_ref(&lac_dir), 9999, SystemTime::now())
-                .is_none(),
-        "lac real usage is read from its process log by pid and session",
+                .is_none()
+            && lac_ephemeral
+                == Some(UsageSample {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                    estimated: false,
+                }),
+        "lac real usage is read from its process log by pid and session (ephemeral runs filter by instance and skip subagent scope)",
     );
     let lac_home = lac_dir.join("home");
     let lac_cwd = lac_dir.join("proj");
@@ -4393,7 +3765,7 @@ fn test_usage_tracking(h: &mut Harness) {
         &today,
         "bot2",
         "小石",
-        "Claude",
+        "Codex",
         UsageSample::estimate("你好", "世界"),
     );
     let all = file.recent_days(POPUP_DAYS);
@@ -4516,8 +3888,8 @@ fn test_usage_tracking(h: &mut Harness) {
 fn test_cli_updates(h: &mut Harness) {
     h.check(
         parse_version("1.11.0") == Some("1.11.0".into())
-            && parse_version("opencode v2.6.7") == Some("2.6.7".into())
-            && parse_version("Qoder CLI CN 1.2.5") == Some("1.2.5".into())
+            && parse_version("gemini v2.6.7") == Some("2.6.7".into())
+            && parse_version("Gemini CLI 1.2.5") == Some("1.2.5".into())
             && parse_version("0.2.2-rc.5") == Some("0.2.2-rc.5".into())
             && parse_version("no version").is_none(),
         "CLI version strings parse from common --version formats",
@@ -4530,38 +3902,32 @@ fn test_cli_updates(h: &mut Harness) {
         "CLI versions compare numerically with prerelease ordering",
     );
     h.check(
-        parse_check_output("Update available: 1.2.5 -> 1.2.6") == Some("1.2.6".into())
-            && parse_check_output("You are up to date").is_none(),
-        "CLI self-check output extracts the latest version",
-    );
-    h.check(
         version_source(Provider::Pi)
             == cli_update::VersionSource::Npm("@earendil-works/pi-coding-agent")
-            && version_source(Provider::Qoder)
-                == cli_update::VersionSource::CheckArgs("update --check")
-            && version_source(Provider::Dsh) == cli_update::VersionSource::None
+            && version_source(Provider::Codex) == cli_update::VersionSource::Npm("@openai/codex")
+            && version_source(Provider::Gemini)
+                == cli_update::VersionSource::Npm("@google/gemini-cli")
+            && version_source(Provider::Lac) == cli_update::VersionSource::None
             && version_source(Provider::Custom) == cli_update::VersionSource::None
             && version_source(Provider::Legacy) == cli_update::VersionSource::None,
-        "version sources map providers to official registries or self-checks",
+        "version sources map providers to official registries",
     );
     h.check(
         update_command(Provider::Pi, "pi") == "pi update --self"
-            && update_command(Provider::Qoder, "qoderclicn") == "qoderclicn update"
-            && update_command(Provider::OpenCode, "opencode") == "opencode upgrade"
-            && update_command(Provider::WorkBuddy, "/Users/a/.local/bin/codebuddy")
-                == "/Users/a/.local/bin/codebuddy update",
-        "upgrade commands use native CLI update subcommands",
+            && update_command(Provider::Lac, "lac").is_empty()
+            && update_command(Provider::Codex, "codex") == "npm install -g @openai/codex",
+        "upgrade commands use native CLI update subcommands or the install command",
     );
     let target = UpdateTarget {
-        provider: Provider::WorkBuddy,
-        command: "codebuddy".into(),
+        provider: Provider::Codex,
+        command: "codex".into(),
     };
     let pending = UpdateStatus::pending(&target);
     h.check(
         pending.supported
             && !pending.checked
             && !pending.update_available
-            && pending.update_command == "codebuddy update",
+            && pending.update_command == "npm install -g @openai/codex",
         "pending update status carries the upgrade command before checking",
     );
     let unsupported = cli_update::check_one(&UpdateTarget {
@@ -4577,7 +3943,7 @@ fn test_cli_updates(h: &mut Harness) {
     );
     let dedup = cli_update::check_targets(&[target.clone(), target.clone()]);
     h.check(
-        dedup.len() == 1 && dedup[0].provider == Provider::WorkBuddy,
+        dedup.len() == 1 && dedup[0].provider == Provider::Codex,
         "duplicate CLI targets are checked only once",
     );
     h.check(
@@ -4658,19 +4024,17 @@ fn test_harness_modules(h: &mut Harness) {
             prompt: "检查项目".to_string(),
             speaker: "用户".to_string(),
             source: tasks::TaskSource::Manual,
-            chain_used: Vec::new(),
             max_retries: 9,
         },
     );
-    let notify = tasks::enqueue(
+    let second = tasks::enqueue(
         &mut file,
         tasks::NewTask {
             bot_id: "bot-2".to_string(),
             bot_name: "日报助手".to_string(),
             prompt: "汇总日报".to_string(),
-            speaker: "通知 · 国平".to_string(),
-            source: tasks::TaskSource::Notify,
-            chain_used: vec!["rule-1".to_string()],
+            speaker: "用户".to_string(),
+            source: tasks::TaskSource::Manual,
             max_retries: 2,
         },
     );
@@ -4679,14 +4043,6 @@ fn test_harness_modules(h: &mut Harness) {
             && manual.max_retries == tasks::MAX_RETRIES
             && tasks::counts(&file).queued == 2,
         "task enqueue caps retries and counts queued tasks",
-    );
-    let restored = tasks::pending_notify_jobs(&file);
-    h.check(
-        restored.len() == 1
-            && restored[0].task_id == notify.id
-            && restored[0].source_name == "国平"
-            && restored[0].chain_used == vec!["rule-1".to_string()],
-        "pending notify jobs restore speaker and chain from disk",
     );
     h.check(
         tasks::start_by_id(&mut file, &manual.id)
@@ -4702,8 +4058,8 @@ fn test_harness_modules(h: &mut Harness) {
         "restart sanitization requeues interrupted running tasks",
     );
     h.check(
-        tasks::finish_by_id(&mut file, &notify.id, tasks::TaskStatus::Done, "")
-            && !tasks::retry_by_id(&mut file, &notify.id)
+        tasks::finish_by_id(&mut file, &second.id, tasks::TaskStatus::Done, "")
+            && !tasks::retry_by_id(&mut file, &second.id)
             && tasks::finish_by_id(&mut file, &manual.id, tasks::TaskStatus::Failed, "boom")
             && tasks::retry_by_id(&mut file, &manual.id)
             && file.tasks[0].retry_count == 1
@@ -4750,7 +4106,6 @@ fn test_harness_modules(h: &mut Harness) {
                 prompt: "任务".to_string(),
                 speaker: "用户".to_string(),
                 source: tasks::TaskSource::Manual,
-                chain_used: Vec::new(),
                 max_retries: 0,
             },
         );
@@ -4762,7 +4117,7 @@ fn test_harness_modules(h: &mut Harness) {
     h.check(
         removed_ids.len() == 5
             && file.tasks.iter().all(|task| task.bot_id != "bot-gone")
-            && file.tasks.iter().any(|task| task.id == notify.id),
+            && file.tasks.iter().any(|task| task.id == second.id),
         "deleting a bot removes all its task records regardless of status and keeps other bots' tasks",
     );
 
@@ -5166,7 +4521,7 @@ fn test_perf_optimizations(h: &mut Harness) {
         "big-version-cli",
         "#!/bin/sh\necho 'mytool 9.9.9'\npython3 -c \"print('x' * 300000)\"\n",
     );
-    let version = cli_update::local_version(Provider::Claude, script.to_str().unwrap());
+    let version = cli_update::local_version(Provider::Codex, script.to_str().unwrap());
     h.check(
         version
             .as_ref()
@@ -5179,7 +4534,13 @@ fn test_token_saving(h: &mut Harness) {
     use crate::budget;
 
     // Pre-flight estimate splits fixed / Skills / memory / task and sums them.
-    let estimate = budget::estimate_prompt("角色与系统提示词", "# Skills\n正文", 4_000, "完成任务");
+    let estimate = budget::estimate_prompt_calibrated(
+        "角色与系统提示词",
+        "# Skills\n正文",
+        4_000,
+        "完成任务",
+        1.0,
+    );
     h.check(
         estimate.fixed > 0 && estimate.skills > 0 && estimate.memory > 0 && estimate.task > 0,
         "budget estimate splits all four context sources",
@@ -5278,10 +4639,10 @@ fn test_token_saving(h: &mut Harness) {
     );
 
     // Cost presets map to provider-specific effort and bounded max turns.
-    let mut bot = BotConfig::default_for(Provider::Claude);
+    let mut bot = BotConfig::default_for(Provider::Pi);
     h.check(
         budget::apply_cost_preset(&mut bot, budget::COST_PRESET_FRUGAL)
-            && bot.thinking == "low"
+            && bot.thinking == "off"
             && bot.max_turns == "8",
         "frugal preset selects low effort and 8 turns",
     );
@@ -5289,7 +4650,7 @@ fn test_token_saving(h: &mut Harness) {
         budget::apply_cost_preset(&mut bot, budget::COST_PRESET_BALANCED)
             && bot.thinking == "medium"
             && bot.max_turns == "25",
-        "balanced preset selects medium effort and 25 turns",
+        "balanced preset selects high effort and 25 turns",
     );
     h.check(
         budget::apply_cost_preset(&mut bot, budget::COST_PRESET_STRONG)
@@ -6237,17 +5598,17 @@ fn test_group_task_dispatch(h: &mut Harness) {
         },
     ];
     h.check_eq(
-        group_task::pick_claimant_excluding(&idle, "", 0, ""),
+        group_task::pick_claimant(&idle, "", 0),
         Some(1),
         "busy group bots never claim broadcast tasks",
     );
     h.check_eq(
-        group_task::pick_claimant_excluding(&idle, "b1", 0, ""),
+        group_task::pick_claimant(&idle, "b1", 0),
         None,
         "directed task never waits for a busy target",
     );
     h.check_eq(
-        group_task::pick_claimant_excluding(&idle, "b3", 0, ""),
+        group_task::pick_claimant(&idle, "b3", 0),
         Some(2),
         "directed task claims only the named idle bot",
     );
@@ -6257,7 +5618,7 @@ fn test_group_task_dispatch(h: &mut Harness) {
         busy: true,
     }];
     h.check_eq(
-        group_task::pick_claimant_excluding(&all_busy, "", 0, ""),
+        group_task::pick_claimant(&all_busy, "", 0),
         None,
         "queue waits when every group member is busy",
     );
@@ -6279,33 +5640,11 @@ fn test_group_task_dispatch(h: &mut Harness) {
         },
     ];
     let winners: Vec<Option<usize>> = (0..3)
-        .map(|cursor| group_task::pick_claimant_excluding(&all_idle, "", cursor, ""))
+        .map(|cursor| group_task::pick_claimant(&all_idle, "", cursor))
         .collect();
     h.check(
         winners == vec![Some(0), Some(1), Some(2)],
         "round-robin claim cursor distributes broadcast tasks fairly",
-    );
-    h.check_eq(
-        group_task::pick_claimant_excluding(&all_idle, "", 0, "b1"),
-        Some(1),
-        "forwarded bot messages never get claimed by their sender",
-    );
-    h.check_eq(
-        group_task::pick_claimant_excluding(&all_idle, "b1", 0, "b1"),
-        None,
-        "forwarded messages directed at the sender are not self-dispatched",
-    );
-    let members = vec![
-        ("b1".to_string(), "小王".to_string()),
-        ("b2".to_string(), "阿明".to_string()),
-    ];
-    h.check(
-        group_task::prepare_forwarded_message("请复核构建", &members, "b1")
-            == Some(("请复核构建".into(), String::new(), String::new()))
-            && group_task::prepare_forwarded_message("@阿明 跑测试", &members, "b1")
-                == Some(("跑测试".into(), "b2".into(), "阿明".into()))
-            && group_task::prepare_forwarded_message("@小王 自己处理", &members, "b1").is_none(),
-        "bot-to-Me forwarded messages are prepared like user messages and never self-trigger",
     );
 
     let mut file = group_task::GroupTasksFile::default();
@@ -6319,8 +5658,7 @@ fn test_group_task_dispatch(h: &mut Harness) {
             speaker: "我".into(),
             target_bot_id: String::new(),
             target_bot_name: String::new(),
-            chain_used: Vec::new(),
-            exclude_bot_id: String::new(),
+            ..Default::default()
         },
     );
     let directed = group_task::enqueue(
@@ -6333,8 +5671,7 @@ fn test_group_task_dispatch(h: &mut Harness) {
             speaker: "我".into(),
             target_bot_id: "b3".into(),
             target_bot_name: "阿明".into(),
-            chain_used: Vec::new(),
-            exclude_bot_id: String::new(),
+            ..Default::default()
         },
     );
     let forwarded = group_task::enqueue(
@@ -6347,8 +5684,7 @@ fn test_group_task_dispatch(h: &mut Harness) {
             speaker: "我".into(),
             target_bot_id: String::new(),
             target_bot_name: String::new(),
-            chain_used: vec!["rule-a".into()],
-            exclude_bot_id: "b1".into(),
+            ..Default::default()
         },
     );
     h.check(
@@ -6358,10 +5694,8 @@ fn test_group_task_dispatch(h: &mut Harness) {
             && directed.status == GroupTaskStatus::Queued
             && directed.source == GroupTaskSource::Mention
             && directed.prompt == "跑测试"
-            && forwarded.speaker == "我"
-            && forwarded.chain_used == vec!["rule-a"]
-            && forwarded.exclude_bot_id == "b1",
-        "group task enqueue records broadcast, directed and bot-to-Me forwarded tasks",
+            && forwarded.speaker == "我",
+        "group task enqueue records broadcast, directed and user-identity messages",
     );
     group_task::save(&dir, &file).expect("save group tasks");
     let loaded = group_task::load(&dir);
@@ -6369,9 +5703,7 @@ fn test_group_task_dispatch(h: &mut Harness) {
         loaded.tasks.len() == 3
             && loaded.tasks[0].id == broadcast.id
             && loaded.tasks[1].id == directed.id
-            && loaded.tasks[2].id == forwarded.id
-            && loaded.tasks[2].chain_used == vec!["rule-a"]
-            && loaded.tasks[2].exclude_bot_id == "b1",
+            && loaded.tasks[2].id == forwarded.id,
         "group tasks persist and reload with private permissions",
     );
     let mode = fs::metadata(dir.join(group_task::GROUP_TASKS_FILE_NAME))
@@ -6660,12 +5992,9 @@ fn test_group_context_and_names(h: &mut Harness) {
     );
 }
 
-/// 校验每个群聊的「我」身份、绑定转发、停止关键字与 webhook 投递。
-/// Checks per-group "Me" identities, bound forwarding, stop keywords and webhook delivery.
-fn test_me_roles_and_forwarding(h: &mut Harness) {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
+/// 校验每个群聊的「我」身份、旧配置兼容与入站 webhook 字段保留。
+/// Checks per-group "Me" identities and legacy config compatibility.
+fn test_me_roles_and_legacy_config(h: &mut Harness) {
     let g1 = config::Group {
         id: "grp-1".to_string(),
         name: "研发组".to_string(),
@@ -6688,8 +6017,8 @@ fn test_me_roles_and_forwarding(h: &mut Harness) {
             && r1.id == "me-grp-1"
             && r2.id == "me-grp-2"
             && r1.id != r2.id
-            && !r1.webhook_enabled,
-        "each group gets a unique Me identity with webhook off by default",
+            && !r1.inbound_enabled,
+        "each group gets a unique Me identity with inbound webhook off by default",
     );
     h.check(
         config::ME_ROLE_NAME == "我"
@@ -6710,55 +6039,21 @@ fn test_me_roles_and_forwarding(h: &mut Harness) {
     to.id = "bot-to".to_string();
     from.name = "阿明".to_string();
     to.name = "小王".to_string();
-    let mut role_with_hook = r1.clone();
-    role_with_hook.webhook_url = "https://example.com/hook".to_string();
-    role_with_hook.webhook_enabled = true;
+    let mut role_with_inbound = r1.clone();
+    role_with_inbound.inbound_enabled = true;
+    role_with_inbound.inbound_token = "abcdefghijklmnop".to_string();
     let legacy = config::BotsFile {
         version: 11,
-        bots: vec![from.clone(), to.clone()],
+        bots: vec![from, to],
         groups: vec![g1.clone(), g2.clone()],
         me_roles: vec![
-            role_with_hook,
+            role_with_inbound,
             config::MeRole {
                 id: "me-ghost".to_string(),
                 group_id: "ghost".to_string(),
                 name: config::ME_ROLE_NAME.to_string(),
-                webhook_enabled: false,
-                webhook_url: String::new(),
                 inbound_enabled: false,
                 inbound_token: String::new(),
-            },
-        ],
-        notify_rules: vec![
-            config::NotifyRule {
-                id: "r-me".to_string(),
-                from_bot_id: from.id.clone(),
-                to_bot_id: String::new(),
-                to_me_id: r1.id.clone(),
-                template: String::new(),
-                enabled: true,
-                trigger_keyword: "  通过 | done  ".to_string(),
-                stop_keyword: "通过".to_string(),
-            },
-            config::NotifyRule {
-                id: "r-both".to_string(),
-                from_bot_id: from.id.clone(),
-                to_bot_id: to.id.clone(),
-                to_me_id: r1.id.clone(),
-                template: String::new(),
-                enabled: true,
-                trigger_keyword: String::new(),
-                stop_keyword: String::new(),
-            },
-            config::NotifyRule {
-                id: "r-ghost".to_string(),
-                from_bot_id: from.id.clone(),
-                to_bot_id: String::new(),
-                to_me_id: "me-ghost".to_string(),
-                template: String::new(),
-                enabled: true,
-                trigger_keyword: String::new(),
-                stop_keyword: String::new(),
             },
         ],
         selected: 0,
@@ -6768,121 +6063,30 @@ fn test_me_roles_and_forwarding(h: &mut Harness) {
         normalized.version == config::CONFIG_VERSION
             && normalized.me_roles.len() == 2
             && normalized.me_roles.iter().any(|role| {
-                role.id == r1.id
-                    && role.webhook_enabled
-                    && role.webhook_url == "https://example.com/hook"
+                role.id == r1.id && role.inbound_enabled && role.inbound_token == "abcdefghijklmnop"
             })
             && normalized
                 .me_roles
                 .iter()
-                .any(|role| role.id == r2.id && !role.webhook_enabled),
-        "normalize repairs legacy configs and preserves webhook settings per group",
+                .any(|role| role.id == r2.id && !role.inbound_enabled),
+        "normalize repairs legacy configs and preserves inbound webhook settings per group",
     );
+    let legacy_json = r#"{"version":17,"bots":[],"groups":[{"id":"grp-1","name":"研发组","created_at":1}],"me_roles":[{"id":"me-grp-1","group_id":"grp-1","name":"老王","webhook_enabled":true,"webhook_url":"https://example.com/hook","inbound_enabled":true,"inbound_token":"abcdefghijklmnop"}],"notify_rules":[{"id":"r1","from_bot_id":"a","to_bot_id":"b"}],"selected":0}"#;
+    let parsed = serde_json::from_str::<config::BotsFile>(legacy_json);
     h.check(
-        normalized.notify_rules.len() == 1
-            && normalized.notify_rules[0].id == "r-me"
-            && normalized.notify_rules[0].to_me_id == r1.id
-            && normalized.notify_rules[0].trigger_keyword == "通过 | done"
-            && normalized.notify_rules[0].stop_keyword == "通过",
-        "normalize keeps only valid bot-to-My-Role notification edges",
-    );
-    h.check(
-        config::validate_webhook_url("  https://example.com/hook  ").unwrap()
-            == "https://example.com/hook"
-            && config::validate_webhook_url("").unwrap().is_empty()
-            && config::validate_webhook_url("ftp://example.com").is_err()
-            && config::validate_webhook_url("http:///no-host").is_err()
-            && config::validate_webhook_url("https://example.com/a b").is_err(),
-        "webhook URL validation accepts http/https and rejects invalid values",
-    );
-    h.check(
-        config::match_notify_stop(&normalized.notify_rules[0].stop_keyword, "构建已通过").is_some()
-            && config::match_notify_stop(&normalized.notify_rules[0].stop_keyword, "未通过")
-                .is_none()
-            && config::match_notify_stop("", "构建已通过").is_none(),
-        "stop keyword suppresses forwarding with negation guard",
-    );
-    let rendered = config::render_notify_message(
-        &normalized.notify_rules[0].template,
-        "阿明",
-        config::ME_ROLE_NAME,
-        "检查构建",
-        "构建通过",
-        "成功",
-    );
-    let chat_root = h.root.join("me-forward-chat");
-    fs::create_dir_all(&chat_root).unwrap();
-    h.check(
-        config::append_group_chat(&chat_root, "研发组", "阿明", &rendered).is_ok()
-            && config::read_group_chat(&chat_root, "研发组")
-                .unwrap()
-                .0
-                .contains("构建通过"),
-        "forwarded message lands in the bound group chat transcript",
-    );
-    let payload = webhook::build_payload(
-        &r1.id,
-        &g1.id,
-        &g1.name,
-        "阿明",
-        "检查构建",
-        "构建通过",
-        &rendered,
-    );
-    h.check(
-        payload.contains("\"event\":\"bot_task_forwarded\"")
-            && payload.contains("\"me_role_id\":\"me-grp-1\"")
-            && payload.contains("\"group_name\":\"研发组\"")
-            && payload.contains("构建通过"),
-        "webhook payload carries identity, group and forwarded message",
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let url = format!("http://127.0.0.1:{port}/hook");
-    let receiver = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut received = String::new();
-        let mut buf = [0u8; 4096];
-        for _ in 0..8 {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => received.push_str(&String::from_utf8_lossy(&buf[..n])),
-                Err(_) => break,
-            }
-            if received.contains("\"event\":\"bot_task_forwarded\"") {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
-                );
-                break;
-            }
-        }
-        received
-    });
-    let sent = webhook::send_blocking(&url, &payload);
-    let received = receiver.join().unwrap();
-    h.check(
-        sent.is_ok()
-            && received.starts_with("POST /hook HTTP/1.1")
-            && received.contains("Content-Type: application/json")
-            && received.contains("\"me_role_id\":\"me-grp-1\""),
-        "webhook POST delivers JSON payload to a local receiver",
+        parsed.as_ref().is_ok_and(|file| {
+            file.me_roles.len() == 1
+                && file.me_roles[0].name == "老王"
+                && file.me_roles[0].inbound_enabled
+        }),
+        "removed notification rules and outbound webhook fields are ignored when loading old configs",
     );
     let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
     h.check(
-        [
-            "我",
-            "支持 Webhook",
-            "不支持 Webhook",
-            "设置「{}」",
-            "Webhook 地址",
-            "已保存「我」的设置。",
-        ]
-        .iter()
-        .all(|key| keys.contains(key)),
-        "Me identity and webhook strings are localized in English",
+        ["我", "设置「{}」", "已保存「我」的设置。"]
+            .iter()
+            .all(|key| keys.contains(key)),
+        "Me identity strings are localized in English",
     );
 }
 
@@ -7038,8 +6242,8 @@ fn test_group_transcript_parsing(h: &mut Harness) {
     );
 }
 
-/// 校验「我」的改名与 Webhook 配置迁移、旧标签字段忽略与弹窗文案英文覆盖。
-/// Checks custom "Me" name and webhook persistence, legacy tag field tolerance and modal localisation.
+/// 校验「我」的改名与配置迁移、旧标签字段忽略与弹窗文案英文覆盖。
+/// Checks custom "Me" name persistence, legacy field tolerance and modal localisation.
 fn test_me_role_name_and_webhook(h: &mut Harness) {
     h.check(
         config::clean_me_role_name("  @老王\n") == "老王"
@@ -7058,27 +6262,21 @@ fn test_me_role_name_and_webhook(h: &mut Harness) {
     };
     let mut role = config::make_me_role(&group.id);
     role.name = "老王".into();
-    role.webhook_enabled = true;
-    role.webhook_url = "https://example.com/hook".into();
     let file = config::BotsFile {
         version: 11,
         bots: Vec::new(),
         groups: vec![group.clone()],
         me_roles: vec![role.clone()],
-        notify_rules: Vec::new(),
         selected: 0,
     };
     assert!(config::save_to(&dir, &file).is_ok());
     let loaded = config::load_existing(&dir).unwrap().unwrap();
     let restored = config::me_role_for_group(&loaded.me_roles, &group.id).unwrap();
     h.check(
-        loaded.version == config::CONFIG_VERSION
-            && restored.name == "老王"
-            && restored.webhook_enabled
-            && restored.webhook_url == "https://example.com/hook",
-        "custom Me name and webhook survive config migration and reload",
+        loaded.version == config::CONFIG_VERSION && restored.name == "老王",
+        "custom Me name survives config migration and reload",
     );
-    // 旧版曾保存 tags 字段；读取时应兼容忽略且不影响改名与 Webhook。
+    // 旧版曾保存 tags 字段与出站 webhook 字段；读取时应兼容忽略且不影响改名。
     let legacy_dir = h.root.join("me-legacy-tags");
     fs::create_dir_all(&legacy_dir).unwrap();
     let legacy = r#"{"version":17,"bots":[],"groups":[{"id":"grp-1","name":"研发群","created_at":1}],"me_roles":[{"id":"me-grp-1","group_id":"grp-1","name":"老王","tags":["构建"],"webhook_enabled":true,"webhook_url":"https://example.com/hook","inbound_enabled":false,"inbound_token":"abcdefghijklmnop"}],"notify_rules":[],"selected":0}"#;
@@ -7086,19 +6284,16 @@ fn test_me_role_name_and_webhook(h: &mut Harness) {
     let (migrated, warning) = config::load_or_migrate(&legacy_dir, None);
     let migrated_role = config::me_role_for_group(&migrated.me_roles, &group.id).unwrap();
     h.check(
-        warning.is_none() && migrated_role.name == "老王" && migrated_role.webhook_enabled,
-        "legacy Me tags field is ignored without breaking the role",
+        warning.is_none()
+            && migrated_role.name == "老王"
+            && migrated_role.inbound_token == "abcdefghijklmnop",
+        "legacy Me tags and outbound webhook fields are ignored without breaking the role",
     );
     let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
     h.check(
-        [
-            "设置「{}」",
-            "Webhook 地址",
-            "保存设置",
-            "已保存「我」的设置。",
-        ]
-        .iter()
-        .all(|key| keys.contains(key))
+        ["设置「{}」", "保存设置", "已保存「我」的设置。"]
+            .iter()
+            .all(|key| keys.contains(key))
             && !keys.contains("关注标签")
             && !keys.contains("推送给我"),
         "Me settings modal strings are localized in English and obsolete tag copy is removed",
@@ -7153,11 +6348,8 @@ fn test_me_inbound_webhook(h: &mut Harness) {
         me_roles: vec![config::MeRole {
             inbound_enabled: true,
             inbound_token: String::new(),
-            webhook_enabled: true,
-            webhook_url: "https://example.com/out".to_string(),
             ..role.clone()
         }],
-        notify_rules: Vec::new(),
         selected: 0,
     };
     legacy.me_roles[0].inbound_enabled = true;
@@ -7167,13 +6359,8 @@ fn test_me_inbound_webhook(h: &mut Harness) {
     h.check(
         warning.is_none()
             && migrated.version == config::CONFIG_VERSION
-            && restored.is_some_and(|r| {
-                r.inbound_enabled
-                    && r.inbound_token.len() == 36
-                    && r.webhook_enabled
-                    && r.webhook_url == "https://example.com/out"
-            }),
-        "v14 config migrates to current version preserving outbound and regenerating inbound token",
+            && restored.is_some_and(|r| r.inbound_enabled && r.inbound_token.len() == 36),
+        "v14 config migrates to current version and regenerates inbound token",
     );
 
     let resolver = |id: &str| (id == role.id).then(|| token.clone());
@@ -7338,8 +6525,7 @@ fn test_me_execution_queue_and_bot_counts(h: &mut Harness) {
         speaker: "我".to_string(),
         target_bot_id: String::new(),
         target_bot_name: String::new(),
-        chain_used: Vec::new(),
-        exclude_bot_id: String::new(),
+        ..Default::default()
     };
     for n in 0..crate::group_task::ME_QUEUE_LIMIT {
         assert!(crate::group_task::enqueue_me_item(&mut file, req(n)).is_ok());
@@ -7361,8 +6547,7 @@ fn test_me_execution_queue_and_bot_counts(h: &mut Harness) {
         speaker: "我".to_string(),
         target_bot_id: String::new(),
         target_bot_name: String::new(),
-        chain_used: Vec::new(),
-        exclude_bot_id: String::new(),
+        ..Default::default()
     };
     let beta = crate::group_task::enqueue_me_item(&mut file, other).unwrap();
     h.check(
@@ -7452,7 +6637,6 @@ fn test_group_memory_periodic_read(h: &mut Harness) {
         bots: Vec::new(),
         groups: vec![group.clone()],
         me_roles: vec![config::make_me_role(&group.id)],
-        notify_rules: Vec::new(),
         selected: 0,
     };
     config::save_to(&dir, &file).unwrap();
@@ -7491,7 +6675,6 @@ fn test_group_memory_periodic_read(h: &mut Harness) {
             ..group.clone()
         }],
         me_roles: Vec::new(),
-        notify_rules: Vec::new(),
         selected: 0,
     });
     h.check(
@@ -7766,19 +6949,35 @@ fn test_bot_lifecycle_and_agents_md(h: &mut Harness) {
 fn test_removed_cli_compatibility(h: &mut Harness) {
     h.check_eq(
         Provider::ALL.len(),
-        11,
-        "create page offers eleven CLI providers",
+        4,
+        "create page offers four CLI providers",
     );
     h.check(
         Provider::ALL
             .iter()
             .all(|p| !matches!(p, Provider::Custom | Provider::Legacy))
             && [
-                "aider", "cursor", "copilot", "goose", "crush", "amp", "continue",
+                "aider",
+                "cursor",
+                "copilot",
+                "goose",
+                "crush",
+                "amp",
+                "continue",
+                "qwen",
+                "kimi",
+                "opencode",
+                "claude",
+                "dsh",
+                "qoder",
+                "workbuddy",
             ]
             .iter()
-            .all(|name| Provider::is_removed_legacy_name(name)),
-        "removed CLI names are no longer selectable providers",
+            .all(|name| {
+                serde_json::from_str::<Provider>(&format!("\"{name}\"")).ok()
+                    == Some(Provider::Legacy)
+            }),
+        "removed CLI names degrade to the legacy provider",
     );
 
     let mut legacy_bot = BotConfig::default_for(Provider::Pi);
@@ -7792,7 +6991,6 @@ fn test_removed_cli_compatibility(h: &mut Harness) {
         bots: vec![legacy_bot],
         groups: Vec::new(),
         me_roles: Vec::new(),
-        notify_rules: Vec::new(),
         selected: 0,
     };
     let legacy_json = serde_json::to_string(&legacy_file)
@@ -7813,7 +7011,14 @@ fn test_removed_cli_compatibility(h: &mut Harness) {
         "removed provider degrades to Legacy while preserving bot fields",
     );
     h.check(
-        serde_json::from_str::<Provider>("\"unknown-cli\"").ok() == Some(Provider::Legacy),
+        serde_json::from_str::<Provider>("\"unknown-cli\"").ok() == Some(Provider::Legacy)
+            && serde_json::from_str::<Provider>("\"qwen\"").ok() == Some(Provider::Legacy)
+            && serde_json::from_str::<Provider>("\"kimi\"").ok() == Some(Provider::Legacy)
+            && serde_json::from_str::<Provider>("\"opencode\"").ok() == Some(Provider::Legacy)
+            && serde_json::from_str::<Provider>("\"claude\"").ok() == Some(Provider::Legacy)
+            && serde_json::from_str::<Provider>("\"dsh\"").ok() == Some(Provider::Legacy)
+            && serde_json::from_str::<Provider>("\"qoder\"").ok() == Some(Provider::Legacy)
+            && serde_json::from_str::<Provider>("\"workbuddy\"").ok() == Some(Provider::Legacy),
         "unknown provider strings also degrade safely on load",
     );
     h.check(
@@ -7826,10 +7031,363 @@ fn test_removed_cli_compatibility(h: &mut Harness) {
     );
 }
 
+/// lac 控制中心自检：配置读写、TOML 校验、技能 / 会话 / 日志扫描与界面文案。
+/// Self-checks for the lac control centre: config read/write, TOML validation, skill/session/log scanning and UI strings.
+fn test_lac_control(h: &mut Harness) {
+    use crate::lac;
+    let home = h.root.join("lac-home");
+    let workdir = h.root.join("lac-proj");
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&workdir);
+    let _ = fs::create_dir_all(&workdir);
+    let base = "# 注释\nprovider = \"openai\"\nmodel = \"gpt-4o\"\ncustom_key = 1\n\n[compact]\nenabled = true\nsoft_ratio = 0.65\n\n[mcp.demo]\ncommand = \"npx\"\n";
+    let mut draft = lac::parse_settings(base);
+    draft.provider = "magpie".into();
+    draft.model = "group/freeauto".into();
+    draft.context_window = "1m".into();
+    draft.max_turns = "30".into();
+    draft.approval = "auto".into();
+    draft.allowed_commands = vec!["cargo test".into(), "git diff".into()];
+    draft.compact_soft_ratio = "0.6".into();
+    let updated = lac::apply_settings(base, &draft).expect("apply_settings");
+    h.check(
+        updated.contains("# 注释")
+            && updated.contains("custom_key = 1")
+            && updated.contains("[mcp.demo]")
+            && updated.contains("provider = \"magpie\"")
+            && updated.contains("context_window = 1000000")
+            && updated.contains("max_turns = 30")
+            && updated.contains("allowed_commands = [\"cargo test\", \"git diff\"]")
+            && updated.contains("soft_ratio = 0.6"),
+        "lac settings apply updates keys while keeping comments and unrelated tables",
+    );
+    let reparsed = lac::parse_settings(&updated);
+    let mut expected = draft.clone();
+    expected.context_window = "1000000".into();
+    h.check(
+        reparsed == expected,
+        "lac settings round-trip through parse/apply",
+    );
+    let mut bad = draft.clone();
+    bad.context_window = "abc".into();
+    h.check(
+        lac::validate_toml(base).is_ok()
+            && lac::validate_toml("bad line without equals\n").is_err()
+            && lac::validate_toml("model = \"unterminated\n").is_err()
+            && lac::apply_settings(base, &bad).is_err()
+            && lac::parse_context_window("128k") == Some(128_000)
+            && lac::parse_context_window("bogus").is_none(),
+        "lac toml validation rejects broken syntax and invalid fields",
+    );
+    let config_path = lac::global_config_path(&home);
+    lac::save_config_text(&config_path, &updated).expect("save config");
+    h.check(
+        lac::load_config_text(&config_path)
+            .is_some_and(|text| text.contains("provider = \"magpie\"")),
+        "lac global config saves atomically and loads back",
+    );
+    let created =
+        lac::create_skill(&home, &workdir, "deploy-check", false, false).expect("create skill");
+    let skills = lac::scan_skills(&home, Some(&workdir), &["~/extra-skills".into()]);
+    let custom = skills
+        .iter()
+        .find(|skill| skill.name == "deploy-check")
+        .cloned();
+    h.check(
+        skills
+            .iter()
+            .any(|skill| skill.name == "commit" && skill.builtin)
+            && custom.as_ref().is_some_and(|skill| {
+                skill.source == "项目"
+                    && lac::read_skill_file(skill)
+                        .is_some_and(|text| text.contains("name: deploy-check"))
+            })
+            && lac::create_skill(&home, &workdir, "Bad Name", false, false).is_err()
+            && lac::create_skill(&home, &workdir, "deploy-check", false, false).is_err(),
+        "lac skill discovery lists built-ins and created project skills",
+    );
+    if let Some(skill) = custom {
+        h.check(
+            lac::delete_skill(&skill).is_ok() && !created.exists(),
+            "lac custom skill can be deleted",
+        );
+    }
+    let sessions = lac::sessions_dir(&home);
+    let _ = fs::create_dir_all(&sessions);
+    let _ = fs::write(
+        sessions.join("20260102-030405-abcd.jsonl"),
+        "{\"type\":\"meta\",\"id\":\"20260102-030405-abcd\",\"created_at\":\"2026-01-02T03:04:05\",\"workdir\":\"/tmp\",\"model\":\"gpt-4o\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"first line\\nrest\"}}\n",
+    );
+    let listed = lac::list_sessions(&home);
+    let transcript = lac::read_session(
+        &sessions.join("20260102-030405-abcd.jsonl"),
+        lac::MAX_TRANSCRIPT_ENTRIES,
+    );
+    h.check(
+        listed.len() == 1
+            && listed[0].preview == "first line"
+            && listed[0].messages == 1
+            && transcript
+                .as_ref()
+                .is_ok_and(|entries| entries.len() == 1 && entries[0].role == "user"),
+        "lac session listing and transcript parsing work on a temp home",
+    );
+    h.check(
+        lac::delete_session(&home, "20260102-030405-abcd").is_ok()
+            && lac::list_sessions(&home).is_empty(),
+        "lac saved session can be deleted",
+    );
+    let log_dir = h.root.join("lac-logs");
+    let _ = fs::remove_dir_all(&log_dir);
+    let _ = fs::create_dir_all(&log_dir);
+    let _ = fs::write(
+        log_dir.join("lac-2026-01-02.jsonl"),
+        "{\"ts\":\"2026-01-02T03:04:05\",\"level\":\"info\",\"event\":\"app.start\",\"data\":{\"version\":\"1.0.29\"}}\n{\"ts\":\"2026-01-02T03:04:06\",\"level\":\"error\",\"event\":\"llm.error\",\"session\":\"s1\",\"data\":{\"error\":\"boom\"}}\n",
+    );
+    let dirs = vec![log_dir.clone()];
+    let summary = lac::log_summary(&dirs);
+    h.check(
+        summary.files == 1
+            && summary.bytes > 0
+            && lac::read_logs(&dirs, 10, false, None).len() == 2
+            && lac::read_logs(&dirs, 10, true, None).len() == 1
+            && lac::read_logs(&dirs, 10, false, Some("s1")).len() == 1
+            && lac::clear_logs(&dirs).is_ok_and(|removed| removed == 1)
+            && lac::log_summary(&dirs).files == 0,
+        "lac log summary, level/session filtering and clearing work",
+    );
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        [
+            "lac 控制",
+            "lac 环境与自检",
+            "模型与运行时配置",
+            "原始配置（TOML）",
+            "技能管理",
+            "历史会话",
+            "运行日志",
+            "lac 控制 · {}",
+            "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · lac 控制 · CLI 控制",
+        ]
+        .iter()
+        .all(|key| keys.contains(key)),
+        "lac control centre UI strings are localized in English",
+    );
+}
+
 /// 返回按键升序拷贝，用于校验词典排序。
 /// Returns a sorted copy of the keys for dictionary order checks.
 fn sorted_copy<'a>(keys: &[&'a str]) -> Vec<&'a str> {
     let mut out = keys.to_vec();
     out.sort_unstable();
     out
+}
+
+/// CLI 控制中心自检（全部离线，使用临时目录）。
+/// Offline self-checks for the CLI control centre (temp dirs only).
+fn test_cli_center(h: &mut Harness) {
+    use crate::cli_center;
+    let home = h.root.join("cli-home");
+    let _ = std::fs::create_dir_all(&home);
+
+    // 1) Gemini JSON 配置往返：保留其它键与键顺序，空串删除键。
+    // 1) Gemini JSON settings round trip: other keys and order preserved; blank removes keys.
+    let gemini_text = "{\n  \"general\": { \"vimMode\": false, \"keepMe\": 1 },\n  \"model\": { \"name\": \"gemini-2.5-pro\" },\n  \"custom\": true\n}\n";
+    let mut values = cli_center::parse_settings(Provider::Gemini, gemini_text);
+    h.check(
+        values.len() == cli_center::fields(Provider::Gemini).len()
+            && values[0] == "gemini-2.5-pro"
+            && values[4] == "false",
+        "gemini settings parse into field-aligned values",
+    );
+    values[2] = "auto_edit".to_string();
+    values[3] = "true".to_string();
+    values[1] = "100".to_string();
+    let applied = cli_center::apply_settings(Provider::Gemini, gemini_text, &values).unwrap();
+    let root: serde_json::Value = serde_json::from_str(&applied).unwrap();
+    h.check(
+        root["general"]["checkpointing"]["enabled"] == serde_json::Value::Bool(true)
+            && root["general"]["defaultApprovalMode"] == "auto_edit"
+            && root["general"]["keepMe"] == 1
+            && root["model"]["maxSessionTurns"] == 100
+            && root.as_object().unwrap().keys().next() == Some(&"general".to_string()),
+        "gemini settings apply updates paths and preserves other keys and order",
+    );
+    values[0] = String::new();
+    let applied = cli_center::apply_settings(Provider::Gemini, &applied, &values).unwrap();
+    let root: serde_json::Value = serde_json::from_str(&applied).unwrap();
+    h.check(
+        root["model"].get("name").is_none(),
+        "blank values remove JSON keys",
+    );
+
+    // 2) Codex TOML 往返：保留注释与其它表；非法枚举 / 数字被拒绝。
+    // 2) Codex TOML round trip: comments and other tables kept; invalid enums / numbers rejected.
+    let codex_text = "# codex config\nmodel = \"gpt-5.1-codex\"\n# keep\n\n[sandbox_workspace_write]\nnetwork_access = false\n";
+    let parsed = cli_center::parse_settings(Provider::Codex, codex_text);
+    h.check(
+        parsed.len() == cli_center::fields(Provider::Codex).len() && parsed[0] == "gpt-5.1-codex",
+        "codex settings parse into field-aligned values",
+    );
+    let mut codex_values = parsed.clone();
+    codex_values[2] = "never".to_string();
+    codex_values[3] = "workspace-write".to_string();
+    codex_values[6] = "200000".to_string();
+    codex_values[11] = "true".to_string();
+    let applied = cli_center::apply_settings(Provider::Codex, codex_text, &codex_values).unwrap();
+    h.check(
+        applied.contains("# codex config")
+            && applied.contains("# keep")
+            && applied.contains("approval_policy = \"never\"")
+            && applied.contains("sandbox_mode = \"workspace-write\"")
+            && applied.contains("model_context_window = 200000")
+            && applied.contains("disable_response_storage = true")
+            && applied.contains("[sandbox_workspace_write]"),
+        "codex settings apply keeps comments and unrelated tables",
+    );
+    codex_values[2] = "sometimes".to_string();
+    h.check(
+        cli_center::apply_settings(Provider::Codex, codex_text, &codex_values).is_err(),
+        "invalid cycle values are rejected",
+    );
+    codex_values[2] = "never".to_string();
+    codex_values[6] = "abc".to_string();
+    h.check(
+        cli_center::apply_settings(Provider::Codex, codex_text, &codex_values).is_err(),
+        "invalid numbers are rejected",
+    );
+
+    // 3) 配置保存与读取（原子写入 + 语法校验拒绝坏文件）。
+    // 3) Config save / load (atomic write + syntax validation rejects broken files).
+    let gemini_path =
+        cli_center::save_config(&home, Provider::Gemini, "{\"model\":{\"name\":\"m1\"}}").unwrap();
+    h.check(
+        gemini_path == cli_center::config_path(&home, Provider::Gemini)
+            && cli_center::load_config(&home, Provider::Gemini).as_deref()
+                == Some("{\"model\":{\"name\":\"m1\"}}"),
+        "gemini config save and load round trip",
+    );
+    h.check(
+        cli_center::save_config(&home, Provider::Gemini, "{oops").is_err()
+            && cli_center::save_config(&home, Provider::Codex, "model =\n").is_err(),
+        "broken TOML / JSON configs are rejected before saving",
+    );
+
+    // 4) 技能扫描、正文读取与删除（含 Pi 根级技能与 Codex 提示词）。
+    // 4) Skill scan, content read and delete (Pi root skills and Codex prompts included).
+    let skills = home.join(".pi/agent/skills");
+    let _ = std::fs::create_dir_all(skills.join("deploy-check"));
+    let _ = std::fs::write(
+        skills.join("deploy-check/SKILL.md"),
+        "---\nname: deploy-check\ndescription: 检查部署状态\n---\n\n# 正文\n",
+    );
+    let exts = cli_center::scan_exts(&home, Provider::Pi);
+    h.check(
+        exts.len() == 1 && exts[0].name == "deploy-check" && exts[0].description.contains("部署"),
+        "pi skills scan finds SKILL.md entries with frontmatter",
+    );
+    h.check(
+        cli_center::read_ext(&exts[0])
+            .unwrap_or_default()
+            .contains("正文"),
+        "skill content can be read",
+    );
+    let prompts = home.join(".codex/prompts");
+    let _ = std::fs::create_dir_all(&prompts);
+    let _ = std::fs::write(
+        prompts.join("draftpr.md"),
+        "---\ndescription: 起草 PR\n---\n\n内容\n",
+    );
+    let exts = cli_center::scan_exts(&home, Provider::Codex);
+    h.check(
+        exts.iter()
+            .any(|ext| ext.name == "draftpr" && ext.kind == "提示词"),
+        "codex prompts are scanned as prompt entries",
+    );
+    cli_center::delete_ext(&exts[0]).unwrap();
+    h.check(!exts[0].path.exists(), "custom entries can be deleted");
+
+    // 5) 会话扫描、解析与删除（Pi 与 Codex 两种格式）。
+    // 5) Session scan, parse and delete (both Pi and Codex formats).
+    let pi_dir = home.join(".pi/agent/sessions/--Users-alice-demo--");
+    let _ = std::fs::create_dir_all(&pi_dir);
+    let pi_file = pi_dir.join("2026-01-02T03-04-05-000Z_abcd1234.jsonl");
+    let _ = std::fs::write(
+        &pi_file,
+        "{\"type\":\"session\",\"id\":\"s1\",\"cwd\":\"/Users/alice/demo\"}\n\
+         {\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"帮我修 bug\"}}\n\
+         {\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"好的\"},{\"type\":\"toolCall\",\"id\":\"1\",\"name\":\"read\"}]}}\n",
+    );
+    let sessions = cli_center::list_sessions(&home, Provider::Pi);
+    h.check(
+        sessions.len() == 1
+            && sessions[0].project == "--Users-alice-demo--"
+            && sessions[0].preview.contains("帮我修 bug"),
+        "pi sessions are listed with project dir and first-user preview",
+    );
+    let entries = cli_center::read_session(Provider::Pi, &sessions[0].path);
+    h.check(
+        entries.len() == 2
+            && entries[0].role == "user"
+            && entries[1].calls == vec!["read".to_string()],
+        "pi transcripts parse roles and tool calls",
+    );
+    cli_center::delete_session(&sessions[0].path).unwrap();
+    h.check(!pi_file.exists(), "pi session files can be deleted");
+    let codex_dir = home.join(".codex/sessions/2026/05/28");
+    let _ = std::fs::create_dir_all(&codex_dir);
+    let _ = std::fs::write(
+        codex_dir.join("rollout-x.jsonl"),
+        "{\"timestamp\":\"t\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"hi\"}}\n\
+         {\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"hello\"}}\n",
+    );
+    let sessions = cli_center::list_sessions(&home, Provider::Codex);
+    let entries = cli_center::read_session(Provider::Codex, &sessions[0].path);
+    h.check(
+        sessions.len() == 1 && entries.len() == 2 && entries[1].role == "assistant",
+        "codex rollout sessions are listed and parsed",
+    );
+
+    // 6) 日志汇总、尾部读取与清空；Gemini 无固定日志目录。
+    // 6) Log summary, tail read and clear; Gemini has no fixed log dir.
+    let log_dir = home.join(".codex/log");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let _ = std::fs::write(log_dir.join("codex-tui.log"), "line1\nline2\n");
+    let summary = cli_center::log_summary(&home, Provider::Codex);
+    let files = cli_center::list_log_files(&home, Provider::Codex);
+    h.check(
+        summary.available && summary.files == 1 && files.len() == 1,
+        "codex log summary and file list work",
+    );
+    h.check(
+        cli_center::read_log_tail(&files[0].path).contains("line2"),
+        "log tails can be read",
+    );
+    h.check(
+        cli_center::clear_logs(&home, Provider::Codex).unwrap() == 1
+            && cli_center::list_log_files(&home, Provider::Codex).is_empty()
+            && !cli_center::log_summary(&home, Provider::Gemini).available
+            && cli_center::clear_logs(&home, Provider::Gemini).unwrap() == 0,
+        "log clear removes files; gemini has no fixed log dir",
+    );
+
+    // 7) CLI 控制中心界面文案在英文词典中存在。
+    // 7) CLI control centre UI strings are localized in English.
+    let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
+    h.check(
+        [
+            "CLI 控制",
+            "CLI 环境与自检",
+            "模型与运行时配置",
+            "原始配置",
+            "技能与扩展",
+            "历史会话",
+            "运行日志",
+            "CLI 控制 · {} · {}",
+            "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · lac 控制 · CLI 控制",
+        ]
+        .iter()
+        .all(|key| keys.contains(key)),
+        "CLI control centre UI strings are localized in English",
+    );
 }

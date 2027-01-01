@@ -1,19 +1,14 @@
-//! 「我」双向 webhook：出站复用系统 `curl` 异步 POST JSON，入站为仅绑定 127.0.0.1 的轻量 HTTP 接收器。
-//! Bidirectional webhooks for "Me": outbound via system `curl`, inbound via a loopback-only HTTP receiver.
+//! 「我」入站 webhook：仅绑定 127.0.0.1 的轻量 HTTP 接收器，把外部消息以「我」身份写入群聊。
+//! Inbound webhook for "Me": a loopback-only HTTP receiver that posts external messages as "Me".
 
 use crate::config;
 use async_channel::Receiver;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::thread;
-
-/// 单次出站 webhook 请求超时上限（秒）。
-/// Timeout in seconds for one outbound webhook delivery.
-pub const WEBHOOK_TIMEOUT_SECS: u8 = 8;
 
 /// 入站 webhook 默认监听端口（仅 127.0.0.1）。
 /// Default loopback port for inbound webhooks.
@@ -97,80 +92,6 @@ impl InboundError {
 /// Returns the effective inbound webhook port (0 when not started).
 pub fn inbound_port() -> u16 {
     INBOUND_PORT.load(Ordering::Relaxed)
-}
-
-/// 构造转发到「我」的 webhook JSON 载荷。
-/// Builds the JSON payload forwarded to a "Me" webhook.
-pub fn build_payload(
-    me_role_id: &str,
-    group_id: &str,
-    group_name: &str,
-    from_bot: &str,
-    task: &str,
-    result: &str,
-    message: &str,
-) -> String {
-    json!({
-        "event": "bot_task_forwarded",
-        "me_role_id": me_role_id,
-        "group_id": group_id,
-        "group_name": group_name,
-        "from_bot": from_bot,
-        "task": config::clip_chars(task, 2000),
-        "result": config::clip_chars(result, 4000),
-        "message": config::clip_chars(message, 6000),
-        "timestamp": crate::tasks::unix_now(),
-    })
-    .to_string()
-}
-
-/// 后台异步发送 webhook，失败静默忽略，不阻塞 UI 线程。
-/// Sends a webhook on a background thread; failures are ignored without blocking the UI.
-pub fn send_async(url: &str, payload: String) {
-    let Ok(url) = config::validate_webhook_url(url) else {
-        return;
-    };
-    if url.is_empty() {
-        return;
-    }
-    std::thread::spawn(move || {
-        let _ = send_blocking(&url, &payload);
-    });
-}
-
-/// 同步执行单次 webhook POST（便于自检与确定性调用）。
-/// Performs one synchronous webhook POST (used by self-tests and deterministic calls).
-pub fn send_blocking(url: &str, payload: &str) -> Result<(), String> {
-    let timeout = WEBHOOK_TIMEOUT_SECS.to_string();
-    let mut child = Command::new("curl")
-        .args([
-            "-fsS",
-            "--max-time",
-            &timeout,
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "--data-binary",
-            "@-",
-            url,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| format!("启动 webhook 请求失败：{err}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload.as_bytes());
-    }
-    let status = child
-        .wait()
-        .map_err(|err| format!("等待 webhook 请求失败：{err}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("webhook 请求返回状态：{status}"))
-    }
 }
 
 /// 解析一条入站 HTTP 请求并校验「我」的 webhook 令牌。

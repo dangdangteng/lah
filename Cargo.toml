@@ -1,6 +1,6 @@
 [package]
 name = "isme"
-version = "2.12.20"
+version = "2.14.2"
 edition = "2024"
 description = "IsMe: a memory-frugal native agent shell built with GPUI"
 license = "GPL-3.0-or-later"
