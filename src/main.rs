@@ -7,6 +7,7 @@ mod cli_center;
 mod cli_models;
 mod cli_update;
 mod config;
+mod coordination;
 mod custom_cli;
 mod group_context;
 mod group_task;
@@ -21,6 +22,7 @@ mod memory;
 mod menubar;
 mod multiline;
 mod project;
+mod questui;
 mod report;
 mod runner;
 mod search;
@@ -109,9 +111,10 @@ const _: () = assert!(
     "Cargo.toml 版本号非法：每段必须在 0–25 之间（满 25 需向高位进位，例如 2.8.25 -> 2.9.0）"
 );
 
-// Three runtime palettes: a warm sunrise colour-blind-friendly theme, a deep
-// teal-indigo aurora starfield, and a pearl-lilac prism rainbow theme.
-// Access colours through `pal()`.
+// Three QuestUI runtime palettes (DESIGN.md), all built on layered dark brown
+// (#1A0F0A / #2C1A10 / #3D2517), parchment text and gold-glow elevation:
+// Dawnkeep (colour-blind-friendly blue / vermilion states), Arcane Rift (royal purple),
+// and Gilded Kingdom (canonical primary gold). Access colours through `pal()`.
 #[derive(Clone, Copy)]
 struct Palette {
     paper: u32,
@@ -133,7 +136,6 @@ struct Palette {
     danger: u32,
     danger_line: u32,
     danger_soft: u32,
-    danger_hover: u32,
     accent_hover: u32,
     accent_soft: u32,
     accent_ink: u32,
@@ -148,138 +150,133 @@ struct Palette {
     avatar_text: u32,
     toggle_off: u32,
     knob: u32,
-    shadow: u32,
     dawn: bool,
     warp: bool,
     rainbow: bool,
 }
 
-/// 黎明曙光主题（色盲友好）：暖象牙晨曦底与 Okabe-Ito 深蓝 / 焦橙状态色，
+/// 黎明曙光（QuestUI 晨曦堡）：深棕层叠 + 鎏金饰边与 Okabe-Ito 蓝 / 朱红状态色，
 /// 以蓝/橙而非红/绿区分状态，高对比、低眩光，纯静态无额外动画开销。
-/// Dawn theme (colour-vision-deficiency friendly): warm ivory sunrise canvas with
-/// Okabe-Ito deep blue / burnt orange state colours, zero animation.
+/// Dawnkeep (QuestUI, colour-vision-deficiency friendly): layered dark brown with gold trim
+/// and Okabe-Ito sky-blue / vermilion state colours, zero animation.
 const DAWN_PALETTE: Palette = Palette {
-    paper: 0xFFF8EE,
-    surface: 0xFFFEFA,
-    sidebar: 0xF7EBD9,
-    soft: 0xF2E4D0,
-    ink: 0x1B2A3A,
-    ink_hover: 0x2E4358,
-    muted: 0x556777,
-    faint: 0x8593A0,
-    line: 0xE7D5BC,
-    line_soft: 0xF3E7D5,
-    accent: 0x0066A8,
-    accent_hover: 0x005189,
-    accent_soft: 0xDDEFFA,
-    accent_ink: 0xFFFFFF,
-    amber: 0xA85C00,
-    amber_ink: 0x7A4400,
-    amber_soft: 0xFFF0D6,
-    warn_line: 0xEAC484,
-    warn_ink: 0x6B4200,
-    danger: 0xC45600,
-    danger_line: 0xEBAE88,
-    danger_soft: 0xFFE7D4,
-    danger_hover: 0xD96100,
-    user_bubble: 0xD9EDF8,
-    user_text: 0x0B3B5E,
-    code_bg: 0xF9F1E3,
-    code_text: 0x1E2E3E,
-    disabled_bg: 0xEDE2D2,
-    brand_bg: 0xE0EFFA,
-    ok_soft: 0xDDEFFA,
-    ok_line: 0x88C0E8,
-    avatar_text: 0xFFFFFF,
-    toggle_off: 0xCED8DE,
-    knob: 0xFFFFFF,
-    shadow: 0x5A4326,
+    paper: 0x1D120B,
+    surface: questui::SURFACE,
+    sidebar: 0x23150D,
+    soft: questui::ELEVATED,
+    ink: questui::PARCHMENT,
+    ink_hover: 0xFFF4E2,
+    muted: questui::MUTED,
+    faint: 0x8C745C,
+    line: questui::BORDER,
+    line_soft: questui::ELEVATED,
+    accent: questui::OKABE_BLUE,
+    accent_hover: 0x8AC9F2,
+    accent_soft: 0x17303F,
+    accent_ink: questui::BG,
+    amber: questui::GOLD,
+    amber_ink: 0xF2CF82,
+    amber_soft: 0x3B2A12,
+    warn_line: 0x7A5B22,
+    warn_ink: 0xF2CF82,
+    danger: questui::OKABE_VERMILION,
+    danger_line: 0xB64E00,
+    danger_soft: 0x3A1E12,
+    user_bubble: 0x17303F,
+    user_text: questui::PARCHMENT,
+    code_bg: questui::BG,
+    code_text: 0xEAD9C0,
+    disabled_bg: questui::SURFACE,
+    brand_bg: 0x17303F,
+    ok_soft: 0x17303F,
+    ok_line: questui::OKABE_BLUE,
+    avatar_text: questui::PARCHMENT,
+    toggle_off: questui::BORDER,
+    knob: questui::PARCHMENT,
     dawn: true,
     warp: false,
     rainbow: false,
 };
 
-/// 星空跃迁主题：深青靛空底、极光青与星云紫层次与跃迁光轨，纯静态无额外动画开销。
-/// Starfield warp theme: deep teal-indigo canvas, aurora aqua nebula layers and violet warp trails.
+/// 星空跃迁（QuestUI 秘境紫金）：深棕底与皇家紫稀有强调、鎏金镶边与静态星辉光轨。
+/// Arcane Rift (QuestUI): dark-brown layers, royal-purple rare accents, gold trim and static starlight trails.
 const WARP_PALETTE: Palette = Palette {
-    paper: 0x050C18,
-    surface: 0x0B1626,
-    sidebar: 0x040A15,
-    soft: 0x12293D,
-    ink: 0xE6F7F5,
-    ink_hover: 0xFFFFFF,
-    muted: 0x9AB8C4,
-    faint: 0x678795,
-    line: 0x1E3A4D,
-    line_soft: 0x132738,
-    accent: 0x6CE3D8,
-    accent_hover: 0x9CF2E9,
-    accent_soft: 0x123C41,
-    accent_ink: 0x03191A,
-    amber: 0xF2BE73,
-    amber_ink: 0xFFD9A0,
-    amber_soft: 0x2E251D,
-    warn_line: 0x524332,
-    warn_ink: 0xE8D0AA,
-    danger: 0xFF8296,
-    danger_line: 0x5C2E3E,
-    danger_soft: 0x361C28,
-    danger_hover: 0xFFA3B2,
-    user_bubble: 0x15394A,
-    user_text: 0xDCF8F5,
-    code_bg: 0x040C15,
-    code_text: 0xC9E6E4,
-    disabled_bg: 0x172B3A,
-    brand_bg: 0x123244,
-    ok_soft: 0x123A3D,
-    ok_line: 0x246A6C,
-    avatar_text: 0xFFFFFF,
-    toggle_off: 0x244050,
-    knob: 0xE6F7F5,
-    shadow: 0x01060C,
+    paper: 0x160D14,
+    surface: 0x261722,
+    sidebar: 0x1C101A,
+    soft: questui::ELEVATED,
+    ink: questui::PARCHMENT,
+    ink_hover: 0xFFF4E2,
+    muted: 0xC2A9B5,
+    faint: 0x8E7488,
+    line: 0x5C3D4E,
+    line_soft: 0x35202D,
+    accent: questui::ARCANE_VIOLET,
+    accent_hover: 0xCA92E8,
+    accent_soft: 0x342044,
+    accent_ink: questui::BG,
+    amber: questui::GOLD,
+    amber_ink: 0xF2CF82,
+    amber_soft: 0x3B2A12,
+    warn_line: 0x7A5B22,
+    warn_ink: 0xF2CF82,
+    danger: questui::DEEP_RED,
+    danger_line: questui::RED_BORDER,
+    danger_soft: 0x3A1815,
+    user_bubble: 0x342044,
+    user_text: questui::PARCHMENT,
+    code_bg: questui::BG,
+    code_text: questui::PARCHMENT,
+    disabled_bg: questui::SURFACE,
+    brand_bg: 0x342044,
+    ok_soft: 0x1E3323,
+    ok_line: questui::SUCCESS,
+    avatar_text: questui::PARCHMENT,
+    toggle_off: questui::BORDER,
+    knob: questui::PARCHMENT,
     dawn: false,
     warp: true,
     rainbow: false,
 };
 
-/// 彩虹国度主题：珠光淡紫底、鸢尾紫强调与宝石七彩柔光带，纯静态无额外动画开销。
-/// Rainbow realm theme: pearl-lilac canvas, iris-violet accents and jewel-tone static rainbow ribbons.
+/// 彩虹国度（QuestUI 黄金王国）：DESIGN.md 标准深棕 / 主金 / 绛红 / 皇家紫配色，
+/// 羊皮纸文字与宝石七彩柔光带，纯静态无额外动画开销。
+/// Gilded Kingdom (QuestUI canonical): exact DESIGN.md brown/gold/deep-red/royal-purple palette,
+/// parchment text and static jewel-tone ribbon, zero animation.
 const RAINBOW_PALETTE: Palette = Palette {
-    paper: 0xF7F6FF,
-    surface: 0xFFFFFF,
-    sidebar: 0xF0EDFC,
-    soft: 0xE6E1F7,
-    ink: 0x1F1833,
-    ink_hover: 0x382A56,
-    muted: 0x5F5478,
-    faint: 0x8D82A4,
-    line: 0xDCD3F0,
-    line_soft: 0xECE6F8,
-    accent: 0x6A3FD6,
-    accent_hover: 0x8055EB,
-    accent_soft: 0xEFE8FF,
-    accent_ink: 0xFFFFFF,
-    amber: 0xB36A14,
-    amber_ink: 0x7E490A,
-    amber_soft: 0xFFF2DC,
-    warn_line: 0xEBC999,
-    warn_ink: 0x6E491B,
-    danger: 0xC93D70,
-    danger_line: 0xEFAEC6,
-    danger_soft: 0xFFE8F0,
-    danger_hover: 0xDC4F83,
-    user_bubble: 0xE9E0FF,
-    user_text: 0x2C1A56,
-    code_bg: 0xF5F2FE,
-    code_text: 0x2E2545,
-    disabled_bg: 0xE8E2F2,
-    brand_bg: 0xECE5FF,
-    ok_soft: 0xDCF6E9,
-    ok_line: 0x9CE0C3,
-    avatar_text: 0xFFFFFF,
-    toggle_off: 0xD2C9E6,
-    knob: 0xFFFFFF,
-    shadow: 0x3E256E,
+    paper: questui::BG,
+    surface: questui::SURFACE,
+    sidebar: 0x22140C,
+    soft: questui::ELEVATED,
+    ink: questui::PARCHMENT,
+    ink_hover: 0xFFF4E2,
+    muted: questui::MUTED,
+    faint: 0x8C745C,
+    line: questui::BORDER,
+    line_soft: questui::ELEVATED,
+    accent: questui::GOLD,
+    accent_hover: questui::GOLD_BRIGHT,
+    accent_soft: 0x3B2A12,
+    accent_ink: questui::BG,
+    amber: questui::GOLD,
+    amber_ink: 0xF2CF82,
+    amber_soft: 0x3B2A12,
+    warn_line: 0x7A5B22,
+    warn_ink: 0xF2CF82,
+    danger: questui::DEEP_RED,
+    danger_line: questui::RED_BORDER,
+    danger_soft: 0x3A1815,
+    user_bubble: questui::ELEVATED,
+    user_text: questui::PARCHMENT,
+    code_bg: questui::BG,
+    code_text: questui::PARCHMENT,
+    disabled_bg: questui::SURFACE,
+    brand_bg: 0x3B2A12,
+    ok_soft: 0x1E3323,
+    ok_line: questui::SUCCESS,
+    avatar_text: questui::PARCHMENT,
+    toggle_off: questui::BORDER,
+    knob: questui::PARCHMENT,
     dawn: false,
     warp: false,
     rainbow: true,
@@ -334,51 +331,25 @@ fn set_theme_global(theme: config::Theme) {
     );
 }
 
-/// 构建柔和的分层阴影（贴边细影 + 大范围环境影），用于卡片、浮层、气泡与输入区。
-/// Builds a soft layered shadow (tight contact + wide ambient) for cards, popovers, bubbles and inputs.
+/// 构建 QuestUI 鎏金辉光阴影（贴边金影 + 彩色柔光），用于卡片、浮层、气泡与主按钮。
+/// Builds a QuestUI gold-glow shadow for cards, popovers, bubbles and primary buttons.
 fn soft_shadow(alpha: f32, blur: f32, y: f32) -> Vec<BoxShadow> {
-    let ambient: gpui::Hsla = rgb(pal().shadow).opacity(alpha).into();
-    let contact: gpui::Hsla = rgb(pal().shadow).opacity(alpha * 0.55).into();
-    vec![
-        BoxShadow {
-            color: ambient,
-            offset: point(px(0.0), px(y)),
-            blur_radius: px(blur),
-            spread_radius: px(-2.0),
-            inset: false,
-        },
-        BoxShadow {
-            color: contact,
-            offset: point(px(0.0), px(1.0)),
-            blur_radius: px(2.0),
-            spread_radius: px(0.0),
-            inset: false,
-        },
-    ]
+    questui::gold_shadow(alpha, blur, y)
 }
 
-/// 返回主题主色渐变背景（左上到右下），用于品牌标识与主按钮的现代质感。
-/// Returns the accent gradient background (top-left to bottom-right) for brand marks and primary buttons.
+/// 返回 QuestUI 鎏金渐变背景（左上到右下），用于品牌徽记与主按钮。
+/// Returns the QuestUI gold gradient background for brand marks and primary buttons.
 fn accent_gradient() -> Background {
-    let (from, to) = match current_theme() {
-        config::Theme::Dawn => (0x56B4E9, 0x0066A8),
-        config::Theme::Warp => (0x6CE3D8, 0x9B8CFF),
-        config::Theme::Rainbow => (0x6A3FD6, 0xEE5C7C),
-    };
-    linear_gradient(
-        135.0,
-        linear_color_stop(rgb(from), 0.0),
-        linear_color_stop(rgb(to), 1.0),
-    )
+    questui::gold_gradient()
 }
 
-/// 星云渐变背景：极光青蓝过渡到暗夜靛紫，仅用于静态装饰。
-/// Static nebula gradient: aurora teal fading into midnight violet-indigo.
+/// 秘境紫金渐变背景：深棕过渡到皇家紫暗影，仅用于静态装饰。
+/// Static arcane gradient: layered brown fading into royal-purple night.
 fn warp_nebula_gradient() -> Background {
     linear_gradient(
         135.0,
-        linear_color_stop(rgb(0x15465A), 0.0),
-        linear_color_stop(rgb(0x0A0E2A), 1.0),
+        linear_color_stop(rgb(questui::ELEVATED), 0.0),
+        linear_color_stop(rgb(0x160D14), 1.0),
     )
 }
 
@@ -416,9 +387,9 @@ fn warp_starfield(id: &'static str) -> impl IntoElement {
         .overflow_hidden();
     for (index, &(x, y, size, alpha)) in WARP_STARS.iter().enumerate() {
         let star_color = match index % 3 {
-            0 => 0xE6F7F5,
-            1 => 0x6CE3D8,
-            _ => 0xC9B8FF,
+            0 => questui::PARCHMENT,
+            1 => questui::GOLD_BRIGHT,
+            _ => questui::ARCANE_VIOLET,
         };
         layer = layer.child(
             div()
@@ -438,7 +409,7 @@ fn warp_starfield(id: &'static str) -> impl IntoElement {
                 .left(relative(0.03))
                 .w(relative(0.94))
                 .h(px(1.0))
-                .bg(rgb(0x6CE3D8).opacity(0.46)),
+                .bg(rgb(questui::GOLD).opacity(0.46)),
         )
         .child(
             div()
@@ -447,13 +418,20 @@ fn warp_starfield(id: &'static str) -> impl IntoElement {
                 .left(relative(0.14))
                 .w(relative(0.76))
                 .h(px(1.0))
-                .bg(rgb(0xB79BFF).opacity(0.36)),
+                .bg(rgb(questui::ARCANE_VIOLET).opacity(0.46)),
         )
 }
 
-/// 黎明曙光静态晨光带色值：Okabe-Ito 色盲友好色板，按夜紫→天蓝→金黄→焦橙的日出顺序排列。
-/// Static dawn horizon stops from the colour-blind-friendly Okabe-Ito palette in sunrise order.
-const DAWN_STOPS: [u32; 6] = [0xCC79A7, 0x0072B2, 0x56B4E9, 0xF0E442, 0xE69F00, 0xD55E00];
+/// 黎明曙光静态晨光带色值：皇家紫→天蓝→鎏金→琥珀→朱红→绛红的 QuestUI 日出顺序。
+/// Static dawn horizon stops in QuestUI sunrise order (royal purple to gold and vermilion).
+const DAWN_STOPS: [u32; 6] = [
+    questui::ROYAL_PURPLE,
+    questui::OKABE_BLUE,
+    questui::GOLD_BRIGHT,
+    questui::GOLD,
+    questui::OKABE_VERMILION,
+    questui::DEEP_RED,
+];
 
 /// 渲染静态黎明晨光带：六段 Okabe-Ito 色块，无定时器与常驻动画。
 /// Renders a static dawn horizon ribbon with six Okabe-Ito colour bands; no timers or animation.
@@ -471,10 +449,16 @@ fn dawn_horizon(id: &'static str) -> impl IntoElement {
     band
 }
 
-/// 彩虹国度七色柔光带色值（玫红、橘、暖金、翡翠、天青、鸢尾、兰紫）。
-/// Static rainbow ribbon stops (rose, tangerine, sun, jade, sky, iris, orchid).
+/// QuestUI 宝石七彩柔光带（绛红、琥珀、鎏金、翡翠、天青、皇家紫、紫晶）。
+/// Static QuestUI jewel-tone ribbon stops (deep red, amber, gold, emerald, sapphire, royal purple, amethyst).
 const RAINBOW_STOPS: [u32; 7] = [
-    0xEE5C7C, 0xF59A50, 0xF0CE4E, 0x4EC99B, 0x49B6EB, 0x7368E8, 0xD975D6,
+    questui::DEEP_RED,
+    0xD97706,
+    questui::GOLD,
+    0x2E8B57,
+    0x3B82F6,
+    questui::ROYAL_PURPLE,
+    0x9333EA,
 ];
 
 /// 渲染静态彩虹光带：七段宝石柔色与低透明度柔光斑，无定时器与常驻动画。
@@ -496,7 +480,7 @@ fn rainbow_ribbon(id: &'static str) -> impl IntoElement {
             .left_0()
             .top_0()
             .size_full()
-            .bg(rgb(0xFFFFFF).opacity(0.14)),
+            .bg(rgb(questui::GOLD_BRIGHT).opacity(0.12)),
     )
     .child(
         div()
@@ -505,7 +489,7 @@ fn rainbow_ribbon(id: &'static str) -> impl IntoElement {
             .top(relative(0.2))
             .size(px(24.0))
             .rounded_full()
-            .bg(rgb(0xFFFFFF).opacity(0.36)),
+            .bg(rgb(questui::GOLD_BRIGHT).opacity(0.28)),
     )
     .child(
         div()
@@ -514,7 +498,7 @@ fn rainbow_ribbon(id: &'static str) -> impl IntoElement {
             .top(relative(0.3))
             .size(px(20.0))
             .rounded_full()
-            .bg(rgb(0xFFFFFF).opacity(0.28)),
+            .bg(rgb(questui::PARCHMENT).opacity(0.18)),
     )
 }
 
@@ -522,10 +506,8 @@ fn rainbow_ribbon(id: &'static str) -> impl IntoElement {
 /// Applies a theme to the open window appearance.
 fn apply_window_theme(theme: config::Theme, cx: &App) {
     set_theme_global(theme);
-    cx.set_window_appearance(Some(match theme {
-        config::Theme::Dawn | config::Theme::Rainbow => WindowAppearance::Light,
-        config::Theme::Warp => WindowAppearance::Dark,
-    }));
+    // QuestUI 的三套风格均为深棕层叠表面，统一使用深色窗口外观。
+    cx.set_window_appearance(Some(WindowAppearance::Dark));
 }
 
 /// 按设置显示或隐藏 macOS Dock 图标。
@@ -644,8 +626,8 @@ enum View {
     Global,
 }
 
-/// 合并窗口内的七个标签：凝练精华、展示自我、任务队列、CLI 更新、思维沉淀、lac 控制与 CLI 控制。
-/// Tabs inside the combined studio window: skills, showcase, tasks, CLI updates, memory, lac control and CLI control.
+/// 合并窗口内的六个标签：凝练精华、展示自我、任务队列、CLI 更新、思维沉淀与 CLI 控制。
+/// Tabs inside the combined studio window: skills, showcase, tasks, CLI updates, memory and CLI control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StudioTab {
     Skills,
@@ -653,7 +635,6 @@ enum StudioTab {
     Tasks,
     CliUpdates,
     Memory,
-    Lac,
     Cli,
 }
 
@@ -667,7 +648,6 @@ impl StudioTab {
             StudioTab::Tasks => i18n::t("任务队列"),
             StudioTab::CliUpdates => i18n::t("CLI 更新"),
             StudioTab::Memory => i18n::t("思维沉淀"),
-            StudioTab::Lac => i18n::t("lac 控制"),
             StudioTab::Cli => i18n::t("CLI 控制"),
         }
     }
@@ -681,11 +661,19 @@ impl StudioTab {
             StudioTab::Tasks => "studio-tab-tasks",
             StudioTab::CliUpdates => "studio-tab-cli-updates",
             StudioTab::Memory => "studio-tab-memory",
-            StudioTab::Lac => "studio-tab-lac",
             StudioTab::Cli => "studio-tab-cli",
         }
     }
 }
+
+/// CLI 控制页的四个平级控制目标（Pi / Codex / Gemini / Lac）。
+/// Four peer control targets of the CLI control page (Pi / Codex / Gemini / Lac).
+const CLI_CONTROL_TARGETS: [Provider; 4] = [
+    Provider::Pi,
+    Provider::Codex,
+    Provider::Gemini,
+    Provider::Lac,
+];
 
 impl View {
     /// 返回视图的中文名称，用于用户行为日志。
@@ -1434,7 +1422,7 @@ fn group_box_size_options_row(active_size: &str, cx: &mut Context<LightAgent>) -
             .min_w_0()
             .px(px(14.0))
             .py(px(10.0))
-            .rounded_xl()
+            .rounded_md()
             .border_1()
             .border_color(rgb(if selected { pal().accent } else { pal().line }))
             .bg(rgb(if selected {
@@ -1488,17 +1476,17 @@ fn theme_options_row(active_theme: config::Theme, cx: &mut Context<LightAgent>) 
         (
             config::Theme::Dawn,
             i18n::t("黎明曙光"),
-            i18n::t("色盲友好蓝橙配色，不依赖红绿区分状态，静态无动画开销"),
+            i18n::t("深棕鎏金与蓝橙状态色，色盲友好且静态无动画开销"),
         ),
         (
             config::Theme::Warp,
             i18n::t("星空跃迁"),
-            i18n::t("深青极光与星云跃迁，静态无动画开销"),
+            i18n::t("秘境紫金与鎏金星轨，静态无动画开销"),
         ),
         (
             config::Theme::Rainbow,
             i18n::t("彩虹国度"),
-            i18n::t("珠光淡紫与宝石七彩，静态无动画开销"),
+            i18n::t("黄金王国与宝石七彩柔光，静态无动画开销"),
         ),
     ] {
         let active = active_theme == option;
@@ -1515,7 +1503,7 @@ fn theme_options_row(active_theme: config::Theme, cx: &mut Context<LightAgent>) 
             .min_w_0()
             .px(px(14.0))
             .py(px(10.0))
-            .rounded_xl()
+            .rounded_md()
             .border_1()
             .border_color(rgb(if active { pal().accent } else { pal().line }))
             .bg(rgb(if active { pal().ok_soft } else { pal().surface }))
@@ -1531,7 +1519,7 @@ fn theme_options_row(active_theme: config::Theme, cx: &mut Context<LightAgent>) 
                     .w_full()
                     .h(px(34.0))
                     .mb(px(4.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(0xCFDFEE))
                     .overflow_hidden()
@@ -1544,7 +1532,7 @@ fn theme_options_row(active_theme: config::Theme, cx: &mut Context<LightAgent>) 
                     .w_full()
                     .h(px(34.0))
                     .mb(px(4.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(0x3C4B85))
                     .overflow_hidden()
@@ -1557,7 +1545,7 @@ fn theme_options_row(active_theme: config::Theme, cx: &mut Context<LightAgent>) 
                     .w_full()
                     .h(px(34.0))
                     .mb(px(4.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(0xE3D9F0))
                     .overflow_hidden()
@@ -1636,7 +1624,7 @@ fn language_options_row(
                 .min_w_0()
                 .px(px(14.0))
                 .py(px(10.0))
-                .rounded_xl()
+                .rounded_md()
                 .border_1()
                 .border_color(rgb(if selected { pal().accent } else { pal().line }))
                 .bg(rgb(if selected {
@@ -1792,8 +1780,8 @@ struct CliUpdateJob {
     running: bool,
 }
 
-/// lac 控制中心（工作台「lac 控制」标签）的界面状态。
-/// UI state of the lac control centre (the workbench's lac control tab).
+/// lac 控制中心（工作台「CLI 控制」下选中 Lac CLI 时的界面）的界面状态。
+/// UI state of the lac control centre (shown when Lac CLI is selected under CLI control).
 struct LacPanel {
     /// 环境检测结果（可执行文件解析情况）。
     detection: Option<runner::CliDetection>,
@@ -1883,11 +1871,11 @@ struct LacSessionView {
     entries: Vec<lac::LacTranscriptEntry>,
 }
 
-/// CLI 控制中心（Pi / Codex / Gemini）的界面状态。
-/// UI state of the CLI control centre (Pi / Codex / Gemini).
+/// CLI 控制中心（Pi / Codex / Gemini / Lac）的界面状态。
+/// UI state of the CLI control centre (Pi / Codex / Gemini / Lac).
 struct CliPanel {
-    /// 当前选中的 CLI。
-    /// Currently selected CLI.
+    /// 当前选中的 CLI（Lac 时展示 lac 控制中心）。
+    /// Currently selected CLI (Lac renders the lac control centre).
     provider: Provider,
     /// 环境检测结果。
     /// Environment detection result.
@@ -2088,8 +2076,14 @@ struct LightAgent {
     me_queues: group_task::MeQueuesFile,
     /// Opt-in per-group auto-dialogue settings, bounded chains and live progress events.
     auto_dialogue: auto_dialogue::AutoDialogueFile,
+    /// Multi-agent coordination settings, bounded runs and deterministic handoff events.
+    coordination: coordination::CoordinationFile,
     /// Max autonomous rounds input inside the group management modal.
     auto_rounds_input: Entity<TextInput>,
+    /// Role assignment inputs for the P2 coordination kernel.
+    coord_planner_input: Entity<TextInput>,
+    coord_workers_input: Entity<TextInput>,
+    coord_verifier_input: Entity<TextInput>,
     /// Queue item id awaiting a second click before deletion.
     me_queue_delete_armed: Option<String>,
     /// Cached 200ms poll of (ready "w", executing "r") bot counts per group.
@@ -2192,11 +2186,11 @@ struct LightAgent {
     /// 当前或最近一次 CLI 版本升级任务（仅内存）。
     /// Current or most recent CLI upgrade job (memory only).
     cli_update_job: Option<CliUpdateJob>,
-    /// lac 控制中心（工作台「lac 控制」标签）的界面状态。
-    /// UI state of the lac control centre (workbench lac control tab).
+    /// lac 控制中心（工作台「CLI 控制」选中 Lac CLI 时的界面）的界面状态。
+    /// UI state of the lac control centre (shown when Lac CLI is selected under CLI control).
     lac: LacPanel,
-    /// CLI 控制中心（Pi / Codex / Gemini）。
-    /// CLI control centre (Pi / Codex / Gemini).
+    /// CLI 控制中心（Pi / Codex / Gemini / Lac）。
+    /// CLI control centre (Pi / Codex / Gemini / Lac).
     cli: CliPanel,
     /// 按日持久化的 CLI token 消耗账本。
     /// Persisted daily CLI token usage ledger.
@@ -2750,12 +2744,18 @@ impl LightAgent {
         let group_memory_secs_input =
             make_input(cx, "距上次读取多少秒后再次读取，默认 3600（1 小时）", "");
         let auto_rounds_input = make_input(cx, "自动对话最大轮数，默认 8（1–20）", "");
+        let coord_planner_input = make_input(cx, "规划机器人 ID（留空自动选）", "");
+        let coord_workers_input = make_input(cx, "执行机器人 ID，逗号分隔（留空自动选）", "");
+        let coord_verifier_input = make_input(cx, "验收机器人 ID（留空自动选）", "");
         let mut subs: Vec<Subscription> = Vec::new();
         for input in [
             &me_name_input,
             &group_memory_rounds_input,
             &group_memory_secs_input,
             &auto_rounds_input,
+            &coord_planner_input,
+            &coord_workers_input,
+            &coord_verifier_input,
         ] {
             subs.push(cx.subscribe(
                 input,
@@ -2852,6 +2852,10 @@ impl LightAgent {
         let mut auto_dialogue = dir
             .as_ref()
             .map(|dir| auto_dialogue::load(dir))
+            .unwrap_or_default();
+        let coordination = dir
+            .as_ref()
+            .map(|dir| coordination::load(dir))
             .unwrap_or_default();
         auto_dialogue.chains.retain_mut(|chain| {
             if chain.status != auto_dialogue::AutoChainStatus::Running {
@@ -3007,7 +3011,11 @@ impl LightAgent {
             group_tasks,
             me_queues,
             auto_dialogue,
+            coordination,
             auto_rounds_input,
+            coord_planner_input,
+            coord_workers_input,
+            coord_verifier_input,
             me_queue_delete_armed: None,
             group_status_counts: BTreeMap::new(),
             group_claim_cursor: 0,
@@ -3157,6 +3165,23 @@ impl LightAgent {
         agent.reset_workspace_for_selected(cx);
         agent.pump_persisted_tasks(cx);
         agent.pump_me_queues(cx);
+        let resume = coordination::resume_on_startup(
+            &mut agent.coordination,
+            &mut agent.group_tasks,
+            &mut agent.me_queues,
+            tasks::unix_now(),
+        );
+        if !resume.cancelled_tasks.is_empty() {
+            agent.persist_group_tasks();
+            agent.persist_me_queues();
+        }
+        if !resume.resumed_runs.is_empty() {
+            for group_id in &resume.resumed_groups {
+                agent.sync_coordination_progress(group_id);
+            }
+            agent.persist_coordination();
+        }
+        agent.tick_coordination(cx);
         agent.pump_group_tasks(cx);
         agent.start_group_status_watch(cx);
         agent.start_schedule_watch(cx);
@@ -3904,6 +3929,20 @@ impl LightAgent {
         }
     }
 
+    /// 原子写入协调内核状态（设置、运行与交接事件）。
+    /// Atomically persists coordination settings, runs and handoff events.
+    fn persist_coordination(&mut self) {
+        let Ok(dir) = config::config_dir() else {
+            return;
+        };
+        if let Err(err) = coordination::save(&dir, &self.coordination) {
+            append_warning(
+                &mut self.config_warning,
+                trf!("保存自动对话状态失败：{}", err),
+            );
+        }
+    }
+
     /// 记录一条自动对话进度事件，并按该群设置同步简短进度到群聊记录。
     /// Records one auto-dialogue progress event and optionally mirrors a concise line to the group transcript.
     fn emit_auto_progress(
@@ -3985,6 +4024,294 @@ impl LightAgent {
         cx.notify();
     }
 
+    /// 获取当前自动预算闸门错误（若有），供协调内核硬终止判定。
+    /// Returns the current automatic budget gate error, if any.
+    fn coordination_budget_error(&self) -> Option<String> {
+        budget::check_auto_budget(&self.global, &self.usage, Default::default())
+            .err()
+            .or_else(|| budget::check_auto_cost_budget(&self.global, &self.usage).err())
+    }
+
+    /// 按群内绑定顺序返回 (bot_id, bot_name) 列表。
+    /// Returns the group's (bot_id, bot_name) member pairs.
+    fn coordination_members(&self, group_id: &str) -> Vec<(String, String)> {
+        self.bots
+            .iter()
+            .filter(|bot| bot.group_id == group_id)
+            .map(|bot| (bot.id.clone(), bot.name.clone()))
+            .collect()
+    }
+
+    /// 把最近一条协调事件以「进度播报」身份同步到群聊记录（≤120 字详情）。
+    /// Mirrors the latest coordination event into the group transcript as a concise progress line.
+    fn sync_coordination_progress(&mut self, group_id: &str) {
+        let cfg = coordination::config_for(&self.coordination, group_id);
+        let Some(event) = coordination::latest_event(&self.coordination, group_id).cloned() else {
+            return;
+        };
+        let run = coordination::run_by_id(&self.coordination, &event.chain_id).cloned();
+        if cfg.progress_sync
+            && let Some(group) = self.group_for_id(group_id).cloned()
+        {
+            let line = coordination::format_run_line(&event, run.as_ref());
+            self.record_group_chat_in(
+                &group.id,
+                &group.name,
+                auto_dialogue::PROGRESS_SPEAKER,
+                &line,
+            );
+        }
+    }
+
+    /// 取消协调运行关联且尚未接单的群任务。
+    /// Cancels queued group tasks linked to a stopped coordinated run.
+    fn cancel_coordination_tasks(&mut self, task_ids: &[String], now: u64) {
+        if task_ids.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for job in &mut self.group_tasks.tasks {
+            if job.status == group_task::GroupTaskStatus::Queued
+                && task_ids.iter().any(|id| id == &job.id)
+            {
+                job.status = group_task::GroupTaskStatus::Cancelled;
+                job.finished_at = Some(now);
+                group_task::release_me_item_for_group_task(&mut self.me_queues, &job.id);
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_group_tasks();
+            self.persist_me_queues();
+        }
+    }
+
+    /// 停止某群的协调运行并取消其未接单节点任务。
+    /// Stops active coordinated runs in a group and cancels their queued node tasks.
+    fn stop_coordination_for_group(&mut self, group_id: &str, cx: &mut Context<Self>) {
+        let now = tasks::unix_now();
+        let cancelled = coordination::stop_group(
+            &mut self.coordination,
+            group_id,
+            coordination::StopReason::UserStopped,
+            now,
+        );
+        if cancelled.is_empty() {
+            return;
+        }
+        self.cancel_coordination_tasks(&cancelled, now);
+        self.sync_coordination_progress(group_id);
+        self.persist_coordination();
+        cx.notify();
+    }
+
+    /// 手动重试某条运行中已定态的单个协调节点，不重跑其它节点与已 Done 依赖。
+    /// Manually requeues one terminal DAG node without rerunning other nodes.
+    fn retry_coordination_node(&mut self, run_id: &str, node_id: &str, cx: &mut Context<Self>) {
+        let Ok(dir) = config::config_dir() else {
+            return;
+        };
+        let Some(run) = coordination::run_by_id(&self.coordination, run_id).cloned() else {
+            return;
+        };
+        let now = tasks::unix_now();
+        let members = self.coordination_members(&run.group_id);
+        let result = coordination::retry_node(
+            &mut self.coordination,
+            coordination::ManualRetryRequest {
+                group_tasks: &mut self.group_tasks,
+                me_queues: &mut self.me_queues,
+                config_dir: &dir,
+                run_id,
+                node_id,
+                members: &members,
+                now,
+            },
+        );
+        match result {
+            Ok(_) => {
+                self.sync_coordination_progress(&run.group_id);
+                self.persist_coordination();
+                self.persist_group_tasks();
+                self.persist_me_queues();
+                cx.notify();
+                self.tick_coordination(cx);
+                self.pump_group_tasks(cx);
+            }
+            Err(err) => {
+                append_warning(&mut self.config_warning, trf!("节点重试未通过：{}", err));
+                cx.notify();
+            }
+        }
+    }
+
+    /// 为群消息启动一条新的协调运行（与自动对话按群互斥）。
+    /// Starts a new coordinated run for a group message, mutually exclusive with auto-dialogue.
+    fn start_coordination_run(
+        &mut self,
+        group: &config::Group,
+        prompt: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_auto_dialogue_for_group(&group.id, cx);
+        self.stop_coordination_for_group(&group.id, cx);
+        let members = self.coordination_members(&group.id);
+        let now = tasks::unix_now();
+        if coordination::start_run(&mut self.coordination, group, prompt, &members, now).is_some() {
+            self.persist_coordination();
+            self.sync_coordination_progress(&group.id);
+            self.tick_coordination(cx);
+        }
+    }
+
+    /// 复用 200ms 轮询：检查硬终止并把 Ready 节点投入群任务池。
+    /// Reuses the 200ms poll: enforces hard termination and dispatches ready DAG nodes.
+    fn tick_coordination(&mut self, _cx: &mut Context<Self>) {
+        let now = tasks::unix_now();
+        let group_ids: Vec<String> = self
+            .coordination
+            .groups
+            .iter()
+            .filter(|(_, cfg)| cfg.enabled)
+            .filter(|(gid, _)| self.group_for_id(gid).is_some())
+            .map(|(gid, _)| gid.clone())
+            .collect();
+        if group_ids.is_empty() {
+            return;
+        }
+        let Ok(dir) = config::config_dir() else {
+            return;
+        };
+        let budget_error = self.coordination_budget_error();
+        let mut changed = false;
+        let mut cancel_ids = Vec::new();
+        let mut changed_groups = Vec::new();
+        for gid in group_ids {
+            let cfg = coordination::config_for(&self.coordination, &gid);
+            let Some(run_id) =
+                coordination::active_run(&self.coordination, &gid).map(|run| run.id.clone())
+            else {
+                continue;
+            };
+            if let Some(reason) = coordination::check_termination(
+                &self.coordination,
+                &run_id,
+                now,
+                &cfg,
+                budget_error.as_deref(),
+            ) {
+                cancel_ids.extend(coordination::stop_run(
+                    &mut self.coordination,
+                    &run_id,
+                    reason,
+                    "",
+                    now,
+                ));
+                changed = true;
+                changed_groups.push(gid);
+                continue;
+            }
+            let Some(run) = coordination::run_by_id(&self.coordination, &run_id).cloned() else {
+                continue;
+            };
+            let ready = coordination::ready_nodes(&run);
+            for node in ready {
+                let Some(bot_index) = self.bots.iter().position(|bot| bot.id == node.bot_id) else {
+                    continue;
+                };
+                if self.bot_busy(bot_index) {
+                    continue;
+                }
+                if let Err(err) =
+                    coordination::prepare_artifact_dir(&dir, &run.artifact_root, &node.id)
+                {
+                    append_warning(&mut self.config_warning, trf!("准备产物目录失败：{}", err));
+                    continue;
+                }
+                let prompt = coordination::build_node_prompt(&run, &node, &cfg);
+                let job = group_task::enqueue(
+                    &mut self.group_tasks,
+                    group_task::NewGroupTask {
+                        group_id: gid.clone(),
+                        group_name: run.group_name.clone(),
+                        message: format!(
+                            "协调节点 · {}：{}",
+                            node.title,
+                            config::clip_chars(&node.goal, 120)
+                        ),
+                        prompt,
+                        speaker: coordination::COORDINATION_SPEAKER.to_string(),
+                        target_bot_id: node.bot_id.clone(),
+                        target_bot_name: node.bot_name.clone(),
+                        chain_id: run.id.clone(),
+                        chain_round: node.depth,
+                        ..Default::default()
+                    },
+                );
+                coordination::mark_dispatched(
+                    &mut self.coordination,
+                    &run.id,
+                    &node.id,
+                    &job.id,
+                    now,
+                );
+                changed = true;
+                if !changed_groups.contains(&gid) {
+                    changed_groups.push(gid.clone());
+                }
+            }
+        }
+        if changed {
+            self.cancel_coordination_tasks(&cancel_ids, now);
+            for gid in changed_groups {
+                self.sync_coordination_progress(&gid);
+            }
+            self.persist_coordination();
+            self.persist_group_tasks();
+        }
+    }
+
+    /// 协调模式下节点完成：更新 DAG、验收判定、驳回回传与硬终止。
+    /// Finishes one coordinated DAG node: verification, retry, handoff and hard stopping.
+    fn advance_coordination(
+        &mut self,
+        job: &group_task::GroupTask,
+        done: bool,
+        answer: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if coordination::run_by_id(&self.coordination, &job.chain_id).is_none() {
+            return;
+        }
+        let Ok(dir) = config::config_dir() else {
+            return;
+        };
+        let now = tasks::unix_now();
+        let cfg = coordination::config_for(&self.coordination, &job.group_id);
+        let members = self.coordination_members(&job.group_id);
+        let ctx = coordination::NodeCompletionContext {
+            members: &members,
+            cfg: &cfg,
+            budget_error: self.coordination_budget_error(),
+            config_dir: &dir,
+            now,
+        };
+        let cancelled = coordination::apply_node_result(
+            &mut self.coordination,
+            &job.chain_id,
+            &job.id,
+            done,
+            answer,
+            &ctx,
+        );
+        self.cancel_coordination_tasks(&cancelled, now);
+        self.sync_coordination_progress(&job.group_id);
+        self.persist_coordination();
+        cx.notify();
+        self.tick_coordination(cx);
+        self.pump_group_tasks(cx);
+    }
+
     /// 统计每个群聊内就绪（w）与执行中（r）的机器人数，供 200ms 轮询缓存。
     /// Computes cached (ready, executing) bot counts for each group.
     fn compute_group_status_counts(&self) -> BTreeMap<String, (usize, usize)> {
@@ -4015,6 +4342,7 @@ impl LightAgent {
                         this.poll_group_chat_freshness(cx);
                         this.poll_composer_attachment_notice(cx);
                         this.pump_me_queues(cx);
+                        this.tick_coordination(cx);
                         this.pump_group_tasks(cx);
                         true
                     })
@@ -7794,6 +8122,13 @@ impl LightAgent {
                 base
             }
         };
+        if coordination::config_for(&self.coordination, &group.id).enabled {
+            self.start_coordination_run(&group, &prompt, cx);
+            self.finish_group_composer(window, cx);
+            self.composer_notice = Some(receipt);
+            cx.notify();
+            return;
+        }
         self.stop_auto_dialogue_for_group(&group.id, cx);
         let chain =
             auto_dialogue::start_chain(&mut self.auto_dialogue, &group, &prompt, tasks::unix_now());
@@ -7852,6 +8187,10 @@ impl LightAgent {
             .collect();
         let (task_prompt, mention) = group_task::parse_mention(&prompt, &members);
         let (target_bot_id, target_bot_name) = mention.unwrap_or_default();
+        if coordination::config_for(&self.coordination, &group.id).enabled {
+            self.start_coordination_run(group, &prompt, cx);
+            return;
+        }
         self.stop_auto_dialogue_for_group(&group.id, cx);
         let chain =
             auto_dialogue::start_chain(&mut self.auto_dialogue, group, &prompt, tasks::unix_now());
@@ -7994,6 +8333,18 @@ impl LightAgent {
                         &trf!("执行失败 · {}", err),
                     );
                 }
+                if coordination::run_by_id(&self.coordination, &job.chain_id).is_some() {
+                    let cancelled = coordination::stop_run(
+                        &mut self.coordination,
+                        &job.chain_id,
+                        coordination::StopReason::Budget,
+                        &err,
+                        now,
+                    );
+                    self.cancel_coordination_tasks(&cancelled, now);
+                    self.sync_coordination_progress(&group.id);
+                    self.persist_coordination();
+                }
                 changed = true;
                 idx += 1;
                 continue;
@@ -8032,7 +8383,9 @@ impl LightAgent {
                     self.group_tasks.tasks[idx].claimed_bot_name = bot_name.clone();
                     self.group_tasks.tasks[idx].linked_task_id = record.id;
                     self.group_tasks.tasks[idx].claimed_at = Some(tasks::unix_now());
-                    if !job.chain_id.is_empty() {
+                    if !job.chain_id.is_empty()
+                        && coordination::run_by_id(&self.coordination, &job.chain_id).is_none()
+                    {
                         self.emit_auto_progress(
                             &group.id,
                             &job.chain_id,
@@ -8110,9 +8463,15 @@ impl LightAgent {
         } else {
             group_task::FAIL_SUMMARY_CHARS
         };
-        let summary = group_task::short_summary(answer, limit);
+        // 协调链路内剥离 isme-handoff 协议围栏，群里只展示用户可读的结果与简短摘要。
+        let visible = if job.chain_id.is_empty() {
+            answer.to_string()
+        } else {
+            coordination::strip_handoff_fence(answer)
+        };
+        let summary = group_task::short_summary(&visible, limit);
         // 群里展示完整结果（保留换行与 Markdown）；`result_summary` 只存短摘要用于元数据。
-        let reply = group_task::completion_reply(done, answer);
+        let reply = group_task::completion_reply(done, &visible);
         self.group_tasks.tasks[pos].status = if done {
             group_task::GroupTaskStatus::Done
         } else {
@@ -8129,7 +8488,11 @@ impl LightAgent {
         self.persist_group_tasks();
         group_task::complete_me_item_for_group_task(&mut self.me_queues, &job.id);
         self.persist_me_queues();
-        self.advance_auto_dialogue(&job, done, answer, cx);
+        if coordination::run_by_id(&self.coordination, &job.chain_id).is_some() {
+            self.advance_coordination(&job, done, answer, cx);
+        } else {
+            self.advance_auto_dialogue(&job, done, answer, cx);
+        }
     }
 
     /// 自动对话状态机：机器人完成后按 `@成员名` 派活，或排除上一位发言者继续接力。
@@ -8157,7 +8520,8 @@ impl LightAgent {
         if chain.status != auto_dialogue::AutoChainStatus::Running {
             return;
         }
-        let short = group_task::short_summary(answer, auto_dialogue::MAX_DETAIL_CHARS);
+        let visible = coordination::strip_handoff_fence(answer);
+        let short = group_task::short_summary(&visible, auto_dialogue::MAX_DETAIL_CHARS);
         self.emit_auto_progress(
             &job.group_id,
             &chain.id,
@@ -8243,54 +8607,150 @@ impl LightAgent {
         {
             *slot = chain.clone();
         }
-        let delegation = auto_dialogue::parse_delegation(answer, &members, &job.claimed_bot_id);
-        let (target_bot_id, target_bot_name, prompt, kind, detail) = match delegation {
-            Some(del) => {
-                let prompt = if del.prompt.trim().is_empty() {
-                    auto_dialogue::continuation_prompt(&chain, answer)
-                } else {
-                    let topic = config::clip_chars(&chain.topic, 800);
-                    config::clip_chars(
-                        &format!(
-                            "「{}」派活给你{}具体工作：{}",
-                            job.claimed_bot_name,
-                            if topic.is_empty() {
-                                String::new()
-                            } else {
-                                format!("；原始任务：{topic}\n\n")
-                            },
-                            del.prompt.trim()
-                        ),
-                        group_task::MAX_GROUP_MESSAGE_CHARS,
-                    )
-                };
-                let detail = trf!(
-                    "派活给 {}：{}",
-                    del.target_bot_name,
-                    group_task::short_summary(&prompt, 120)
-                );
-                (
-                    del.target_bot_id,
-                    del.target_bot_name,
-                    prompt,
-                    auto_dialogue::AutoEventKind::Delegated,
-                    detail,
-                )
+        let coord_cfg = coordination::config_for(&self.coordination, &group.id);
+        let coord_root = coordination::safe_artifact_root(&chain.id);
+        let budget_err = budget::check_auto_budget(
+            &self.global,
+            &self.usage,
+            self.estimate_run_text_budget(self.selected, answer, &[]),
+        )
+        .and_then(|()| budget::check_auto_cost_budget(&self.global, &self.usage))
+        .err();
+        let outcome = {
+            let ctx = coordination::HandoffContext {
+                group_id: &group.id,
+                members: &members,
+                roles: &coord_cfg.roles,
+                current_bot_id: &job.claimed_bot_id,
+                current_node_id: "",
+                ancestors: &[],
+                current_depth: next_round.saturating_sub(1),
+                node_count: chain.rounds.saturating_sub(1) as usize,
+                max_depth: coord_cfg.max_depth.min(chain.max_rounds),
+                max_nodes: coord_cfg.max_nodes.min(chain.max_rounds),
+                artifact_root: &coord_root,
+                artifact_file_bytes: 0,
+                artifact_run_bytes: 0,
+                budget_error: budget_err.clone(),
+            };
+            coordination::resolve_handoff(answer, &ctx)
+        };
+        // 结构化交接块一旦存在但未通过 8 条校验，绝不回退到自由文本 @ 派活。
+        if outcome.is_rejected() {
+            coordination::push_event(
+                &mut self.coordination,
+                &group.id,
+                &chain.id,
+                coordination::CoordinationEventKind::HandoffRejected,
+                &job.claimed_bot_name,
+                &outcome.reason,
+                now,
+            );
+            self.persist_coordination();
+            end_chain(
+                self,
+                auto_dialogue::AutoChainStatus::Exhausted,
+                &config::clip_chars(&outcome.reason, coordination::MAX_DETAIL_CHARS),
+            );
+            return;
+        }
+        let (target_bot_id, target_bot_name, prompt, kind, detail) = if let Some(contract) =
+            outcome.contract
+        {
+            let mut parts = vec![contract.goal.trim().to_string()];
+            if !contract.done_when.trim().is_empty() {
+                parts.push(format!("验收：{}", contract.done_when.trim()));
             }
-            None => {
-                let prompt = auto_dialogue::continuation_prompt(&chain, answer);
-                let detail = trf!(
-                    "接力继续（不重复派给 {}）：{}",
-                    job.claimed_bot_name,
-                    group_task::short_summary(&prompt, 120)
-                );
-                (
-                    String::new(),
-                    String::new(),
-                    prompt,
-                    auto_dialogue::AutoEventKind::Continued,
-                    detail,
-                )
+            if !contract.constraints.trim().is_empty() {
+                parts.push(format!("约束：{}", contract.constraints.trim()));
+            }
+            if !contract.artifact_paths.is_empty() {
+                parts.push(format!("产物：{}", contract.artifact_paths.join(", ")));
+            }
+            let prompt =
+                config::clip_chars(parts.join("\n").trim(), group_task::MAX_GROUP_MESSAGE_CHARS);
+            let detail = trf!(
+                "结构化交接给 {}：{}",
+                outcome.target_bot_name,
+                group_task::short_summary(contract.goal.trim(), 90)
+            );
+            coordination::push_event(
+                &mut self.coordination,
+                &group.id,
+                &chain.id,
+                coordination::CoordinationEventKind::HandoffAccepted,
+                &job.claimed_bot_name,
+                &detail,
+                now,
+            );
+            self.persist_coordination();
+            (
+                outcome.target_bot_id,
+                outcome.target_bot_name,
+                prompt,
+                auto_dialogue::AutoEventKind::Delegated,
+                detail,
+            )
+        } else {
+            coordination::push_event(
+                &mut self.coordination,
+                &group.id,
+                &chain.id,
+                coordination::CoordinationEventKind::NonStructuredHandoff,
+                &job.claimed_bot_name,
+                &outcome.reason,
+                now,
+            );
+            self.persist_coordination();
+            let delegation = auto_dialogue::parse_delegation(answer, &members, &job.claimed_bot_id);
+            match delegation {
+                Some(del) => {
+                    let prompt = if del.prompt.trim().is_empty() {
+                        auto_dialogue::continuation_prompt(&chain, answer)
+                    } else {
+                        let topic = config::clip_chars(&chain.topic, 800);
+                        config::clip_chars(
+                            &format!(
+                                "「{}」派活给你{}具体工作：{}",
+                                job.claimed_bot_name,
+                                if topic.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("；原始任务：{topic}\n\n")
+                                },
+                                del.prompt.trim()
+                            ),
+                            group_task::MAX_GROUP_MESSAGE_CHARS,
+                        )
+                    };
+                    let detail = trf!(
+                        "派活给 {}：{}",
+                        del.target_bot_name,
+                        group_task::short_summary(&del.prompt, 80)
+                    );
+                    (
+                        del.target_bot_id,
+                        del.target_bot_name,
+                        prompt,
+                        auto_dialogue::AutoEventKind::Delegated,
+                        detail,
+                    )
+                }
+                None => {
+                    let prompt = auto_dialogue::continuation_prompt(&chain, answer);
+                    let detail = trf!(
+                        "接力继续（不重复派给 {}）：{}",
+                        job.claimed_bot_name,
+                        group_task::short_summary(&visible, 80)
+                    );
+                    (
+                        String::new(),
+                        String::new(),
+                        prompt,
+                        auto_dialogue::AutoEventKind::Continued,
+                        detail,
+                    )
+                }
             }
         };
         let estimate = self.estimate_run_text_budget(self.selected, &prompt, &[]);
@@ -8903,6 +9363,8 @@ impl LightAgent {
         self.persist_memory_reads();
         auto_dialogue::remove_group(&mut self.auto_dialogue, &group.id);
         self.persist_auto_dialogue();
+        coordination::remove_group(&mut self.coordination, &group.id);
+        self.persist_coordination();
         self.group_manage_open = false;
         self.group_manage_notice = None;
         self.group_manage_error = None;
@@ -9017,6 +9479,16 @@ impl LightAgent {
         self.auto_rounds_input.update(cx, |input, cx| {
             input.set_text(&auto_cfg.max_rounds.to_string(), window, cx)
         });
+        let coord_cfg = coordination::config_for(&self.coordination, &group.id);
+        self.coord_planner_input.update(cx, |input, cx| {
+            input.set_text(&coord_cfg.roles.planner_bot_id, window, cx)
+        });
+        self.coord_workers_input.update(cx, |input, cx| {
+            input.set_text(&coord_cfg.roles.worker_bot_ids.join(", "), window, cx)
+        });
+        self.coord_verifier_input.update(cx, |input, cx| {
+            input.set_text(&coord_cfg.roles.verifier_bot_id, window, cx)
+        });
         self.group_manage_open = true;
         cx.notify();
     }
@@ -9114,13 +9586,56 @@ impl LightAgent {
         let mut auto_cfg = auto_dialogue::config_for(&self.auto_dialogue, &group_id);
         auto_cfg.max_rounds = max_rounds;
         auto_dialogue::set_config(&mut self.auto_dialogue, &group_id, auto_cfg);
+        let planner_raw = self.coord_planner_input.read(cx).text().trim().to_string();
+        let verifier_raw = self.coord_verifier_input.read(cx).text().trim().to_string();
+        let workers_raw = self.coord_workers_input.read(cx).text().trim().to_string();
+        let mut role_tokens: Vec<&str> = Vec::new();
+        for token in [
+            planner_raw.as_str(),
+            verifier_raw.as_str(),
+            workers_raw.as_str(),
+        ] {
+            if !token.is_empty() {
+                role_tokens.push(token);
+            }
+        }
+        let worker_ids: Vec<String> = workers_raw
+            .split([',', '，'])
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect();
+        for token in role_tokens
+            .into_iter()
+            .chain(worker_ids.iter().map(String::as_str))
+        {
+            if !self
+                .bots
+                .iter()
+                .any(|bot| bot.group_id == group_id && bot.id == token)
+            {
+                self.group_manage_error =
+                    Some(trf!("协调角色中的机器人 ID「{}」不属于本群成员", token));
+                self.group_manage_notice = None;
+                cx.notify();
+                return;
+            }
+        }
+        let mut coord_cfg = coordination::config_for(&self.coordination, &group_id);
+        coord_cfg.roles = coordination::RoleAssignments {
+            planner_bot_id: planner_raw,
+            worker_bot_ids: worker_ids,
+            verifier_bot_id: verifier_raw,
+        };
+        let coord_enabled = coord_cfg.enabled;
+        coordination::set_config(&mut self.coordination, &group_id, coord_cfg.clone());
         group.memory_rounds = rounds;
         group.memory_interval_secs = secs;
         match config::config_dir().and_then(|dir| config::save_to(&dir, &self.snapshot())) {
             Ok(()) => {
                 self.group_manage_error = None;
                 self.group_manage_notice = Some(trf!(
-                    "已保存：每 {} 轮或 {} 秒读取一次思维沉淀；自动对话{}，最多 {} 轮。",
+                    "已保存：每 {} 轮或 {} 秒读取一次思维沉淀；自动对话{}，最多 {} 轮；协调模式{}。",
                     rounds,
                     secs,
                     if auto_cfg.enabled {
@@ -9128,7 +9643,12 @@ impl LightAgent {
                     } else {
                         i18n::t("已关闭")
                     },
-                    auto_cfg.max_rounds
+                    auto_cfg.max_rounds,
+                    if coord_enabled {
+                        i18n::t("已开启")
+                    } else {
+                        i18n::t("已关闭")
+                    }
                 ));
             }
             Err(err) => {
@@ -9137,6 +9657,7 @@ impl LightAgent {
             }
         }
         self.persist_auto_dialogue();
+        self.persist_coordination();
         cx.notify();
     }
 
@@ -9158,7 +9679,15 @@ impl LightAgent {
         let mut cfg = auto_dialogue::config_for(&self.auto_dialogue, &group_id);
         cfg.enabled = !cfg.enabled;
         auto_dialogue::set_config(&mut self.auto_dialogue, &group_id, cfg);
-        if !cfg.enabled {
+        if cfg.enabled {
+            let mut coord_cfg = coordination::config_for(&self.coordination, &group_id);
+            if coord_cfg.enabled {
+                coord_cfg.enabled = false;
+                coordination::set_config(&mut self.coordination, &group_id, coord_cfg);
+                self.stop_coordination_for_group(&group_id, cx);
+                self.persist_coordination();
+            }
+        } else {
             self.stop_auto_dialogue_for_group(&group_id, cx);
         }
         self.persist_auto_dialogue();
@@ -9166,6 +9695,46 @@ impl LightAgent {
             i18n::t("已开启自动对话：机器人将自主接力，并在回复中 @成员名 派活。").to_string()
         } else {
             i18n::t("已关闭自动对话。").to_string()
+        });
+        self.group_manage_error = None;
+        cx.notify();
+    }
+
+    /// 切换当前群聊的多 Agent 协调运行开关（与自动对话互斥）。
+    /// Toggles the deterministic multi-agent coordination mode (mutually exclusive with auto-dialogue).
+    fn toggle_group_coordination(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group_id) = self
+            .group_chat_view
+            .as_ref()
+            .map(|view| view.group_id.clone())
+        else {
+            return;
+        };
+        let mut cfg = coordination::config_for(&self.coordination, &group_id);
+        cfg.enabled = !cfg.enabled;
+        let enabled = cfg.enabled;
+        coordination::set_config(&mut self.coordination, &group_id, cfg);
+        if enabled {
+            let mut auto_cfg = auto_dialogue::config_for(&self.auto_dialogue, &group_id);
+            if auto_cfg.enabled {
+                auto_cfg.enabled = false;
+                auto_dialogue::set_config(&mut self.auto_dialogue, &group_id, auto_cfg);
+                self.stop_auto_dialogue_for_group(&group_id, cx);
+                self.persist_auto_dialogue();
+            }
+        } else {
+            self.stop_coordination_for_group(&group_id, cx);
+        }
+        self.persist_coordination();
+        self.group_manage_notice = Some(if enabled {
+            i18n::t("已开启协调运行：机器人按规划 / 执行 / 验收角色与 DAG 节点协作。").to_string()
+        } else {
+            i18n::t("已关闭协调运行。").to_string()
         });
         self.group_manage_error = None;
         cx.notify();
@@ -9449,6 +10018,8 @@ impl LightAgent {
         self.persist_memory_reads();
         auto_dialogue::remove_bot(&mut self.auto_dialogue, &removed_id);
         self.persist_auto_dialogue();
+        coordination::remove_bot(&mut self.coordination, &removed_id);
+        self.persist_coordination();
         self.schedules
             .schedules
             .retain(|schedule| schedule.bot_id != removed_id);
@@ -10682,11 +11253,8 @@ impl LightAgent {
     fn open_studio(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.user_action("打开工作台");
         self.enter_studio(self.studio_tab, cx);
-        if self.studio_tab == StudioTab::Lac {
-            self.lac_enter(window, cx);
-        }
         if self.studio_tab == StudioTab::Cli {
-            self.cli_enter(window, cx);
+            self.enter_cli_target(window, cx);
         }
     }
 
@@ -10717,7 +11285,6 @@ impl LightAgent {
                 }
             }
             StudioTab::Tasks => {}
-            StudioTab::Lac => {}
             StudioTab::Cli => {}
             StudioTab::Memory => {
                 self.memory_dir.clear();
@@ -10881,15 +11448,11 @@ impl LightAgent {
             StudioTab::Tasks => "切换任务队列标签",
             StudioTab::CliUpdates => "切换 CLI 更新标签",
             StudioTab::Memory => "切换思维沉淀标签",
-            StudioTab::Lac => "切换 lac 控制标签",
             StudioTab::Cli => "切换 CLI 控制标签",
         });
         self.enter_studio(tab, cx);
-        if tab == StudioTab::Lac {
-            self.lac_enter(window, cx);
-        }
         if tab == StudioTab::Cli {
-            self.cli_enter(window, cx);
+            self.enter_cli_target(window, cx);
         }
     }
 
@@ -13506,7 +14069,7 @@ impl LightAgent {
                     .max_w(px(240.0))
                     .px(px(8.0))
                     .py(px(3.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(pal().line))
                     .bg(rgb(pal().surface))
@@ -13664,10 +14227,8 @@ impl LightAgent {
             )
         } else {
             (
-                i18n::t(
-                    "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · lac 控制 · CLI 控制",
-                )
-                .to_string(),
+                i18n::t("凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · CLI 控制")
+                    .to_string(),
                 pal().accent,
                 pal().accent_soft,
             )
@@ -13681,7 +14242,7 @@ impl LightAgent {
             .px(px(8.0))
             .py(px(8.0))
             .mb(px(6.0))
-            .rounded_xl()
+            .rounded_md()
             .cursor_pointer()
             .bg(if active {
                 rgb(soft)
@@ -13703,7 +14264,7 @@ impl LightAgent {
                     .justify_center()
                     .flex_shrink_0()
                     .size(px(28.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .bg(rgb(if active { tint } else { pal().soft }))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -13765,7 +14326,7 @@ impl LightAgent {
             .min_w_0()
             .px(px(8.0))
             .py(px(8.0))
-            .rounded_xl()
+            .rounded_md()
             .cursor_pointer()
             .bg(if selected {
                 rgb(pal().surface)
@@ -13797,7 +14358,7 @@ impl LightAgent {
                     .items_center()
                     .justify_center()
                     .p(px(2.0))
-                    .rounded_xl()
+                    .rounded_md()
                     .cursor_pointer()
                     .hover(move |style| style.bg(rgb(pal().soft)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -13887,7 +14448,7 @@ impl LightAgent {
                     .justify_center()
                     .size(px(22.0))
                     .flex_shrink_0()
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(pal().line_soft))
                     .bg(rgb(pal().surface))
@@ -13921,10 +14482,12 @@ impl LightAgent {
             .border_r_1()
             .border_color(rgb(pal().line_soft))
             .px(px(12.0))
-            .pt(px(16.0))
+            .pt(px(0.0))
             .pb(px(12.0))
+            .child(questui::gold_top_accent())
             .child(
                 div()
+                    .pt(px(16.0))
                     .relative()
                     .flex()
                     .items_center()
@@ -13945,7 +14508,7 @@ impl LightAgent {
                         )
                     })
                     .when(pal().warp, |this| {
-                        this.rounded_xl()
+                        this.rounded_md()
                             .overflow_hidden()
                             .child(warp_starfield("sidebar-warp-stars"))
                     })
@@ -13976,12 +14539,13 @@ impl LightAgent {
                                     .justify_center()
                                     .size(px(34.0))
                                     .flex_shrink_0()
-                                    .rounded_xl()
+                                    .rounded_md()
                                     .bg(accent_gradient())
-                                    .shadow(soft_shadow(0.24, 12.0, 4.0))
+                                    .shadow(questui::active_glow())
                                     .text_size(px(16.0))
+                                    .font_family(questui::headline_font())
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(pal().accent_ink))
+                                    .text_color(rgb(questui::BG))
                                     .child("I"),
                             )
                             .child(
@@ -13989,12 +14553,11 @@ impl LightAgent {
                                     .flex()
                                     .flex_col()
                                     .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(15.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("IsMe"),
-                                    )
+                                    .child(questui::headline(
+                                        "IsMe",
+                                        questui::TYPE_SCALE[4],
+                                        FontWeight::BOLD,
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(11.0))
@@ -14011,7 +14574,7 @@ impl LightAgent {
                             .justify_center()
                             .size(px(24.0))
                             .flex_shrink_0()
-                            .rounded_lg()
+                            .rounded_sm()
                             .border_1()
                             .border_color(rgb(pal().line))
                             .bg(rgb(pal().sidebar))
@@ -14077,7 +14640,7 @@ impl LightAgent {
                 .px(px(metrics.pad_x))
                 .py(px(metrics.pad_y))
                 .mb(px(2.0))
-                .rounded_lg()
+                .rounded_sm()
                 .border_1()
                 .border_color(rgb(if active {
                     pal().accent
@@ -14116,7 +14679,7 @@ impl LightAgent {
                         .items_center()
                         .justify_center()
                         .size(px(metrics.action))
-                        .rounded_lg()
+                        .rounded_sm()
                         .cursor_pointer()
                         .text_size(px(metrics.action_font))
                         .text_color(rgb(pal().accent))
@@ -14134,7 +14697,7 @@ impl LightAgent {
                         .justify_center()
                         .px(px(metrics.chip_px))
                         .py(px(metrics.chip_py))
-                        .rounded_lg()
+                        .rounded_sm()
                         .cursor_pointer()
                         .border_1()
                         .border_color(rgb(if armed { pal().danger } else { pal().line }))
@@ -14201,15 +14764,17 @@ impl LightAgent {
                     .w_full()
                     .py(px(9.0))
                     .mb(px(6.0))
-                    .rounded_xl()
+                    .rounded_sm()
                     .border_1()
-                    .border_color(rgb(pal().ok_line))
-                    .bg(rgb(pal().accent_soft))
+                    .border_color(rgb(questui::GOLD))
+                    .bg(rgb(questui::GOLD).opacity(0.10))
                     .text_size(px(12.5))
+                    .font_family(questui::headline_font())
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(pal().accent))
+                    .text_color(rgb(questui::GOLD_BRIGHT))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(pal().ok_soft)).border_color(rgb(pal().accent)))
+                    .shadow(questui::button_shadow())
+                    .hover(|style| style.bg(rgb(questui::GOLD).opacity(0.22)))
                     .on_click(cx.listener(Self::open_create))
                     .child(i18n::t("＋ 新建机器人")),
             )
@@ -14223,18 +14788,19 @@ impl LightAgent {
                     .w_full()
                     .py(px(9.0))
                     .mb(px(6.0))
-                    .rounded_xl()
+                    .rounded_sm()
                     .border_1()
-                    .border_color(rgb(pal().line))
-                    .bg(rgb(pal().soft))
+                    .border_color(rgb(questui::BORDER))
+                    .bg(rgb(questui::ELEVATED))
                     .text_size(px(12.5))
+                    .font_family(questui::headline_font())
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(pal().ink))
+                    .text_color(rgb(questui::PARCHMENT))
                     .cursor_pointer()
                     .hover(|style| {
                         style
-                            .bg(rgb(pal().brand_bg))
-                            .border_color(rgb(pal().accent))
+                            .bg(rgb(questui::GOLD).opacity(0.14))
+                            .border_color(rgb(questui::GOLD))
                     })
                     .on_click(cx.listener(Self::open_create_group))
                     .child(i18n::t("＋ 创建群聊")),
@@ -14295,7 +14861,7 @@ impl LightAgent {
                 .justify_center()
                 .size(px(34.0))
                 .flex_shrink_0()
-                .rounded_xl()
+                .rounded_md()
                 .border_1()
                 .border_color(if active {
                     rgb(pal().line)
@@ -14333,7 +14899,7 @@ impl LightAgent {
                     .items_center()
                     .justify_center()
                     .size(px(32.0))
-                    .rounded_xl()
+                    .rounded_md()
                     .bg(rgb(pal().brand_bg))
                     .border_1()
                     .border_color(rgb(pal().line))
@@ -14389,7 +14955,7 @@ impl LightAgent {
                     .justify_center()
                     .size(px(40.0))
                     .flex_shrink_0()
-                    .rounded_xl()
+                    .rounded_md()
                     .cursor_pointer()
                     .border_1()
                     .border_color(rgb(if active {
@@ -14463,7 +15029,7 @@ impl LightAgent {
                     .justify_center()
                     .size(px(40.0))
                     .flex_shrink_0()
-                    .rounded_xl()
+                    .rounded_md()
                     .cursor_pointer()
                     .border_1()
                     .border_color(border)
@@ -14517,7 +15083,7 @@ impl LightAgent {
                 .justify_center()
                 .size(px(34.0))
                 .flex_shrink_0()
-                .rounded_xl()
+                .rounded_md()
                 .border_1()
                 .border_color(rgb(pal().line))
                 .bg(rgb(pal().sidebar))
@@ -14562,9 +15128,9 @@ impl LightAgent {
             .items_center()
             .justify_center()
             .size(px(64.0))
-            .rounded_2xl()
+            .rounded_lg()
             .bg(accent_gradient())
-            .shadow(soft_shadow(0.26, 24.0, 10.0))
+            .shadow(questui::modal_shadow())
             .text_size(px(30.0))
             .font_weight(FontWeight::BOLD)
             .text_color(rgb(pal().accent_ink))
@@ -14594,7 +15160,7 @@ impl LightAgent {
                             .max_w(px(580.0))
                             .px(px(38.0))
                             .py(px(36.0))
-                            .rounded_2xl()
+                            .rounded_lg()
                             .border_1()
                             .border_color(rgb(pal().line_soft))
                             .bg(rgb(pal().surface))
@@ -14606,7 +15172,7 @@ impl LightAgent {
                                         .w_full()
                                         .h(px(40.0))
                                         .mb(px(6.0))
-                                        .rounded_xl()
+                                        .rounded_md()
                                         .overflow_hidden()
                                         .border_1()
                                         .border_color(rgb(0xCFDFEE))
@@ -14620,7 +15186,7 @@ impl LightAgent {
                                         .w_full()
                                         .h(px(96.0))
                                         .mb(px(6.0))
-                                        .rounded_xl()
+                                        .rounded_md()
                                         .overflow_hidden()
                                         .border_1()
                                         .border_color(rgb(0x3C4B85))
@@ -14634,7 +15200,7 @@ impl LightAgent {
                                         .w_full()
                                         .h(px(40.0))
                                         .mb(px(6.0))
-                                        .rounded_xl()
+                                        .rounded_md()
                                         .overflow_hidden()
                                         .border_1()
                                         .border_color(rgb(0xE3D9F0))
@@ -14743,7 +15309,7 @@ impl LightAgent {
             .gap(px(12.0))
             .w_full()
             .p(px(20.0))
-            .rounded_xl()
+            .rounded_md()
             .border_1()
             .border_color(rgb(pal().line))
             .bg(rgb(pal().surface))
@@ -14764,7 +15330,7 @@ impl LightAgent {
                             .min_w_0()
                             .px(px(10.0))
                             .py(px(7.0))
-                            .rounded_lg()
+                            .rounded_sm()
                             .border_1()
                             .border_color(rgb(pal().line))
                             .bg(rgb(pal().paper))
@@ -14919,7 +15485,7 @@ impl LightAgent {
             .gap(px(10.0))
             .w_full()
             .p(px(16.0))
-            .rounded_xl()
+            .rounded_md()
             .border_1()
             .border_color(rgb(pal().line))
             .bg(rgb(pal().surface))
@@ -14981,7 +15547,7 @@ impl LightAgent {
                 .gap(px(14.0))
                 .w_full()
                 .p(px(16.0))
-                .rounded_xl()
+                .rounded_md()
                 .border_1()
                 .border_color(rgb(pal().line))
                 .bg(rgb(pal().surface))
@@ -15084,7 +15650,7 @@ impl LightAgent {
             .gap(px(6.0))
             .w_full()
             .p(px(16.0))
-            .rounded_xl()
+            .rounded_md()
             .border_1()
             .border_color(rgb(pal().danger_line))
             .bg(rgb(pal().danger_soft))
@@ -15379,6 +15945,147 @@ impl LightAgent {
 
     /// 渲染微信群聊页：成员、消息气泡与群内输入框。
     /// Renders the WeChat-style group chat: members, message bubbles and composer.
+    /// 渲染群聊页顶部的多 Agent 协调运行条（DAG 节点、驳回计数与停止按钮）。
+    /// Renders the live coordination run strip at the top of a group chat.
+    fn render_coordination_strip(&self, group_id: &str, cx: &mut Context<Self>) -> Option<Div> {
+        let cfg = coordination::config_for(&self.coordination, group_id);
+        if !cfg.enabled {
+            return None;
+        }
+        let active = coordination::active_run(&self.coordination, group_id).cloned();
+        let display_run = active.clone().or_else(|| {
+            self.coordination
+                .runs
+                .iter()
+                .rev()
+                .find(|run| run.group_id == group_id)
+                .cloned()
+        });
+        let recent: Vec<coordination::CoordinationEvent> = self
+            .coordination
+            .events
+            .iter()
+            .rev()
+            .filter(|event| event.group_id == group_id)
+            .take(if active.is_some() { 3 } else { 1 })
+            .cloned()
+            .collect();
+        if display_run.is_none() && recent.is_empty() {
+            return None;
+        }
+        let headline = if let Some(run) = &active {
+            let done = run
+                .nodes
+                .iter()
+                .filter(|node| node.status == coordination::NodeStatus::Done)
+                .count();
+            trf!(
+                "协调运行 · 节点 {}/{} · 驳回 {} · 上限 {} 节点 / 深度 {}",
+                done,
+                run.nodes.len(),
+                run.consecutive_rejects,
+                cfg.max_nodes,
+                cfg.max_depth
+            )
+        } else if let Some(run) = &display_run {
+            let done = run
+                .nodes
+                .iter()
+                .filter(|node| node.status == coordination::NodeStatus::Done)
+                .count();
+            trf!(
+                "协调运行已结束 · 节点 {}/{} · 可对终态节点手动重试",
+                done,
+                run.nodes.len()
+            )
+        } else {
+            i18n::t("协调运行待命 · 发送群消息后按 DAG 派发并同步进度").to_string()
+        };
+        let mut strip = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .px(px(20.0))
+            .py(px(7.0))
+            .border_b_1()
+            .border_color(rgb(pal().line_soft))
+            .border_t_2()
+            .border_color(rgb(questui::GOLD))
+            .bg(rgb(pal().accent_soft));
+        let mut top = div().flex().items_center().gap(px(10.0)).child(
+            div()
+                .font_family(questui::headline_font())
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(pal().accent))
+                .child(headline),
+        );
+        if active.is_some() {
+            let stop_id = group_id.to_string();
+            top = top.child(
+                btn_subtle(div().id("group-coord-stop").child(i18n::t("停止"))).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.stop_coordination_for_group(&stop_id, cx);
+                    }),
+                ),
+            );
+        }
+        strip = strip.child(top);
+        if let Some(run) = &display_run {
+            let mut chips = div().flex().flex_wrap().gap(px(5.0));
+            for node in &run.nodes {
+                let mut chip = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded_sm()
+                    .bg(rgb(pal().soft))
+                    .text_size(px(10.0))
+                    .text_color(rgb(pal().muted))
+                    .child(format!(
+                        "{}:{}",
+                        config::clip_chars(&node.title, 40),
+                        node.status.label()
+                    ));
+                if !node.status.is_active() {
+                    let retry_run = run.id.clone();
+                    let retry_node = node.id.clone();
+                    chip = chip.child(
+                        btn_subtle(
+                            div()
+                                .id(format!("coord-retry-{}", node.id))
+                                .child(i18n::t("重试")),
+                        )
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .text_size(px(10.0))
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _window, cx| {
+                                this.retry_coordination_node(&retry_run, &retry_node, cx);
+                            },
+                        )),
+                    );
+                }
+                chips = chips.child(chip);
+            }
+            strip = strip.child(chips);
+        }
+        for event in recent {
+            let run = display_run.as_ref().filter(|run| run.id == event.chain_id);
+            let line = coordination::format_run_line(&event, run);
+            strip = strip.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(pal().muted))
+                    .truncate()
+                    .child(format!("{} {}", config::format_local_time(event.at), line)),
+            );
+        }
+        Some(strip)
+    }
+
     /// 渲染群聊页顶部的自动对话实时进度条（有运行链路或最近事件时显示）。
     /// Renders the live auto-dialogue progress strip at the top of a group chat.
     fn render_auto_progress_strip(&self, group_id: &str, cx: &mut Context<Self>) -> Option<Div> {
@@ -15644,7 +16351,7 @@ impl LightAgent {
                         .mb(px(10.0))
                         .px(px(12.0))
                         .py(px(6.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .bg(rgb(pal().amber_soft))
                         .text_size(px(10.5))
                         .text_color(rgb(pal().warn_ink))
@@ -15692,7 +16399,7 @@ impl LightAgent {
                         .max_w(px(560.0))
                         .px(px(12.0))
                         .py(px(8.0))
-                        .rounded_xl()
+                        .rounded_md()
                         .border_1()
                         .border_color(if mine {
                             rgb(pal().accent)
@@ -15833,7 +16540,7 @@ impl LightAgent {
             .flex_shrink_0()
             .h(px(44.0))
             .px(px(12.0))
-            .rounded_xl()
+            .rounded_md()
             .border_1()
             .border_color(rgb(pal().line))
             .bg(rgb(pal().surface))
@@ -15880,7 +16587,7 @@ impl LightAgent {
                 div()
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .bg(rgb(pal().danger_soft))
                     .border_1()
                     .border_color(rgb(pal().danger_line))
@@ -15899,7 +16606,7 @@ impl LightAgent {
                 div()
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .bg(rgb(pal().ok_soft))
                     .border_1()
                     .border_color(rgb(pal().ok_line))
@@ -15929,7 +16636,7 @@ impl LightAgent {
                         .flex_shrink_0()
                         .h(px(44.0))
                         .px(px(20.0))
-                        .rounded_xl()
+                        .rounded_md()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(pal().accent_ink));
@@ -15955,6 +16662,10 @@ impl LightAgent {
             .bg(rgb(pal().paper))
             .child(header)
             .child(member_strip)
+            .when_some(
+                self.render_coordination_strip(&group_id, cx),
+                |this, strip| this.child(strip),
+            )
             .when_some(
                 self.render_auto_progress_strip(&group_id, cx),
                 |this, strip| this.child(strip),
@@ -16206,7 +16917,7 @@ impl LightAgent {
                     .flex_shrink_0()
                     .px(px(5.0))
                     .py(px(2.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(pal().line))
                     .bg(rgb(pal().surface))
@@ -16224,7 +16935,7 @@ impl LightAgent {
                     .flex_shrink_0()
                     .px(px(5.0))
                     .py(px(2.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(if self.workspace_create_open {
                         rgb(pal().accent)
@@ -16255,7 +16966,7 @@ impl LightAgent {
                     .flex_shrink_0()
                     .px(px(5.0))
                     .py(px(2.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .text_size(px(9.5))
                     .text_color(rgb(pal().faint))
                     .cursor_pointer()
@@ -16376,7 +17087,7 @@ impl LightAgent {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .font_family("Menlo")
+                                                .font_family(questui::mono_font())
                                                 .text_size(px(9.0))
                                                 .text_color(rgb(if change.adds > 0 {
                                                     pal().accent
@@ -16388,7 +17099,7 @@ impl LightAgent {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .font_family("Menlo")
+                                                .font_family(questui::mono_font())
                                                 .text_size(px(9.0))
                                                 .text_color(rgb(if change.dels > 0 {
                                                     pal().danger
@@ -16504,7 +17215,7 @@ impl LightAgent {
                                 .items_center()
                                 .justify_center()
                                 .size(px(20.0))
-                                .rounded_lg()
+                                .rounded_sm()
                                 .cursor_pointer()
                                 .text_size(px(11.0))
                                 .text_color(rgb(pal().muted))
@@ -16521,7 +17232,7 @@ impl LightAgent {
                                 .items_center()
                                 .justify_center()
                                 .size(px(20.0))
-                                .rounded_lg()
+                                .rounded_sm()
                                 .cursor_pointer()
                                 .text_size(px(11.0))
                                 .text_color(rgb(pal().muted))
@@ -16535,7 +17246,7 @@ impl LightAgent {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .font_family("Menlo")
+                        .font_family(questui::mono_font())
                         .text_size(px(10.5))
                         .text_color(rgb(pal().faint))
                         .child(trf!("{} 行", content.total_lines)),
@@ -16581,7 +17292,7 @@ impl LightAgent {
                                     .w_full()
                                     .h(px(CONTENT_ROW_H))
                                     .bg(rgb(pal().paper))
-                                    .font_family("Menlo")
+                                    .font_family(questui::mono_font())
                                     .text_size(px(10.5))
                                     .child(
                                         div()
@@ -16849,6 +17560,8 @@ impl LightAgent {
             .py(px(16.0))
             .border_b_1()
             .border_color(rgb(pal().line_soft))
+            .border_t_2()
+            .border_color(rgb(questui::GOLD))
             .bg(rgb(pal().paper))
             .child(
                 div()
@@ -16866,7 +17579,7 @@ impl LightAgent {
                             .items_center()
                             .justify_center()
                             .p(px(2.0))
-                            .rounded_xl()
+                            .rounded_md()
                             .cursor_pointer()
                             .hover(move |style| style.bg(rgb(pal().soft)))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -16926,7 +17639,7 @@ impl LightAgent {
             .mx(px(24.0))
             .mt(px(14.0))
             .p(px(14.0))
-            .rounded_xl()
+            .rounded_md()
             .border_1()
             .border_color(rgb(pal().warn_line))
             .bg(rgb(pal().amber_soft))
@@ -17003,7 +17716,7 @@ impl LightAgent {
             .mx(px(24.0))
             .mt(px(14.0))
             .p(px(14.0))
-            .rounded_xl()
+            .rounded_md()
             .border_1()
             .border_color(rgb(pal().warn_line))
             .bg(rgb(pal().amber_soft))
@@ -17076,14 +17789,14 @@ impl LightAgent {
                     .pl(px(12.0))
                     .pr(px(8.0))
                     .py(px(8.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .bg(rgb(pal().code_bg))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
-                            .font_family("Menlo")
+                            .font_family(questui::mono_font())
                             .text_size(px(12.0))
                             .text_color(rgb(pal().code_text))
                             .whitespace_nowrap()
@@ -17095,7 +17808,7 @@ impl LightAgent {
                             .flex_shrink_0()
                             .px(px(10.0))
                             .py(px(5.0))
-                            .rounded_lg()
+                            .rounded_sm()
                             .bg(rgb(pal().soft))
                             .text_color(rgb(pal().code_text))
                             .text_size(px(11.5))
@@ -17147,7 +17860,7 @@ impl LightAgent {
                         .flex_shrink_0()
                         .px(px(11.0))
                         .py(px(6.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_1()
                         .border_color(rgb(pal().warn_line))
                         .bg(rgb(pal().surface))
@@ -17304,7 +18017,7 @@ impl LightAgent {
                     .gap(px(6.0))
                     .px(px(10.0))
                     .py(px(6.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(pal().line))
                     .bg(rgb(pal().surface))
@@ -17321,7 +18034,7 @@ impl LightAgent {
                     )
                     .child(
                         div()
-                            .font_family("Menlo")
+                            .font_family(questui::mono_font())
                             .text_size(px(11.0))
                             .text_color(rgb(pal().muted))
                             .truncate()
@@ -17419,11 +18132,11 @@ impl LightAgent {
                         .w_full()
                         .px(px(10.0))
                         .py(px(8.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .bg(rgb(pal().soft))
                         .border_1()
                         .border_color(rgb(pal().line_soft))
-                        .font_family("Menlo")
+                        .font_family(questui::mono_font())
                         .text_size(px(12.0))
                         .line_height(px(18.0))
                         .text_color(rgb(pal().ink))
@@ -17462,7 +18175,7 @@ impl LightAgent {
                             .max_w(px(620.0))
                             .px(px(15.0))
                             .py(px(10.0))
-                            .rounded_2xl()
+                            .rounded_lg()
                             .rounded_br_sm()
                             .bg(rgb(pal().user_bubble))
                             .shadow(soft_shadow(0.07, 12.0, 3.0))
@@ -17525,7 +18238,7 @@ impl LightAgent {
                     .min_w_0()
                     .px(px(16.0))
                     .py(px(13.0))
-                    .rounded_2xl()
+                    .rounded_lg()
                     .rounded_bl_sm()
                     .bg(rgb(pal().surface))
                     .border_1()
@@ -17550,7 +18263,7 @@ impl LightAgent {
                             .gap(px(4.0))
                             .px(px(10.0))
                             .py(px(8.0))
-                            .rounded_lg()
+                            .rounded_sm()
                             .bg(rgb(pal().amber_soft))
                             .border_1()
                             .border_color(rgb(pal().warn_line))
@@ -17562,7 +18275,7 @@ impl LightAgent {
                                     .gap(px(8.0))
                                     .child(
                                         div()
-                                            .font_family("Menlo")
+                                            .font_family(questui::mono_font())
                                             .text_size(px(10.5))
                                             .text_color(rgb(pal().amber_ink))
                                             .child("stderr"),
@@ -17600,7 +18313,7 @@ impl LightAgent {
                             )
                             .child(
                                 div()
-                                    .font_family("Menlo")
+                                    .font_family(questui::mono_font())
                                     .text_size(px(11.5))
                                     .line_height(px(17.0))
                                     .text_color(rgb(pal().warn_ink))
@@ -17723,24 +18436,8 @@ impl LightAgent {
             .is_some_and(|slot| slot.is_some());
         let bot_busy = self.bot_busy(self.selected);
         let action = if bot_running {
-            div()
-                .id("stop-run")
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .h(px(44.0))
-                .px(px(18.0))
-                .rounded_xl()
-                .bg(rgb(pal().danger))
-                .shadow(soft_shadow(0.18, 12.0, 4.0))
-                .text_color(rgb(pal().paper))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(pal().danger_hover)))
+            btn_danger(div().id("stop-run").flex_shrink_0().child(i18n::t("停止")))
                 .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.stop_run(cx)))
-                .child(i18n::t("停止"))
         } else if distilling_this {
             div()
                 .id("cancel-distill")
@@ -17750,7 +18447,7 @@ impl LightAgent {
                 .flex_shrink_0()
                 .h(px(44.0))
                 .px(px(18.0))
-                .rounded_xl()
+                .rounded_md()
                 .border_1()
                 .border_color(rgb(pal().warn_line))
                 .bg(rgb(pal().amber_soft))
@@ -17771,13 +18468,13 @@ impl LightAgent {
                 .flex_shrink_0()
                 .h(px(44.0))
                 .px(px(20.0))
-                .rounded_xl()
+                .rounded_md()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(pal().accent_ink));
             if can_send {
                 base.bg(accent_gradient())
-                    .shadow(soft_shadow(0.2, 12.0, 4.0))
+                    .shadow(questui::card_shadow())
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(pal().accent_hover)))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -17903,7 +18600,7 @@ impl LightAgent {
                 div()
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .bg(rgb(pal().danger_soft))
                     .border_1()
                     .border_color(rgb(pal().danger_line))
@@ -17925,7 +18622,7 @@ impl LightAgent {
                 .gap(px(8.0))
                 .px(px(12.0))
                 .py(px(8.0))
-                .rounded_lg()
+                .rounded_sm()
                 .bg(rgb(pal().ok_soft))
                 .border_1()
                 .border_color(rgb(pal().ok_line))
@@ -17978,7 +18675,7 @@ impl LightAgent {
                     .items_center()
                     .px(px(8.0))
                     .py(px(3.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .text_size(px(11.0))
                     .line_height(px(15.0))
@@ -18033,7 +18730,7 @@ impl LightAgent {
             .items_center()
             .px(px(8.0))
             .py(px(3.0))
-            .rounded_lg()
+            .rounded_sm()
             .border_1()
             .text_size(px(11.0))
             .line_height(px(15.0))
@@ -18109,7 +18806,7 @@ impl LightAgent {
                 .overflow_y_scroll()
                 .track_scroll(&self.chat_memory_scroll)
                 .p(px(10.0))
-                .rounded_xl()
+                .rounded_md()
                 .border_1()
                 .border_color(rgb(pal().line_soft))
                 .bg(rgb(pal().paper));
@@ -18244,7 +18941,7 @@ impl LightAgent {
             .flex_shrink_0()
             .h(px(44.0))
             .px(px(12.0))
-            .rounded_xl()
+            .rounded_md()
             .border_1()
             .border_color(rgb(pal().line))
             .bg(rgb(pal().surface))
@@ -18331,19 +19028,10 @@ impl LightAgent {
                     .filter(|entry| !entry.is_dir)
                     .count()
             ),
-            StudioTab::Lac => {
-                if self.lac.running.is_some() {
-                    i18n::t("正在执行 lac 命令…").to_string()
-                } else {
-                    match &self.lac.detection {
-                        Some(det) if det.found => trf!("lac 控制 · {}", det.detail),
-                        Some(_) => i18n::t("lac 未安装").to_string(),
-                        None => i18n::t("lac 控制中心").to_string(),
-                    }
-                }
-            }
             StudioTab::Cli => {
-                if self.cli.running.is_some() {
+                if self.cli.provider == Provider::Lac {
+                    self.lac_summary()
+                } else if self.cli.running.is_some() {
                     i18n::t("正在执行 CLI 命令…").to_string()
                 } else {
                     match &self.cli.detection {
@@ -18358,8 +19046,21 @@ impl LightAgent {
         }
     }
 
-    /// 渲染合并工作台：统一头部（返回对话 + 五标签）与当前标签内容。
-    /// Renders the combined studio window: unified header (back to chat + five tabs) and active tab body.
+    /// lac 控制目标的头部摘要（命令执行状态或检测结果）。
+    /// Header summary of the lac control target (running command or detection status).
+    fn lac_summary(&self) -> String {
+        if self.lac.running.is_some() {
+            return i18n::t("正在执行 lac 命令…").to_string();
+        }
+        match &self.lac.detection {
+            Some(det) if det.found => trf!("lac 控制 · {}", det.detail),
+            Some(_) => i18n::t("lac 未安装").to_string(),
+            None => i18n::t("lac 控制中心").to_string(),
+        }
+    }
+
+    /// 渲染合并工作台：统一头部（返回对话 + 六标签，CLI 控制下平列四个控制目标）与当前标签内容。
+    /// Renders the combined studio window: unified header (back to chat + six tabs, four peer CLI targets under CLI control) and active tab body.
     fn render_studio(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let summary = self.studio_summary();
         let tab_button = |tab: StudioTab| {
@@ -18426,17 +19127,14 @@ impl LightAgent {
                         .on_click(cx.listener(Self::refresh_memory)),
                 );
             }
-            StudioTab::Lac => {
-                top_row = top_row.child(
-                    btn_ghost(div().id("refresh-lac").child(i18n::t("刷新")))
-                        .on_click(cx.listener(Self::lac_refresh)),
-                );
-            }
             StudioTab::Cli => {
-                top_row = top_row.child(
+                top_row = top_row.child(if self.cli.provider == Provider::Lac {
+                    btn_ghost(div().id("refresh-lac").child(i18n::t("刷新")))
+                        .on_click(cx.listener(Self::lac_refresh))
+                } else {
                     btn_ghost(div().id("refresh-cli").child(i18n::t("刷新")))
-                        .on_click(cx.listener(Self::cli_refresh)),
-                );
+                        .on_click(cx.listener(Self::cli_refresh))
+                });
             }
             _ => {}
         }
@@ -18452,9 +19150,8 @@ impl LightAgent {
             .child(tab_button(StudioTab::Tasks))
             .child(tab_button(StudioTab::CliUpdates))
             .child(tab_button(StudioTab::Memory))
-            .child(tab_button(StudioTab::Lac))
             .child(tab_button(StudioTab::Cli));
-        let header = div()
+        let mut header = div()
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -18463,6 +19160,9 @@ impl LightAgent {
             .bg(rgb(pal().paper))
             .child(top_row)
             .child(tabs_row);
+        if self.studio_tab == StudioTab::Cli {
+            header = header.child(self.render_cli_provider_row(cx));
+        }
 
         div()
             .flex()
@@ -18479,8 +19179,13 @@ impl LightAgent {
                 StudioTab::Tasks => self.render_tasks(cx).into_any_element(),
                 StudioTab::CliUpdates => self.render_cli_updates(cx).into_any_element(),
                 StudioTab::Memory => self.render_memory(cx).into_any_element(),
-                StudioTab::Lac => self.render_lac(cx).into_any_element(),
-                StudioTab::Cli => self.render_cli(cx).into_any_element(),
+                StudioTab::Cli => {
+                    if self.cli.provider == Provider::Lac {
+                        self.render_lac(cx).into_any_element()
+                    } else {
+                        self.render_cli(cx).into_any_element()
+                    }
+                }
             })
     }
 
@@ -18504,7 +19209,7 @@ impl LightAgent {
                 .id(id)
                 .px(px(8.0))
                 .py(px(4.0))
-                .rounded_lg()
+                .rounded_sm()
                 .border_1()
                 .border_color(rgb(if active {
                     pal().accent
@@ -18565,7 +19270,7 @@ impl LightAgent {
                         .items_center()
                         .justify_center()
                         .size(px(28.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_1()
                         .border_color(rgb(if is_selected {
                             pal().accent
@@ -18596,7 +19301,7 @@ impl LightAgent {
             legend = legend.child(
                 div()
                     .size(px(10.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(pal().line))
                     .bg(rgb(usage_level_color(level))),
@@ -18629,7 +19334,7 @@ impl LightAgent {
                         div()
                             .px(px(5.0))
                             .py(px(1.0))
-                            .rounded_lg()
+                            .rounded_sm()
                             .bg(rgb(pal().soft))
                             .text_size(px(9.5))
                             .text_color(rgb(pal().muted))
@@ -18715,11 +19420,11 @@ impl LightAgent {
             .max_h(px(620.0))
             .overflow_y_scroll()
             .p(px(20.0))
-            .rounded_2xl()
+            .rounded_lg()
             .border_1()
             .border_color(rgb(pal().line))
             .bg(rgb(pal().paper))
-            .shadow(soft_shadow(0.28, 24.0, 6.0))
+            .shadow(questui::modal_shadow())
             .on_click(cx.listener(|_: &mut Self, _: &ClickEvent, _window, cx| {
                 cx.stop_propagation();
             }))
@@ -18762,7 +19467,7 @@ impl LightAgent {
                     .flex_col()
                     .gap(px(4.0))
                     .p(px(10.0))
-                    .rounded_xl()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(pal().line_soft))
                     .bg(rgb(pal().surface))
@@ -18942,11 +19647,11 @@ impl LightAgent {
             .gap(px(12.0))
             .w(px(640.0))
             .p(px(20.0))
-            .rounded_2xl()
+            .rounded_lg()
             .border_1()
             .border_color(rgb(pal().line))
             .bg(rgb(pal().paper))
-            .shadow(soft_shadow(0.28, 24.0, 6.0))
+            .shadow(questui::modal_shadow())
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "enter" && event.keystroke.modifiers.platform {
                     this.commit_multiline_editor(window, cx);
@@ -19033,6 +19738,7 @@ impl LightAgent {
             .collect();
         let member_count = members.len();
         let auto_cfg = auto_dialogue::config_for(&self.auto_dialogue, &group_id);
+        let coord_cfg = coordination::config_for(&self.coordination, &group_id);
         let mut rows = div().flex().flex_col().gap(px(6.0)).w_full();
         if members.is_empty() {
             rows = rows.child(
@@ -19070,7 +19776,7 @@ impl LightAgent {
                         .w_full()
                         .px(px(10.0))
                         .py(px(8.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_1()
                         .border_color(rgb(pal().line_soft))
                         .bg(rgb(pal().surface))
@@ -19158,11 +19864,11 @@ impl LightAgent {
             .max_h(px(720.0))
             .overflow_y_scroll()
             .p(px(20.0))
-            .rounded_2xl()
+            .rounded_lg()
             .border_1()
             .border_color(rgb(pal().line))
             .bg(rgb(pal().paper))
-            .shadow(soft_shadow(0.28, 24.0, 6.0))
+            .shadow(questui::modal_shadow())
             .on_click(cx.listener(|_: &mut Self, _: &ClickEvent, _window, cx| {
                 cx.stop_propagation();
             }))
@@ -19322,6 +20028,82 @@ impl LightAgent {
                             ))),
                     )
                     .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal().ink))
+                                    .child(i18n::t("多 Agent 协调运行（P2）")),
+                            )
+                            .child(
+                                btn_subtle(
+                                    div()
+                                        .id("group-coord-toggle")
+                                        .child(if coord_cfg.enabled {
+                                            i18n::t("协调运行：已开启")
+                                        } else {
+                                            i18n::t("协调运行：已关闭")
+                                        }),
+                                )
+                                .on_click(cx.listener(Self::toggle_group_coordination)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(120.0))
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(pal().muted))
+                                                    .child(i18n::t("规划机器人 ID")),
+                                            )
+                                            .child(self.coord_planner_input.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(120.0))
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(pal().muted))
+                                                    .child(i18n::t("验收机器人 ID")),
+                                            )
+                                            .child(self.coord_verifier_input.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(140.0))
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(pal().muted))
+                                                    .child(i18n::t("执行机器人 ID（逗号分隔）")),
+                                            )
+                                            .child(self.coord_workers_input.clone()),
+                                    ),
+                            )
+                            .child(hint_para(i18n::t(
+                                "开启后与自动对话互斥。群消息将启动一条 Run：按规划 / 执行 / 验收角色与 DAG 节点派发，结构化 isme-handoff 交接经 8 条校验，验收节点只认首行 PASS / FAIL，驳回带原因重试；超时、预算、连续驳回与节点 / 深度上限均由编排器硬停。角色填本群机器人的 ID。",
+                            ))),
+                    )
+                    .child(
                         btn_primary(
                             div()
                                 .id("group-manage-save")
@@ -19435,7 +20217,7 @@ impl LightAgent {
                         .w_full()
                         .px(px(10.0))
                         .py(px(6.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_1()
                         .border_color(rgb(pal().line_soft))
                         .bg(rgb(pal().surface))
@@ -19505,11 +20287,11 @@ impl LightAgent {
             .max_h(px(700.0))
             .overflow_y_scroll()
             .p(px(20.0))
-            .rounded_2xl()
+            .rounded_lg()
             .border_1()
             .border_color(rgb(pal().line))
             .bg(rgb(pal().paper))
-            .shadow(soft_shadow(0.28, 24.0, 6.0))
+            .shadow(questui::modal_shadow())
             .on_click(cx.listener(|_: &mut Self, _: &ClickEvent, _window, cx| {
                 cx.stop_propagation();
             }))
@@ -19566,7 +20348,7 @@ impl LightAgent {
                                     .min_w_0()
                                     .px(px(10.0))
                                     .py(px(6.0))
-                                    .rounded_lg()
+                                    .rounded_sm()
                                     .border_1()
                                     .border_color(rgb(pal().line))
                                     .bg(rgb(pal().code_bg))
@@ -19592,7 +20374,7 @@ impl LightAgent {
                             .gap(px(6.0))
                             .px(px(10.0))
                             .py(px(7.0))
-                            .rounded_lg()
+                            .rounded_sm()
                             .border_1()
                             .border_color(rgb(if inbound_enabled {
                                 pal().accent
@@ -19729,7 +20511,7 @@ impl LightAgent {
                     .w_full()
                     .px(px(10.0))
                     .py(px(8.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .bg(rgb(pal().soft))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(pal().accent_soft)))
@@ -19772,11 +20554,11 @@ impl LightAgent {
             .w(px(520.0))
             .max_h(px(560.0))
             .p(px(18.0))
-            .rounded_2xl()
+            .rounded_lg()
             .border_1()
             .border_color(rgb(pal().line))
             .bg(rgb(pal().paper))
-            .shadow(soft_shadow(0.28, 24.0, 6.0))
+            .shadow(questui::modal_shadow())
             .on_click(cx.listener(|_: &mut Self, _: &ClickEvent, _window, cx| {
                 cx.stop_propagation();
             }))
@@ -19804,7 +20586,7 @@ impl LightAgent {
                     .w_full()
                     .px(px(10.0))
                     .py(px(6.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(pal().accent))
                     .bg(rgb(pal().surface))
@@ -19852,7 +20634,7 @@ impl LightAgent {
                     .gap(px(10.0))
                     .w_full()
                     .p(px(28.0))
-                    .rounded_xl()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(pal().line))
                     .bg(rgb(pal().surface))
@@ -19927,7 +20709,7 @@ impl LightAgent {
                 .gap(px(12.0))
                 .w_full()
                 .p(px(18.0))
-                .rounded_2xl()
+                .rounded_lg()
                 .border_1()
                 .border_color(rgb(if skill.enabled {
                     pal().ok_line
@@ -19976,7 +20758,7 @@ impl LightAgent {
                                 .flex_shrink_0()
                                 .px(px(9.0))
                                 .py(px(5.0))
-                                .rounded_lg()
+                                .rounded_sm()
                                 .border_1()
                                 .border_color(rgb(if skill.enabled {
                                     pal().ok_line
@@ -20052,7 +20834,7 @@ impl LightAgent {
                     div()
                         .w_full()
                         .p(px(12.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_1()
                         .border_color(rgb(pal().line_soft))
                         .bg(rgb(pal().paper))
@@ -20258,7 +21040,7 @@ impl LightAgent {
                     .gap(px(4.0))
                     .w_full()
                     .p(px(14.0))
-                    .rounded_xl()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(pal().warn_line))
                     .bg(rgb(pal().amber_soft))
@@ -20304,7 +21086,7 @@ impl LightAgent {
                     .id(format!("boss-settings-provider-{index}"))
                     .px(px(8.0))
                     .py(px(3.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .text_size(px(11.0))
                     .line_height(px(15.0))
@@ -20444,7 +21226,7 @@ impl LightAgent {
                             .flex()
                             .items_center()
                             .px(px(12.0))
-                            .rounded_lg()
+                            .rounded_sm()
                             .bg(rgb(pal().accent_soft))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -20491,7 +21273,7 @@ impl LightAgent {
                     .h(px(34.0))
                     .pl(px(6.0))
                     .pr(px(12.0))
-                    .rounded_xl()
+                    .rounded_md()
                     .border_1()
                     .border_color(if text_avatar {
                         rgb(pal().accent)
@@ -20541,7 +21323,7 @@ impl LightAgent {
                     .h(px(34.0))
                     .pl(px(4.0))
                     .pr(px(12.0))
-                    .rounded_xl()
+                    .rounded_md()
                     .border_1()
                     .border_color(if selected {
                         rgb(pal().accent)
@@ -20791,7 +21573,7 @@ impl LightAgent {
                         .w_full()
                         .px(px(12.0))
                         .py(px(9.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_1()
                         .border_color(rgb(pal().line))
                         .bg(rgb(pal().surface))
@@ -20850,7 +21632,7 @@ impl LightAgent {
                     .w_full()
                     .min_h_0()
                     .max_h(px(320.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(pal().line))
                     .bg(rgb(pal().surface))
@@ -21177,7 +21959,7 @@ impl LightAgent {
                         .items_center()
                         .px(px(9.0))
                         .py(px(4.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_1()
                         .text_size(px(11.5))
                         .line_height(px(16.0))
@@ -21436,7 +22218,7 @@ impl LightAgent {
                 .w_full()
                 .px(px(12.0))
                 .py(px(10.0))
-                .rounded_2xl()
+                .rounded_lg()
                 .bg(rgb(pal().surface))
                 .border_1()
                 .border_color(rgb(pal().line_soft))
@@ -21657,7 +22439,7 @@ impl LightAgent {
                 .w_full()
                 .px(px(14.0))
                 .py(px(12.0))
-                .rounded_2xl()
+                .rounded_lg()
                 .border_1()
                 .border_color(rgb(if status.update_available {
                     pal().warn_line
@@ -21792,7 +22574,7 @@ impl LightAgent {
                     .w_full()
                     .px(px(10.0))
                     .py(px(6.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .bg(rgb(pal().soft))
                     .child(status_pill(
                         if template.enabled {
@@ -21929,7 +22711,7 @@ impl LightAgent {
                     .w_full()
                     .px(px(10.0))
                     .py(px(8.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .bg(rgb(pal().soft))
                     .child(
                         div()
@@ -22066,7 +22848,7 @@ impl LightAgent {
                     .w_full()
                     .px(px(10.0))
                     .py(px(8.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .bg(rgb(pal().soft))
                     .child(
                         div()
@@ -22181,7 +22963,7 @@ impl LightAgent {
                     .id(format!("memory-crumb-{index}"))
                     .px(px(5.0))
                     .py(px(2.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .text_size(px(11.5))
                     .font_weight(if current {
                         FontWeight::SEMIBOLD
@@ -22219,7 +23001,7 @@ impl LightAgent {
                     .w_full()
                     .mt(px(8.0))
                     .p(px(12.0))
-                    .rounded_xl()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(pal().danger_line))
                     .bg(rgb(pal().danger_soft))
@@ -22262,7 +23044,7 @@ impl LightAgent {
                     .w_full()
                     .mt(px(8.0))
                     .p(px(14.0))
-                    .rounded_xl()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(pal().line_soft))
                     .bg(rgb(pal().paper))
@@ -22307,7 +23089,7 @@ impl LightAgent {
                 .w_full()
                 .px(px(10.0))
                 .py(px(8.0))
-                .rounded_xl()
+                .rounded_md()
                 .border_1()
                 .border_color(rgb(if selected {
                     pal().accent
@@ -22367,7 +23149,7 @@ impl LightAgent {
                             .justify_center()
                             .flex_shrink_0()
                             .size(px(30.0))
-                            .rounded_lg()
+                            .rounded_sm()
                             .bg(rgb(badge_bg))
                             .text_size(px(9.5))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -22409,7 +23191,7 @@ impl LightAgent {
                         .flex_shrink_0()
                         .px(px(7.0))
                         .py(px(3.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_1()
                         .border_color(rgb(pal().danger_line))
                         .bg(rgb(pal().danger_soft))
@@ -22433,7 +23215,7 @@ impl LightAgent {
                         .flex_shrink_0()
                         .px(px(6.0))
                         .py(px(3.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_1()
                         .border_color(rgb(pal().line))
                         .bg(rgb(pal().surface))
@@ -22464,7 +23246,7 @@ impl LightAgent {
             .w(px(330.0))
             .flex_shrink_0()
             .min_h_0()
-            .rounded_2xl()
+            .rounded_lg()
             .border_1()
             .border_color(rgb(pal().line_soft))
             .bg(rgb(pal().surface))
@@ -22490,7 +23272,7 @@ impl LightAgent {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .rounded_2xl()
+            .rounded_lg()
             .border_1()
             .border_color(rgb(pal().line_soft))
             .bg(rgb(pal().surface))
@@ -22733,7 +23515,7 @@ impl LightAgent {
                     .justify_center()
                     .px(px(11.0))
                     .py(px(6.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(pal().danger_line))
                     .bg(rgb(pal().danger_soft))
@@ -22796,7 +23578,7 @@ impl LightAgent {
                     .w_full()
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(if self.boss_error {
                         pal().danger_line
@@ -22873,7 +23655,7 @@ impl LightAgent {
                     .w_full()
                     .px(px(12.0))
                     .py(px(10.0))
-                    .rounded_xl()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(pal().line))
                     .bg(rgb(pal().surface))
@@ -22886,7 +23668,7 @@ impl LightAgent {
                             .items_center()
                             .justify_center()
                             .p(px(2.0))
-                            .rounded_xl()
+                            .rounded_md()
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(pal().soft)))
                             .on_click(cx.listener(Self::open_boss_settings))
@@ -23166,7 +23948,7 @@ impl LightAgent {
                     .min_w_0()
                     .px(px(8.0))
                     .py(px(6.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(pal().soft)))
                     .on_click(cx.listener(Self::toggle_boss_files_open))
@@ -23291,7 +24073,7 @@ impl LightAgent {
                         .on_scroll(|_, _, cx| cx.stop_propagation())
                         .px(px(8.0))
                         .py(px(6.0))
-                        .rounded_xl()
+                        .rounded_md()
                         .border_1()
                         .border_color(rgb(pal().line_soft))
                         .bg(rgb(pal().paper));
@@ -23311,7 +24093,7 @@ impl LightAgent {
                             .w_full()
                             .px(px(6.0))
                             .py(px(3.0))
-                            .rounded_lg()
+                            .rounded_sm()
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(pal().soft)))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
@@ -23355,7 +24137,7 @@ impl LightAgent {
                                 .flex_shrink_0()
                                 .px(px(6.0))
                                 .py(px(2.0))
-                                .rounded_lg()
+                                .rounded_sm()
                                 .border_1()
                                 .border_color(rgb(pal().line))
                                 .bg(rgb(pal().surface))
@@ -23379,7 +24161,7 @@ impl LightAgent {
                                 .flex_shrink_0()
                                 .px(px(6.0))
                                 .py(px(2.0))
-                                .rounded_lg()
+                                .rounded_sm()
                                 .border_1()
                                 .border_color(rgb(pal().danger_line))
                                 .bg(rgb(pal().danger_soft))
@@ -23409,7 +24191,7 @@ impl LightAgent {
                                 .flex_shrink_0()
                                 .px(px(6.0))
                                 .py(px(2.0))
-                                .rounded_lg()
+                                .rounded_sm()
                                 .border_1()
                                 .border_color(rgb(pal().line))
                                 .bg(rgb(pal().surface))
@@ -23458,7 +24240,7 @@ impl LightAgent {
                 .flex_shrink_0()
                 .px(px(10.0))
                 .py(px(6.0))
-                .rounded_lg()
+                .rounded_sm()
                 .border_1()
                 .border_color(rgb(pal().line))
                 .bg(rgb(pal().paper))
@@ -23546,7 +24328,7 @@ impl LightAgent {
                         .flex_shrink_0()
                         .px(px(6.0))
                         .py(px(3.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_1()
                         .border_color(rgb(pal().danger_line))
                         .bg(rgb(pal().danger_soft))
@@ -23570,7 +24352,7 @@ impl LightAgent {
                         .flex_shrink_0()
                         .px(px(5.0))
                         .py(px(3.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_1()
                         .border_color(rgb(pal().line))
                         .bg(rgb(pal().surface))
@@ -23598,7 +24380,7 @@ impl LightAgent {
                     .w_full()
                     .px(px(8.0))
                     .py(px(6.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(if active {
                         pal().ok_line
@@ -23676,7 +24458,7 @@ impl LightAgent {
                         .justify_center()
                         .px(px(7.0))
                         .py(px(2.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_1()
                         .border_color(rgb(pal().danger_line))
                         .bg(rgb(pal().danger_soft))
@@ -23698,7 +24480,7 @@ impl LightAgent {
                         .justify_center()
                         .px(px(6.0))
                         .py(px(2.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_1()
                         .border_color(rgb(pal().line))
                         .bg(rgb(pal().surface))
@@ -23726,7 +24508,7 @@ impl LightAgent {
                     .flex_shrink_0()
                     .px(px(6.0))
                     .py(px(2.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(pal().line))
                     .bg(rgb(pal().surface))
@@ -23794,7 +24576,7 @@ impl LightAgent {
                     .on_scroll(cx.listener(Self::handle_boss_preview_scroll))
                     .px(px(14.0))
                     .py(px(12.0))
-                    .rounded_xl()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(pal().line_soft))
                     .bg(rgb(pal().paper))
@@ -23891,7 +24673,7 @@ impl LightAgent {
                 .items_center()
                 .px(px(8.0))
                 .py(px(3.0))
-                .rounded_lg()
+                .rounded_sm()
                 .border_1()
                 .text_size(px(11.0))
                 .line_height(px(15.0))
@@ -25418,7 +26200,7 @@ impl LightAgent {
                     .w_full()
                     .min_w_0()
                     .p(px(12.0))
-                    .rounded_xl()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(border))
                     .bg(rgb(bg))
@@ -25789,7 +26571,7 @@ impl LightAgent {
                 .min_w_0()
                 .px(px(12.0))
                 .py(px(8.0))
-                .rounded_xl()
+                .rounded_md()
                 .border_1()
                 .border_color(rgb(pal().line_soft))
                 .bg(rgb(pal().paper))
@@ -25951,7 +26733,7 @@ impl LightAgent {
                 .min_w_0()
                 .px(px(12.0))
                 .py(px(8.0))
-                .rounded_xl()
+                .rounded_md()
                 .border_1()
                 .border_color(rgb(pal().line_soft))
                 .bg(rgb(pal().paper))
@@ -26137,7 +26919,7 @@ impl LightAgent {
                     .min_w_0()
                     .px(px(8.0))
                     .py(px(4.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .child(
                         div()
                             .flex_shrink_0()
@@ -26189,8 +26971,8 @@ impl LightAgent {
             .unwrap_or_else(|| provider.default_command())
     }
 
-    /// 切换当前控制的 CLI：重建表单输入框并重新加载配置与数据。
-    /// Switches the controlled CLI: rebuilds form inputs and reloads config and data.
+    /// 切换当前控制的 CLI：Lac 加载 lac 控制中心，其余重建表单并重新加载配置与数据。
+    /// Switches the controlled CLI: Lac loads the lac control centre; others rebuild form inputs and reload config and data.
     fn cli_select_provider(
         &mut self,
         provider: Provider,
@@ -26202,6 +26984,11 @@ impl LightAgent {
         }
         self.user_action(trf!("切换 CLI 控制目标：{}", provider.label()));
         self.cli.provider = provider;
+        if provider == Provider::Lac {
+            self.lac_enter(window, cx);
+            cx.notify();
+            return;
+        }
         self.cli.detection = None;
         self.cli.output = None;
         self.cli.raw_draft = None;
@@ -26229,6 +27016,16 @@ impl LightAgent {
             })
             .collect();
         self.cli_enter(window, cx);
+    }
+
+    /// 进入 CLI 控制标签：按当前目标加载 lac 或三端 CLI 的数据。
+    /// Enters the CLI tab: loads data for the active target (lac or the three CLI providers).
+    fn enter_cli_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cli.provider == Provider::Lac {
+            self.lac_enter(window, cx);
+        } else {
+            self.cli_enter(window, cx);
+        }
     }
 
     /// 进入 CLI 控制标签：读取配置到表单并后台扫描技能扩展、会话、日志与可执行文件。
@@ -26749,11 +27546,10 @@ impl LightAgent {
         cx.notify();
     }
 
-    /// 渲染 CLI 控制页：Provider 选择行 + 六张卡片。
-    /// Renders the CLI page: provider selector row + six cards.
+    /// 渲染当前三端 CLI 的六张卡片（控制目标行位于工作台头部）。
+    /// Renders the six cards of the active CLI (the target selector row lives in the studio header).
     fn render_cli(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut body = div().flex().flex_col().gap(px(14.0)).w_full();
-        body = body.child(self.render_cli_provider_row(cx));
         if !self.cli.loaded {
             body = body.child(hint_para(trf!(
                 "正在加载 {} 数据，或点击右上角「刷新」重新扫描。",
@@ -26785,10 +27581,18 @@ impl LightAgent {
             )
     }
 
-    /// 渲染 Provider 选择行（Pi / Codex / Gemini）。
-    /// Renders the provider selector row (Pi / Codex / Gemini).
+    /// 渲染 CLI 控制目标行（Pi / Codex / Gemini / Lac 四者平级）。
+    /// Renders the peer CLI target selector row (Pi / Codex / Gemini / Lac).
     fn render_cli_provider_row(&self, cx: &mut Context<Self>) -> Div {
-        let mut row = div().flex().items_center().gap(px(8.0)).w_full().min_w_0();
+        let mut row = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.0))
+            .px(px(24.0))
+            .pb(px(10.0))
+            .w_full()
+            .min_w_0();
         row = row.child(
             div()
                 .text_size(px(12.0))
@@ -26796,7 +27600,7 @@ impl LightAgent {
                 .text_color(rgb(pal().muted))
                 .child(i18n::t("控制目标：")),
         );
-        for provider in cli_center::CLI_KINDS {
+        for provider in CLI_CONTROL_TARGETS {
             let active = self.cli.provider == provider;
             row = row.child(
                 btn_ghost(
@@ -26901,7 +27705,7 @@ impl LightAgent {
                     .w_full()
                     .min_w_0()
                     .p(px(12.0))
-                    .rounded_xl()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(border))
                     .bg(rgb(bg))
@@ -27127,7 +27931,7 @@ impl LightAgent {
                     .min_w_0()
                     .px(px(8.0))
                     .py(px(4.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .child(status_pill(StatusTone::Ready, ext.kind))
                     .child(
                         div()
@@ -27232,7 +28036,7 @@ impl LightAgent {
                     .min_w_0()
                     .px(px(8.0))
                     .py(px(4.0))
-                    .rounded_lg()
+                    .rounded_sm()
                     .child(
                         div()
                             .flex_shrink_0()
@@ -27364,7 +28168,7 @@ impl LightAgent {
                         .min_w_0()
                         .px(px(8.0))
                         .py(px(4.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .child(
                             div()
                                 .flex_1()
@@ -27496,11 +28300,11 @@ fn lac_code_box(id: &'static str, text: String, max_h: f32) -> Stateful<Div> {
         .max_h(px(max_h))
         .overflow_y_scroll()
         .p(px(10.0))
-        .rounded_lg()
+        .rounded_sm()
         .border_1()
         .border_color(rgb(pal().line_soft))
         .bg(rgb(pal().code_bg))
-        .font_family("Menlo")
+        .font_family(questui::mono_font())
         .text_size(px(11.0))
         .line_height(px(16.0))
         .text_color(rgb(pal().code_text))
@@ -27569,6 +28373,7 @@ impl Render for LightAgent {
             .size_full()
             .bg(rgb(pal().paper))
             .text_color(rgb(pal().ink))
+            .font_family(questui::body_font())
             .capture_any_mouse_down(cx.listener(Self::log_mouse_down))
             .capture_key_down(cx.listener(Self::log_key_down))
             .on_action(cx.listener(Self::select_prev_bot))
@@ -28039,30 +28844,31 @@ fn status_pill(tone: StatusTone, text: &str) -> Div {
     let (base, fg) = match tone {
         StatusTone::Ready => (pal().accent, pal().accent),
         StatusTone::Busy => (pal().amber, pal().amber_ink),
-        StatusTone::Error => (pal().danger, pal().danger),
+        StatusTone::Error => (pal().danger, questui::ERROR_TEXT),
     };
     div()
         .flex()
         .items_center()
         .gap(px(6.0))
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded_full()
+        .px(px(12.0))
+        .py(px(4.0))
+        .rounded_xs()
         .border_1()
-        .border_color(rgb(base).opacity(0.42))
+        .border_color(rgb(base).opacity(0.48))
         .bg(rgb(base).opacity(0.16))
-        .child(div().size(px(6.0)).rounded_full().bg(rgb(base)))
+        .child(div().size(px(5.0)).rounded_xs().bg(rgb(base)))
         .child(
             div()
-                .text_size(px(11.5))
+                .font_family(questui::headline_font())
+                .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(fg))
                 .child(text.to_string()),
         )
 }
 
-/// 套用幽灵按钮样式。
-/// Applies the ghost button style.
+/// 套用 QuestUI 次级按钮样式（透明底 + 鎏金描边与文字）。
+/// Applies the QuestUI Secondary button style (gold border and text on translucent gold).
 fn btn_ghost(inner: Stateful<Div>) -> Stateful<Div> {
     inner
         .flex()
@@ -28071,16 +28877,17 @@ fn btn_ghost(inner: Stateful<Div>) -> Stateful<Div> {
         .gap(px(6.0))
         .px(px(12.0))
         .py(px(6.0))
-        .rounded_lg()
+        .rounded_sm()
         .border_1()
-        .border_color(rgb(pal().line_soft))
-        .bg(rgb(pal().surface))
-        .text_color(rgb(pal().ink))
+        .border_color(rgb(questui::GOLD))
+        .bg(rgb(questui::GOLD).opacity(0.08))
+        .text_color(rgb(questui::GOLD_BRIGHT))
         .text_size(px(12.0))
+        .font_family(questui::headline_font())
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .shadow_xs()
-        .hover(|style| style.bg(rgb(pal().soft)).border_color(rgb(pal().line)))
+        .shadow(questui::button_shadow())
+        .hover(|style| style.bg(rgb(questui::GOLD).opacity(0.20)))
 }
 
 /// 套用主按钮样式。
@@ -28120,7 +28927,7 @@ fn boss_filter_select(
                 .w_full()
                 .px(px(10.0))
                 .py(px(6.0))
-                .rounded_lg()
+                .rounded_sm()
                 .border_1()
                 .border_color(rgb(pal().line))
                 .bg(rgb(pal().surface))
@@ -28154,7 +28961,7 @@ fn boss_filter_select(
             .max_h(px(180.0))
             .overflow_y_scroll()
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .rounded_lg()
+            .rounded_sm()
             .border_1()
             .border_color(rgb(pal().line))
             .bg(rgb(pal().surface));
@@ -28207,18 +29014,21 @@ fn btn_primary(inner: Stateful<Div>) -> Stateful<Div> {
         .justify_center()
         .px(px(16.0))
         .py(px(8.0))
-        .rounded_lg()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(questui::GOLD_BRIGHT))
         .bg(accent_gradient())
-        .text_color(rgb(pal().accent_ink))
+        .text_color(rgb(questui::BG))
         .text_size(px(12.5))
+        .font_family(questui::headline_font())
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
-        .shadow(soft_shadow(0.22, 14.0, 4.0))
-        .hover(|style| style.opacity(0.92))
+        .shadow(questui::button_shadow())
+        .hover(|style| style.bg(rgb(questui::GOLD_DEEP)))
 }
 
-/// 套用次要按钮样式。
-/// Applies the subtle button style.
+/// 套用 QuestUI 幽灵按钮样式（无边框透明底，悬停浮出深棕抬升层）。
+/// Applies the QuestUI Ghost button style.
 fn btn_subtle(inner: Stateful<Div>) -> Stateful<Div> {
     inner
         .flex()
@@ -28226,12 +29036,39 @@ fn btn_subtle(inner: Stateful<Div>) -> Stateful<Div> {
         .justify_center()
         .px(px(10.0))
         .py(px(5.0))
-        .rounded_lg()
-        .text_color(rgb(pal().muted))
+        .rounded_sm()
+        .text_color(rgb(questui::MUTED))
         .text_size(px(11.5))
+        .font_family(questui::headline_font())
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(pal().soft)).text_color(rgb(pal().ink)))
+        .hover(|style| {
+            style
+                .bg(rgb(questui::ELEVATED))
+                .text_color(rgb(questui::PARCHMENT))
+        })
+}
+
+/// 套用 QuestUI 危险按钮样式（绛红底 + 羊皮纸文字 + 深红悬停）。
+/// Applies the QuestUI Destructive button style.
+fn btn_danger(inner: Stateful<Div>) -> Stateful<Div> {
+    inner
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(44.0))
+        .px(px(18.0))
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(questui::RED_BORDER))
+        .bg(rgb(questui::DEEP_RED))
+        .text_color(rgb(questui::PARCHMENT))
+        .text_size(px(13.0))
+        .font_family(questui::headline_font())
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .shadow(questui::button_shadow())
+        .hover(|style| style.bg(rgb(questui::RED_DEEP)))
 }
 
 /// 把 `YYYYMMDD` 日期文件夹名显示为 `YYYY-MM-DD`，其它名称原样返回。
@@ -28276,7 +29113,7 @@ fn memory_markdown_view(text: &str) -> Div {
                     .child(
                         div()
                             .w_full()
-                            .font_family("Menlo")
+                            .font_family(questui::mono_font())
                             .text_size(px(11.5))
                             .line_height(px(18.0))
                             .text_color(rgb(pal().code_text))
@@ -28412,7 +29249,7 @@ fn install_job_feedback(job: &CliInstallJob) -> Div {
         .flex_col()
         .gap(px(6.0))
         .p(px(12.0))
-        .rounded_xl()
+        .rounded_md()
         .border_1()
         .border_color(rgb(if ok_tone {
             pal().ok_line
@@ -28439,9 +29276,9 @@ fn install_job_feedback(job: &CliInstallJob) -> Div {
                 .max_h(px(180.0))
                 .overflow_y_scroll()
                 .p(px(10.0))
-                .rounded_lg()
+                .rounded_sm()
                 .bg(rgb(pal().code_bg))
-                .font_family("Menlo")
+                .font_family(questui::mono_font())
                 .text_size(px(11.0))
                 .line_height(px(16.0))
                 .text_color(rgb(pal().code_text))
@@ -28460,11 +29297,11 @@ fn section_card(title: &'static str, subtitle: &'static str) -> Div {
         .gap(px(14.0))
         .p(px(20.0))
         .w_full()
-        .rounded_2xl()
+        .rounded_lg()
         .border_1()
         .border_color(rgb(pal().line_soft))
         .bg(rgb(pal().surface))
-        .shadow(soft_shadow(0.06, 24.0, 8.0))
+        .shadow(questui::elevated_shadow())
         .child(
             div()
                 .flex()
@@ -28560,7 +29397,7 @@ fn toggle_row(
         .w_full()
         .px(px(12.0))
         .py(px(10.0))
-        .rounded_lg()
+        .rounded_sm()
         .border_1()
         .border_color(rgb(pal().line_soft))
         .bg(rgb(pal().paper))
@@ -28607,7 +29444,7 @@ fn cycle_row(
         .w_full()
         .px(px(12.0))
         .py(px(10.0))
-        .rounded_lg()
+        .rounded_sm()
         .border_1()
         .border_color(rgb(pal().line_soft))
         .bg(rgb(pal().paper))
@@ -28643,7 +29480,7 @@ fn cycle_row(
                     div()
                         .px(px(10.0))
                         .py(px(4.0))
-                        .rounded_lg()
+                        .rounded_sm()
                         .border_1()
                         .border_color(rgb(pal().line))
                         .bg(rgb(pal().surface))

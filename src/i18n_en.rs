@@ -765,18 +765,22 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "写文件前自动创建可 /restore 恢复的快照。",
         "Creates /restore-able snapshots automatically before file writes.",
     ),
+    (
+        "准备产物目录失败：{}",
+        "Failed to prepare artifact directory: {}",
+    ),
     ("凝练精华", "Skill Library"),
     (
         "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀",
         "Distill · Show Self · Task Queue · CLI Updates · Memory",
     ),
     (
-        "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · lac 控制",
-        "Skills · Showcase · Tasks · CLI updates · Memory · lac",
+        "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · CLI 控制",
+        "Refine / Showcase / Tasks / CLI updates / Memory / CLI control",
     ),
     (
-        "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · lac 控制 · CLI 控制",
-        "Refine / Showcase / Tasks / CLI updates / Memory / lac control / CLI control",
+        "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · lac 控制",
+        "Skills · Showcase · Tasks · CLI updates · Memory · lac",
     ),
     (
         "分别配置思维沉淀「无损合并」与「压缩合并」的自定义提示词和额外注入的 Skill；留空提示词时使用内置合并要求。随设置保存到 global.json。",
@@ -966,6 +970,24 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("包含任务检查点快照", "Include checkpoint snapshots"),
     ("包含展示自我报告", "Include Show Self reports"),
     ("包含思维沉淀", "Include memories"),
+    (
+        "协调角色中的机器人 ID「{}」不属于本群成员",
+        "Coordination role bot ID \"{}\" is not a member of this group",
+    ),
+    (
+        "协调运行 · 节点 {}/{} · 驳回 {} · 上限 {} 节点 / 深度 {}",
+        "Coordination run · Nodes {}/{} · Rejects {} · Limits {} nodes / depth {}",
+    ),
+    (
+        "协调运行已结束 · 节点 {}/{} · 可对终态节点手动重试",
+        "Coordination run finished · Nodes {}/{} · terminal nodes can be retried manually",
+    ),
+    (
+        "协调运行待命 · 发送群消息后按 DAG 派发并同步进度",
+        "Coordination standby · send a group message to dispatch DAG nodes with live progress",
+    ),
+    ("协调运行：已关闭", "Coordination run: Off"),
+    ("协调运行：已开启", "Coordination run: On"),
     (
         "单个会话允许的最大轮数。",
         "Maximum turns allowed per session.",
@@ -1195,6 +1217,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("复制记忆预览内容", "Copy memory preview content"),
     ("外观主题", "Appearance"),
     ("外部导入", "Imported"),
+    (
+        "多 Agent 协调运行（P2）",
+        "Multi-agent coordination run (P2)",
+    ),
     ("多行编辑", "Multi-line editing"),
     ("失败", "Failed"),
     (
@@ -1445,8 +1471,8 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Saved: each bot reads the group memory every {} turns or every {} seconds.",
     ),
     (
-        "已保存：每 {} 轮或 {} 秒读取一次思维沉淀；自动对话{}，最多 {} 轮。",
-        "Saved: memory read every {} rounds or {} seconds; auto-dialogue {}, max {} rounds.",
+        "已保存：每 {} 轮或 {} 秒读取一次思维沉淀；自动对话{}，最多 {} 轮；协调模式{}。",
+        "Saved: memory read every {} rounds or {} seconds; auto-dialogue {}, max {} rounds; coordination {}.",
     ),
     (
         "已修改合并提示词 / Skill 选择，点击“保存设置”后生效。",
@@ -1459,6 +1485,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Disabled Skill \"{}\": no bot chat will use it anymore.",
     ),
     ("已关闭", "Off"),
+    ("已关闭协调运行。", "Coordination run disabled."),
     (
         "已关闭启动自动检查 CLI 更新。",
         "Disabled startup automatic check for CLI updates.",
@@ -1607,6 +1634,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("已就绪", "Ready"),
     ("已开启", "On"),
     (
+        "已开启协调运行：机器人按规划 / 执行 / 验收角色与 DAG 节点协作。",
+        "Coordination run enabled: bots collaborate through Planner / Worker / Verifier roles and DAG nodes.",
+    ),
+    (
         "已开启启动自动检查 CLI 更新。",
         "Enabled startup automatic check for CLI updates.",
     ),
@@ -1744,6 +1775,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     (
         "应用省 Token 推荐配置",
         "Apply recommended token-saving configuration",
+    ),
+    (
+        "开启后与自动对话互斥。群消息将启动一条 Run：按规划 / 执行 / 验收角色与 DAG 节点派发，结构化 isme-handoff 交接经 8 条校验，验收节点只认首行 PASS / FAIL，驳回带原因重试；超时、预算、连续驳回与节点 / 深度上限均由编排器硬停。角色填本群机器人的 ID。",
+        "Mutually exclusive with auto-dialogue. Each group message starts a Run: Planner / Worker / Verifier DAG nodes, structured isme-handoff contracts checked by 8 deterministic rules, verifier first-line PASS / FAIL only, rejection retries carry the reason; timeout, budget, consecutive rejects and node / depth limits hard-stop the run. Enter group bot IDs for each role.",
     ),
     (
         "开启后传入 --approve，信任当前目录的项目级配置与资源。",
@@ -1908,6 +1943,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("执行失败 · {}", "Failed · {}"),
     ("执行完毕", "Done"),
     ("执行完毕 · {}", "Done · {}"),
+    (
+        "执行机器人 ID（逗号分隔）",
+        "Worker bot IDs (comma-separated)",
+    ),
     (
         "执行队列（未执行 {} / {}）",
         "Execution queue ({} / {} unexecuted)",
@@ -2412,8 +2451,8 @@ pub const EN_TABLE: &[(&str, &str)] = &[
         "Browse or delete sessions saved by lac (~/.lac/sessions); IsMe runs with --no-session and writes none.",
     ),
     (
-        "深青极光与星云跃迁，静态无动画开销",
-        "Deep teal aurora and nebula warp, static with no animation overhead",
+        "深棕鎏金与蓝橙状态色，色盲友好且静态无动画开销",
+        "Dark brown and gold with blue/orange states, colour-blind-friendly with zero animation",
     ),
     ("清空 lac 日志", "Clear lac logs"),
     ("清空对话记忆选择", "Clear chat memory selection"),
@@ -2489,10 +2528,6 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("环境变量", "Environment Variables"),
     ("环境自检", "Environment check"),
-    (
-        "珠光淡紫与宝石七彩，静态无动画开销",
-        "Pearl lilac with jewel-tone rainbow, static with no animation overhead",
-    ),
     (
         "生命周期：已执行 {} / {} 轮，满额后自动销毁",
         "Lifecycle: {} / {} rounds completed, automatically deleted at the limit",
@@ -2593,6 +2628,10 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("禁用响应存储", "Disable response storage"),
     ("禁用工具", "No tools"),
     ("私钥文件（可选）", "Private key file (optional)"),
+    (
+        "秘境紫金与鎏金星轨，静态无动画开销",
+        "Arcane violet and gold starlight trails, static with no animation overhead",
+    ),
     ("移出群聊", "Remove from group"),
     (
         "移出群聊后保存失败：{}",
@@ -2616,6 +2655,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("绑定 Skill", "Bound Skills"),
     ("绑定机器人（{}）", "Bound bots ({})"),
     ("结束拖动调整面板", "Ended panel resize drag"),
+    ("结构化交接给 {}：{}", "Structured handoff to {}: {}"),
     ("结果", "Results"),
     ("继续编辑全文", "Continue editing"),
     ("编辑全文", "Edit full text"),
@@ -2714,10 +2754,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("自定义 CLI 名称", "Custom CLI name"),
     ("自定义目录", "Custom folder"),
     ("自定义规则", "Custom rules"),
-    (
-        "色盲友好蓝橙配色，不依赖红绿区分状态，静态无动画开销",
-        "Colour-blind-friendly blue/orange palette, no red/green reliance, static with zero animation",
-    ),
+    ("节点重试未通过：{}", "Manual node retry rejected: {}"),
     (
         "苦兮兮打工牛马：黑眼圈、挂汗珠、撇嘴，一整个忙到生无可恋。",
         "Exhausted office worker: dark circles, sweat drops, downturned mouth, completely done in.",
@@ -2727,6 +2764,7 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ("补最多 5 次", "Catch up at most 5 runs"),
     ("补最近一次", "Catch up the latest run only"),
     ("覆盖同名模板", "Overwrite existing template"),
+    ("规划机器人 ID", "Planner bot ID"),
     (
         "规则随 CLI 原样传入，例如 Read,Grep,Bash(git status)；留空不传。",
         "Rules are passed verbatim to the CLI, e.g. Read,Grep,Bash(git status); leave empty to omit.",
@@ -3131,6 +3169,11 @@ pub const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("预览思维沉淀文件：{rel}", "Preview memory file: {rel}"),
     ("额外参数", "Extra Arguments"),
+    ("验收机器人 ID", "Verifier bot ID"),
+    (
+        "黄金王国与宝石七彩柔光，静态无动画开销",
+        "Gilded Kingdom with jewel-tone glow, static with no animation overhead",
+    ),
     ("黎明曙光", "Dawnlight"),
     ("默认", "Default"),
     (

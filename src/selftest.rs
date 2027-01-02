@@ -121,6 +121,8 @@ pub fn run() -> i32 {
     test_token_saving(&mut h);
     println!("== reliability & experience ==");
     test_reliability_and_experience(&mut h);
+    println!("== questui design system ==");
+    test_questui_design_system(&mut h);
     println!("== dawnlight colour-blind theme ==");
     test_dawnlight_theme(&mut h);
     println!("== starfield warp theme ==");
@@ -3591,24 +3593,35 @@ fn test_studio_window(h: &mut Harness) {
         StudioTab::Tasks,
         StudioTab::CliUpdates,
         StudioTab::Memory,
-        StudioTab::Lac,
         StudioTab::Cli,
     ];
     let labels: HashSet<&str> = tabs.iter().map(|tab| tab.label()).collect();
     let ids: HashSet<&str> = tabs.iter().map(|tab| tab.id()).collect();
     h.check(
-        labels.len() == 7
+        labels.len() == 6
             && labels.contains("凝练精华")
             && labels.contains("展示自我")
             && labels.contains("任务队列")
             && labels.contains("CLI 更新")
             && labels.contains("思维沉淀")
-            && labels.contains("lac 控制")
             && labels.contains("CLI 控制")
-            && ids.len() == 7
-            && ids.contains("studio-tab-lac")
+            && !labels.contains("lac 控制")
+            && ids.len() == 6
             && ids.contains("studio-tab-cli"),
-        "workbench tabs cover all seven merged modules with unique IDs",
+        "workbench tabs cover six merged modules with lac as a peer CLI control target",
+    );
+    h.check(
+        crate::CLI_CONTROL_TARGETS.len() == 4
+            && crate::CLI_CONTROL_TARGETS
+                .iter()
+                .map(|provider| provider.key())
+                .collect::<HashSet<_>>()
+                .len()
+                == 4
+            && crate::CLI_CONTROL_TARGETS.contains(&crate::config::Provider::Lac)
+            && crate::config::Provider::Lac.label() == "Lac CLI"
+            && crate::config::Provider::Lac.key() == "lac",
+        "CLI control exposes Pi, Codex, Gemini and Lac as peer targets",
     );
     h.check(
         crate::View::Chat.label() == "对话"
@@ -3620,7 +3633,7 @@ fn test_studio_window(h: &mut Harness) {
         [
             "工作台",
             "台",
-            "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · lac 控制 · CLI 控制",
+            "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · CLI 控制",
             "← 返回对话",
             "排队 {} · 运行中 {}",
             "思维沉淀 · {} 个条目",
@@ -5271,8 +5284,64 @@ fn test_reliability_and_experience(h: &mut Harness) {
     );
 }
 
-/// 校验黎明曙光色盲友好主题的配置、旧主题值迁移、蓝橙状态色、静态晨光带与英文词典覆盖。
-/// Checks the Dawnlight colour-blind-friendly theme config, legacy migration, blue/orange state colours, static ribbon and translations.
+/// 校验 QuestUI 设计系统令牌（DESIGN.md）：色板、字体栈、8px 间距、棱角圆角与鎏金辉光。
+/// Checks QuestUI design-system tokens defined by DESIGN.md.
+fn test_questui_design_system(h: &mut Harness) {
+    use crate::questui;
+    h.check(
+        questui::GOLD == 0xCA8A04
+            && questui::GOLD_BRIGHT == 0xDAA520
+            && questui::GOLD_DEEP == 0xB8780A
+            && questui::DEEP_RED == 0x991B1B
+            && questui::RED_BORDER == 0xB91C1C
+            && questui::RED_DEEP == 0x7F1D1D
+            && questui::ROYAL_PURPLE == 0x581C87
+            && questui::BG == 0x1A0F0A
+            && questui::SURFACE == 0x2C1A10
+            && questui::ELEVATED == 0x3D2517
+            && questui::BORDER == 0x5C3D2E
+            && questui::PARCHMENT == 0xF5E6D3
+            && questui::MUTED == 0xBFA98A
+            && questui::SUCCESS == 0x22C55E
+            && questui::ERROR_TEXT == 0xF87171,
+        "QuestUI palette matches DESIGN.md canonical token values",
+    );
+    h.check(
+        questui::FONT_HEADLINE_CANONICAL == "Cinzel"
+            && questui::FONT_BODY_CANONICAL == "Spectral"
+            && questui::FONT_MONO_CANONICAL == "Fira Code"
+            && matches!(
+                questui::fonts(),
+                (
+                    "Cinzel" | "Songti SC",
+                    "Spectral" | "Songti SC",
+                    "Fira Code" | "Menlo"
+                )
+            ),
+        "QuestUI serif headline/body and mono font stack resolves to installed or serif fallback",
+    );
+    h.check(
+        questui::SPACING == [4.0, 8.0, 16.0, 24.0, 32.0, 48.0, 64.0]
+            && questui::RADII == [2.0, 4.0, 6.0, 8.0, 9999.0]
+            && questui::TYPE_SCALE == [40.0, 32.0, 24.0, 20.0, 16.0, 18.0, 16.0, 14.0, 12.0, 14.0],
+        "QuestUI spacing, angular radii and type scale follow DESIGN.md",
+    );
+    let button = questui::button_shadow();
+    let modal = questui::modal_shadow();
+    let glow = questui::active_glow();
+    h.check(
+        button.len() == 2
+            && modal.len() == 2
+            && glow.len() == 2
+            && button[0].blur_radius == gpui::px(3.0)
+            && modal[0].blur_radius == gpui::px(32.0)
+            && glow[0].blur_radius == gpui::px(20.0),
+        "QuestUI gold-glow elevation has sm/default/md/lg/glow radii",
+    );
+}
+
+/// 校验黎明曙光（QuestUI 晨曦堡）色盲友好主题的配置、旧主题值迁移、蓝橙状态色、静态晨光带与英文词典覆盖。
+/// Checks the Dawnkeep colour-blind-friendly theme config, legacy migration, blue/vermilion states, static ribbon and translations.
 fn test_dawnlight_theme(h: &mut Harness) {
     let ui = h.root.join("dawn-ui");
     fs::create_dir_all(&ui).unwrap();
@@ -5302,11 +5371,13 @@ fn test_dawnlight_theme(h: &mut Harness) {
             && dawn.paper != rainbow.paper
             && dawn.ink != dawn.paper
             && dawn.accent != dawn.accent_ink
-            && dawn.accent == 0x0066A8
-            && dawn.danger == 0xC45600
+            && dawn.accent == crate::questui::OKABE_BLUE
+            && dawn.danger == crate::questui::OKABE_VERMILION
+            && dawn.surface == crate::questui::SURFACE
+            && dawn.ink == crate::questui::PARCHMENT
             && dawn.ok_soft != dawn.danger_soft
             && dawn.ok_line != dawn.danger_line,
-        "dawn palette uses colour-blind-friendly Okabe-Ito blue/orange state colours",
+        "dawnkeep palette uses QuestUI dark brown with colour-blind-friendly blue/vermilion states",
     );
     let tokens = [
         TokenKind::Plain,
@@ -5335,19 +5406,16 @@ fn test_dawnlight_theme(h: &mut Harness) {
         crate::DAWN_STOPS.len() == 6
             && stops.len() == 6
             && crate::DAWN_STOPS.iter().all(|&c| c <= 0xFFFFFF),
-        "static dawn horizon has six distinct in-range Okabe-Ito colour stops",
+        "static dawn horizon has six distinct in-range QuestUI sunrise stops",
     );
     let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
     h.check(
-        [
-            "黎明曙光",
-            "色盲友好蓝橙配色，不依赖红绿区分状态，静态无动画开销",
-        ]
-        .iter()
-        .all(|key| keys.contains(key))
+        ["黎明曙光", "深棕鎏金与蓝橙状态色，色盲友好且静态无动画开销"]
+            .iter()
+            .all(|key| keys.contains(key))
             && !keys.contains("光亮")
             && !keys.contains("深色"),
-        "dawnlight strings are localized and retired light/dark entries are removed",
+        "dawnkeep strings are localized and retired light/dark entries are removed",
     );
 }
 
@@ -5374,8 +5442,8 @@ fn test_starfield_warp_theme(h: &mut Harness) {
             && warp.paper != dawn.paper
             && warp.ink != warp.paper
             && warp.accent != warp.accent_ink
-            && warp.accent == 0x6CE3D8,
-        "warp palette has distinct deep-space background and aurora-aqua accent",
+            && warp.accent == crate::questui::ARCANE_VIOLET,
+        "arcane rift palette has distinct brown-violet canvas and royal-purple accent",
     );
     let tokens = [
         TokenKind::Plain,
@@ -5411,7 +5479,7 @@ fn test_starfield_warp_theme(h: &mut Harness) {
     );
     let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
     h.check(
-        ["星空跃迁", "深青极光与星云跃迁，静态无动画开销"]
+        ["星空跃迁", "秘境紫金与鎏金星轨，静态无动画开销"]
             .iter()
             .all(|key| keys.contains(key)),
         "starfield warp strings are localized in English",
@@ -5447,8 +5515,11 @@ fn test_rainbow_realm_theme(h: &mut Harness) {
             && rainbow.paper != dawn.paper
             && rainbow.ink != rainbow.paper
             && rainbow.accent != rainbow.accent_ink
-            && rainbow.accent == 0x6A3FD6,
-        "rainbow palette has distinct pearl-lilac canvas and iris-violet accent",
+            && rainbow.accent == crate::questui::GOLD
+            && rainbow.paper == crate::questui::BG
+            && rainbow.surface == crate::questui::SURFACE
+            && rainbow.ink == crate::questui::PARCHMENT,
+        "gilded kingdom palette matches the canonical QuestUI brown/gold/parchment tokens",
     );
     let tokens = [
         TokenKind::Plain,
@@ -5481,7 +5552,7 @@ fn test_rainbow_realm_theme(h: &mut Harness) {
     );
     let keys: HashSet<&str> = crate::i18n_en::EN_TABLE.iter().map(|(k, _)| *k).collect();
     h.check(
-        ["彩虹国度", "珠光淡紫与宝石七彩，静态无动画开销"]
+        ["彩虹国度", "黄金王国与宝石七彩柔光，静态无动画开销"]
             .iter()
             .all(|key| keys.contains(key)),
         "rainbow realm strings are localized in English",
@@ -7167,7 +7238,7 @@ fn test_lac_control(h: &mut Harness) {
             "历史会话",
             "运行日志",
             "lac 控制 · {}",
-            "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · lac 控制 · CLI 控制",
+            "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · CLI 控制",
         ]
         .iter()
         .all(|key| keys.contains(key)),
@@ -7384,7 +7455,7 @@ fn test_cli_center(h: &mut Harness) {
             "历史会话",
             "运行日志",
             "CLI 控制 · {} · {}",
-            "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · lac 控制 · CLI 控制",
+            "凝练精华 · 展示自我 · 任务队列 · CLI 更新 · 思维沉淀 · CLI 控制",
         ]
         .iter()
         .all(|key| keys.contains(key)),

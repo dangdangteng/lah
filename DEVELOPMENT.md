@@ -54,8 +54,8 @@
 - **本地 harness 调度层**（工作台「任务队列」）：任务模板与 cron（`schedules.json` v2，五段 cron 与 `every:N`，错过补偿 `skip / once / all`）、持久化任务队列 `tasks.json`（手动 / 定时 / 命令行，重启恢复、重试 3）、检查点与一键回滚（`checkpoints.json`）、自定义 CLI 兼容层（`custom_clis.json` ≤30 条，仅供已有机器人）、单实例 CLI IPC（`isme.sock`：`--help` / `ping` / `list` / `status` / `run <机器人> <任务>` / `cancel <任务ID>`）。「CLI 更新」标签：再检查、自动检查开关与逐 CLI 更新按钮（只查版本，点击才升级）。
 - **CLI token 消耗**：`usage.json`（v2）按本地日期与机器人聚合；真实用量优先，缺失估算并标「估算」；遮罩弹窗显示近 30 天方块热力图（白 / 灰 / 绿 / 黄 / 红）与当日明细，可切全部 / 单机器人；只保留 30 天。
 - **省 Token 策略**：默认关闭；`lean_context` 精简注入、每日 token 与费用闸门（只拦自动触发）、内部任务机器人、重复提交去重（5 秒）、成本档位。
-- **lac 控制中心**（工作台「lac 控制」标签，`src/lac.rs` + `LacPanel`）：环境与自检（`lac doctor` / `--net` / `init` / `init --project` / `install --yes` / 两步确认 `uninstall --yes` / `help` 与 14 个主题）、模型与运行时配置（Provider / 模型 / base_url / api_key / context_window / max_turns / approval / max_output_tokens / temperature / workspace_only / allowed_commands / system_prompt / skills_enabled / log_enabled / log_level / log_dir / `[compact]` 四项，写入 `~/.lac/config/config.toml` 且保留注释与其它表）、原始 TOML 预览与多行编辑保存（`MultiLineTarget::LacRawConfig`）、技能扫描 / 正文查看 / 模板新建 / 两步删除、历史会话列表 / 记录查看 / 两步删除、运行日志汇总 / 筛选 / 清空。
-- **CLI 控制中心**（工作台「CLI 控制」标签，`src/cli_center.rs` + `CliPanel`）：Pi / Codex / Gemini 三选一切换，六张卡片覆盖环境与自检（版本检查、Pi 环境自检、查看帮助、两步确认一键安装）、模型与运行时配置（Pi settings.json 6 项 / Codex config.toml 根级 15 项 / Gemini settings.json 点路径 13 项，布尔点选、枚举循环、文本输入，JSON 保留键顺序、TOML 保留注释，空串删键，0600 原子写，支持 `PI_CODING_AGENT_DIR` / `CODEX_HOME`）、原始配置预览与多行编辑（`MultiLineTarget::CliRawConfig`，JSON / TOML 校验）、技能与扩展扫描 / 正文查看 / 两步删除（skills / prompts / extensions）、历史会话列表 / JSONL 记录查看（含工具调用摘要）/ 两步删除、运行日志尾部与统计 / 两步清空（Gemini 无固定日志时提示）。
+- **lac 控制中心**（工作台「CLI 控制」选中 Lac CLI 目标时，`src/lac.rs` + `LacPanel`）：环境与自检（`lac doctor` / `--net` / `init` / `init --project` / `install --yes` / 两步确认 `uninstall --yes` / `help` 与 14 个主题）、模型与运行时配置（Provider / 模型 / base_url / api_key / context_window / max_turns / approval / max_output_tokens / temperature / workspace_only / allowed_commands / system_prompt / skills_enabled / log_enabled / log_level / log_dir / `[compact]` 四项，写入 `~/.lac/config/config.toml` 且保留注释与其它表）、原始 TOML 预览与多行编辑保存（`MultiLineTarget::LacRawConfig`）、技能扫描 / 正文查看 / 模板新建 / 两步删除、历史会话列表 / 记录查看 / 两步删除、运行日志汇总 / 筛选 / 清空。
+- **CLI 控制中心**（工作台「CLI 控制」标签，`src/cli_center.rs` + `CliPanel`）：头部「控制目标：」行平列 Pi CLI / Codex CLI / Gemini CLI / Lac CLI 四个平级目标（`CLI_CONTROL_TARGETS`，`cli-provider-{key}`）；选中 Lac CLI 时显示 lac 控制中心，选中其余三者时显示对应 CLI 的六张卡片，覆盖环境与自检（版本检查、Pi 环境自检、查看帮助、两步确认一键安装）、模型与运行时配置（Pi settings.json 6 项 / Codex config.toml 根级 15 项 / Gemini settings.json 点路径 13 项，布尔点选、枚举循环、文本输入，JSON 保留键顺序、TOML 保留注释，空串删键，0600 原子写，支持 `PI_CODING_AGENT_DIR` / `CODEX_HOME`）、原始配置预览与多行编辑（`MultiLineTarget::CliRawConfig`，JSON / TOML 校验）、技能与扩展扫描 / 正文查看 / 两步删除（skills / prompts / extensions）、历史会话列表 / JSONL 记录查看（含工具调用摘要）/ 两步删除、运行日志尾部与统计 / 两步清空（Gemini 无固定日志时提示）。
 - **缺失 CLI**：显示指引 / 命令 / 文档链接与「一键安装」「复制命令」「重新检测」；仅点击「一键安装」才后台经 `/bin/sh -c` 执行 `Provider::install_command()` 并重检；启动 / 检测 / 创建绝不自动安装，不改 shell 配置、PATH 或系统目录（Lac / Custom / Legacy 无安装命令）。
 - **其它体验**：全局搜索（覆盖机器人、群聊、消息等）、配置备份与迁移（`.ismebak`）、macOS 状态栏图标与菜单、原生应用菜单、Dock 图标显隐、Markdown 块级渲染、四个长文本字段的多行编辑浮层。
 
@@ -66,8 +66,8 @@ cd ~/GitHub/lah
 source "$HOME/.cargo/env"                   # 非交互 shell 先加载 cargo
 cargo build --release                      # 构建，产物 target/release/isme
 ./target/release/isme                      # 运行 GUI
-./target/release/isme --selftest           # 隐藏自检：678 项，退出码 0 为通过
-cargo test --release                       # 80 个单元测试：79 通过 + 1 忽略
+./target/release/isme --selftest           # 隐藏自检：683 项，退出码 0 为通过
+cargo test --release                       # 111 个单元测试：110 通过 + 1 忽略
 cargo fmt --check                          # 格式检查
 cargo clippy --all-targets -- -D warnings  # 零警告检查
 bash scripts/package_macos.sh arm64        # 打包 Apple Silicon DMG
@@ -92,19 +92,22 @@ swift scripts/make_icon.swift assets/app-icon-1024.png   # 重新渲染图标源
 
 ## 4. 模块地图
 
-共 63,721 行（`wc -l src/*.rs`，随迭代变化，以实际为准）：
+共 69,535 行（`wc -l src/*.rs`，随迭代变化，以实际为准）：
 
 | 文件 | 行数 | 职责与关键符号 |
 | --- | --- | --- |
-| `src/main.rs` | 28,832 | `LightAgent` 状态机与全部 GPUI 视图（`View` 路由、侧栏、聊天 / 设置 / 创建 / 工作台 / 群聊、lac 控制中心 `LacPanel` 与 `render_lac*`、CLI 控制中心 `CliPanel` 与 `render_cli*`）、三主题调色板与装饰、`trf!`、提交与运行事件（`submit_prompt` / `launch_run` / `handle_run_event` / `finish_submit`）、群任务与「我」队列（`submit_group_message` / `pump_group_tasks` / `pump_me_queues`）、记忆与报告（`write_memory_record` / `start_memory_merge` / `start_boss_report` / `render_boss`）、附件（`handle_composer_paste` / `build_chat_prompt_with_attachments`）、200ms 轮询、启动日志、生命周期（`on_bot_round_finished` / `pump_retire_queue`） |
-| `src/selftest.rs` | 7,388 | `--selftest`：678 项检查，临时目录隔离运行（分组见 12.1） |
+| `src/main.rs` | 29,669 | `LightAgent` 状态机与全部 GPUI 视图（`View` 路由、侧栏、聊天 / 设置 / 创建 / 工作台 / 群聊、lac 控制中心 `LacPanel` 与 `render_lac*`、CLI 控制中心 `CliPanel` 与 `render_cli*`）、三主题调色板与装饰、`trf!`、提交与运行事件（`submit_prompt` / `launch_run` / `handle_run_event` / `finish_submit`）、群任务与「我」队列（`submit_group_message` / `pump_group_tasks` / `pump_me_queues`）、记忆与报告（`write_memory_record` / `start_memory_merge` / `start_boss_report` / `render_boss`）、附件（`handle_composer_paste` / `build_chat_prompt_with_attachments`）、200ms 轮询、启动日志、生命周期（`on_bot_round_finished` / `pump_retire_queue`） |
+| `src/questui.rs` | 204 | QuestUI 设计系统令牌与组件辅助（`DESIGN.md` 色板、字体栈、间距/圆角/字号刻度、鎏金辉光与渐变、雕琢标题） |
+| `src/highlight.rs` | 719 | 轻量语法高亮分词与三套 QuestUI 主题色 |
+| `src/selftest.rs` | 7,464 | `--selftest`：683 项检查，临时目录隔离运行（分组见 12.1） |
 | `src/cli_center.rs` | 1,765 | CLI 控制中心纯逻辑（Pi / Codex / Gemini）：字段 schema 与 JSON / TOML 键写入（`set_json_path` / 复用 `lac::set_toml_key`）、校验与 0600 原子保存、技能扩展扫描 / 读取 / 删除、会话扫描 / 解析 / 删除、日志汇总 / 尾部 / 清空、命令执行转发，含 6 个单测 |
 | `src/lac.rs` | 1,893 | lac 控制中心纯逻辑：`LacSettings` / `parse_settings` / `apply_settings` / `set_toml_key` / `validate_toml` / `save_config_text`、技能与会话与日志的扫描 / 读取 / 删除 / 清空、`run_lac` 超时执行、6 个单测 |
 | `src/cli_models.rs` | 338 | `cli_models::probe` 动态探测模型（Pi / Lac `doctor` / Codex / Gemini），8 秒超时、进程组清理、静默失败 |
 | `src/agents_md.rs` | 384 | 销毁前项目 `AGENTS.md` 精炼：只读快照、提示词、输出校验与备份写回 |
 | `src/config.rs` | 3,048 | 配置结构与 `normalize` 迁移（`Provider` / `BotConfig` / `Group` / `MeRole` / `BotsFile` / `GlobalFile` / `BossFile` / `UiFile` / `Theme`）、目录解析、`write_private_json`、群聊 md 读写、`configured_models*`、`attachments_dir`、`clip_chars` |
-| `src/i18n_en.rs` | 3,216 | `EN_TABLE`：1445 条中文键（或 `{}` 模板）→ 英文，Unicode 升序 |
-| `src/auto_dialogue.rs` | 560 | 按群开启的自动对话状态机：`auto_dialogue.json`（`GroupAutoConfig` / `AutoChain` / `AutoProgressEvent`，≤32 链 / ≤200 事件）、`@成员名` 派活解析、接力提示词、进度文本与有界清洗，含 4 个单元测试 |
+| `src/i18n_en.rs` | 3,251 | `EN_TABLE`：1459 条中文键（或 `{}` 模板）→ 英文，Unicode 升序 |
+| `src/auto_dialogue.rs` | 563 | 按群开启的自动对话状态机：`auto_dialogue.json`（`GroupAutoConfig` / `AutoChain` / `AutoProgressEvent`，≤32 链 / ≤200 事件）、`@成员名` 派活解析、接力提示词、进度文本与有界清洗，含 4 个单元测试 |
+| `src/coordination.rs` | 3,087 | 多 Agent 协调内核 P2：`Run` / `Node` DAG 调度与硬终止、`isme-handoff` 结构化交接 8 条校验、产物目录与摘要指针、Verifier 首行 PASS / FAIL 判定与驳回回传重试、`coordination.json`（v1，≤32 run / ≤64 节点 / ≤500 事件，0700 / 0600 原子写）、`strip_handoff_fence`，含 31 个单元测试 |
 | `src/runner.rs` | 1,751 | CLI 探测与命令解析（`resolve_command` / `augmented_path_dirs`）、`validate_*`、`effective_bot` / `merge_env`、`build_invocation*`、SSH 包装（`wrap_remote_invocation` / `remote_command_line`）、`spawn_run`、`RunControl`、`strip_injected_env`、`install_cli` |
 | `src/stream.rs` | 697 | 结构化流：`StreamFormat` / `StreamItem`、`PiParser` / `GeminiParser`、`StreamDecoder`、`Utf8Decoder`、`Cleaner`、`LacStderrFilter` |
 | `src/memory.rs` | 1,538 | 思维沉淀读写 / 列表 / 合并 / 删除（`MemoryRecord`、`render_markdown`、`write_memory_file`、`list_dir` / `read_file`、`build_merge_prompt_with_custom`、`build_chat_memory_block`、`prune_empty_dirs`） |
@@ -226,7 +229,7 @@ enum View { Chat, Settings, Create, Skills, Studio, Global, GroupChat } // Studi
 - `persist_skills(ok_status)`：写 `skills.json` → `skills::sync_skill_cache`（失败写 `skills_status` 警告但不阻止保存）。`enter_skills` / `leave_skills` 复位两处 `*_armed`、提示与 `clear_choice`。
 - `prompt_import_skills` → `import_skills_from_files(paths)`：`prompt_for_paths` 仅文件可多选；以当前选中机器人的 `provider` 构造；同名合并。行操作：`toggle_skill_enabled`、`copy_skill_content`、`request_delete_skill`（两步）。
 - 对话选择：`chat_skill_off` 按机器人下标存本对话临时取消的 Skill；`selected_chat_skill_ids(bot_index)` 过滤 `enabled && skill_bound_for && !chat_skill_off`；清空对话时重置该机器人集合。
-- `render_studio` 头部：`studio-retract`、标题「工作台」、当前标签摘要、七标签 `studio-tab-skills` / `studio-tab-boss` / `studio-tab-tasks` / `studio-tab-cli-updates` / `studio-tab-memory` / `studio-tab-lac` / `studio-tab-cli`；lac 标签额外显示「刷新」按钮 `refresh-lac`，CLI 控制标签显示 `refresh-cli`；`toggle_studio_tab` 切到 `StudioTab::Lac` 时调用 `lac_enter`、切到 `StudioTab::Cli` 时调用 `cli_enter`（后台加载配置与数据）。`open_studio` 回到上次标签（仅会话内存）。缓存与导入细节见第 9 节。
+- `render_studio` 头部：`studio-retract`、标题「工作台」、当前标签摘要、六标签 `studio-tab-skills` / `studio-tab-boss` / `studio-tab-tasks` / `studio-tab-cli-updates` / `studio-tab-memory` / `studio-tab-cli`；CLI 控制标签下再渲染「控制目标：」行（`render_cli_provider_row`），平列 `CLI_CONTROL_TARGETS` 的 `cli-provider-pi` / `-codex` / `-gemini` / `-lac` 四个平级目标；顶部「刷新」与摘要按 `self.cli.provider == Provider::Lac` 分派：`refresh-lac` / `lac_summary` 或 `refresh-cli` / `studio_summary`；`toggle_studio_tab` 与 `open_studio` 进入 `StudioTab::Cli` 时走 `enter_cli_target` → `cli_enter` 或 `lac_enter`，`cli_select_provider(Provider::Lac)` 同样直接调用 `lac_enter`。`open_studio` 回到上次标签（仅会话内存）。缓存与导入细节见第 9 节。
 
 ### 5.11 主题与视觉
 
@@ -312,7 +315,7 @@ enum View { Chat, Settings, Create, Skills, Studio, Global, GroupChat } // Studi
 - 达上限：`on_bot_round_finished` 把 id 入 `retiring_bot_ids`，`bot_busy` 视其忙碌、`launch_run` 跳过；`pump_retire_queue` 串行执行 `start_agents_md_refinement`（本地：`agents_md::project_snapshot` 只读快照 + `no_tools` CLI，由应用校验写回并把旧版备份到 `<config_dir>/agents_md_backup`；远端：有工具权限的 CLI 自行写回；超时 `AGENTS_MD_TIMEOUT_SECS = 300`）→ `finish_agents_md_refinement` 无论成败都清除退休标记并 `delete_selected_bot`，经 `lifecycle_notice` 提示。
 - 提示：创建页 `create-lifecycle-notice`、设置页 `settings-lifecycle-card`（含单机器人轮数输入）与全局设置「机器人生命周期」卡片展示生效规则、入口与当前进度。
 
-### 5.22 lac 控制中心（`StudioTab::Lac`、`lac.rs` 与 `LacPanel`）
+### 5.22 lac 控制中心（`Provider::Lac`、`lac.rs` 与 `LacPanel`）
 
 - 状态：`LacPanel`（`detection` / `running` / `output` / `uninstall_armed` / `fields: LacFields` / `draft: lac::LacSettings` / `config_text` / `config_exists` / `raw_draft` / `status` / `status_error` / `skills` / `skill_global` / `skill_force` / `skill_view` / `skill_delete_armed` / `sessions` / `session_view` / `session_delete_armed` / `logs` / `logs_errors_only` / `log_summary` / `logs_clear_armed` / `loaded`）挂在 `LightAgent.lac`；`LacFields` 为配置表单输入框实体，`lac_sync_draft_from_fields` 在保存前把 14 个输入框同步进 `draft` 再 `apply_settings`。
 - 数据加载：`lac_enter` 先读全局配置（缺失用默认 `LacSettings`）再调用 `lac_load_data`，在后台线程一次扫描 `detect` / `scan_skills` / `list_sessions` / `read_logs(40)` / `log_summary` 回填；`lac_refresh` 重新读取配置与数据。
@@ -330,6 +333,41 @@ enum View { Chat, Settings, Create, Skills, Studio, Global, GroupChat } // Studi
 - 命令与安装：`cli_run_env(index)` 执行 `env_commands(provider)`（Pi 版本检查 / 环境自检、Codex / Gemini 版本检查 / 查看帮助）写 `output`；`cli_run_install` 两步确认后经 `/bin/sh -c` 执行官方安装命令（300 秒超时）；`cli_run_action` 统一后台执行并回写状态。
 - 技能扩展 / 会话 / 日志：`cli_open_ext` / `cli_delete_ext`（两步确认，路径须含 skills / prompts / extensions 组件）；`cli_open_session` 后台 `read_session` 解析三种 JSONL（Pi message / bashExecution、Codex event_msg / response_item、Gemini role + parts）为 `CliTranscriptEntry`（`cli_transcript_text` 映射角色），`cli_delete_session`（两步确认，路径须含 sessions / chats）；`cli_view_log` 读尾部 48 KiB，`cli_clear_logs`（两步确认）清空 `.log` / `.jsonl`；Gemini 无固定日志目录时显示说明。所有两段确认在 `clear_studio_arms` 中复位。
 - 目标与命令：`cli_command(provider)` 取同 Provider 机器人自定义命令否则 `default_command`；数据目录经 `agent_dir` 支持 `PI_CODING_AGENT_DIR` / `CODEX_HOME` 改道。
+
+### 5.24 多 Agent 协调内核 P1（`coordination.rs` 与 `coordination.json`）
+
+- 定位：设计稿见 `DESIGN_MULTI_AGENT.md`；P1（v2.14.3）实现「模型提议、代码裁定」的结构化交接层，P2（v2.14.4）在其上落地 Run / Node DAG、独立 Verifier、产物指针与角色分配 UI，P3（v2.14.5–2.14.6）补 Planner 多节点 DAG、冷启动续跑与单节点手动重试，不新增依赖。
+- 交接协议：模型在回复末尾输出 `isme-handoff` 围栏 JSON（`HandoffContract`：`to_role` / `to_bot_id` / `goal` / `artifact_paths` / `done_when` / `constraints` / `deps`，围栏体 ≤4000 字符）；`extract_handoff` 负责规则 1（语法 / 类型 / 单块 / 限长），`validate_handoff` 负责规则 2–8（角色有本群有效机器人、指定目标属于本群且不自派、目标非空且不空泛且 ≤1000 字、产物路径位于 `artifacts/<chain_id>/` 内且 ≤2 MiB / 单 run ≤16 MiB、深度与节点上限、无自环 / 祖先环、自动预算闸门）。
+- 接线：`advance_auto_dialogue` 先 `resolve_handoff`，结构化交接通过才按 `goal` + `done_when` + `constraints` + `artifact_paths` 构造下游任务并记 `handoff_accepted`；有交接块但校验失败记 `handoff_rejected` 并终止链路，**绝不回退自由文本 `@` 派活**；无交接块才走旧 `@成员名` 回退并记 `non_structured_handoff`。
+- 群聊呈现：`strip_handoff_fence` 在 `finish_group_task_reply` 与进度摘要中剥离 `isme-handoff` 围栏；`auto_dialogue::format_progress_line` 将同步详情裁至 `coordination::MAX_DETAIL_CHARS`（120 字），完整提示词与错误只留在 `auto_dialogue.json` / `coordination.json`。
+- 持久化：`coordination.json`（v1，≤500 事件，0700 / 0600 经 `config::write_private_json` 原子写），按群保存 `GroupCoordinationConfig`（`enabled` 默认 false、`max_nodes` 1–32 默认 6、`max_depth` 1–8 默认 3、`max_rejects` 0–5 默认 2、`timeout_secs` 30–3600 默认 600、`progress_sync`、`roles`）；缺文件 / 损坏回退默认且不覆盖原文件，删群 / 删机器人同步清理设置与事件。含 18 个单元测试。
+
+### 5.25 多 Agent 协调内核 P2（Run / Node DAG 调度）
+
+- 数据结构：`coordination.json` 新增 `runs: Vec<Run>`（`MAX_RUNS = 32`），每条 `Run` 含 `id` / `group_id` / `topic` / `status` / `stop_reason` / `consecutive_rejects` / `nodes` / `artifact_root`；`Node` 含 `role`（Planner / Worker / Verifier）、`depth`、`deps`、`status`（Pending / Ready / Running / Done / Failed / Rejected / Skipped / Cancelled）、`bot_id`、`goal`、`acceptance`、`constraints`、`artifact_paths`、`linked_group_task_id`、`artifact: Option<ArtifactRef>`、`error`、`result_summary`。
+- 调度：`start_run` 按群角色分配创建根节点并记 `run_started` / `node_ready`；群消息与入站 webhook 若本群开启协调模式则走 `start_coordination_run`（与自动对话按群互斥），不再建 `auto_dialogue` 链、不写 `me_queues.json`；200ms 轮询 `tick_coordination` 先 `check_termination`，再把 `ready_nodes` 中 assigned 机器人空闲者经 `group_task::enqueue` 派发并 `mark_dispatched`，`chain_id` 为 run.id、`chain_round` 为 depth；`pump_group_tasks` 接单后只同步一条 `node_claimed`。
+- 完成与验收：`finish_group_task_reply` 按 `chain_id` 判定归属，协调任务走 `advance_coordination` → `apply_node_result`。Worker / Planner 无交接块即定 `Done`（由 DAG 依赖推进其他节点）；有交接块必须通过 P1 的 8 条校验才建下游节点，否则 `Rejected` 并创建带错误摘要的 `Ready` 重试节点。Verifier 仅认 `strip_handoff_fence` 后首行 `PASS` / `FAIL <原因>`：PASS 定 `Done` 并清零连续驳回；FAIL 将 `deps` / `parent_id` 上游 Worker 标 `Rejected` 并创建含驳回原因的重试节点，计数 +1。
+- 产物与上下文：节点产物目录 `artifacts/<run_id>/<node_id>/`（0700），优先读取 `SUMMARY.md`（≤2 MiB / 单 run ≤16 MiB，FNV-1a 指纹）；`build_node_prompt` 只注入 `run.topic`、上游 `ArtifactRef`（路径 + ≤240 字摘要 + 验收标准）与当前节点目标 / 验收 / 约束，禁止注入群聊全文。
+- 终止与清理：`check_termination` 按超时 → 预算 → 连续驳回 → 深度 → 节点上限 → 自然完成优先级判定；`stop_run` 取消未定态节点并返回关联群任务 ID 供 `cancel_coordination_tasks` 取消；删群清除 runs / events，删关键角色机器人终止关联 run（`BotRemoved`）；`sanitize` 保留上限并修正重启后无活跃节点的过期 `Running` 状态。含 13 个新增单元测试（累计 31 个）。
+
+### 5.26 多 Agent 协调内核 P3（Planner 多节点 DAG 与冷启动续跑）
+
+- 多节点计划协议：Planner 节点提示词（`build_node_prompt`）给出 `isme-plan` 围栏 schema 与剩余节点 / 深度上限；模型一次输出 `{"nodes":[...]}`（`PlanContract` / `PlanNodeSpec`：`id` / `role` / `to_bot_id` / `goal` / `done_when` / `constraints` / `artifact_paths` / `deps`），围栏体 ≤8000 字符、单次 ≤16 节点。`extract_plan` 复用统一围栏提取并禁止多块 / 未闭合 / 超长，`strip_handoff_fence` 同时剥离 `isme-handoff` 与 `isme-plan`，群聊与进度行不泄露协议 JSON。
+- 确定性计划校验：`validate_plan` 先校验局部 ID 合法与唯一、局部 / 已完成节点依赖引用、Kahn 拓扑无环与逐节点深度，再对每个节点复用 `validate_handoff` 的角色分配、目标归属与禁自派、目标具体度、产物路径与字节限额、预算闸门与节点上限。`create_plan_nodes` 生成真实节点 ID 并把局部 `deps` 映射为真实 ID，按角色候选轮转分配机器人（支持并行分支），无依赖节点直接 `Ready`，其余 `Pending` 由 `promote_ready_nodes` 推进。Planner 计划非法时 `Rejected`、计连续驳回并创建带原因的重写重试节点，新增 `plan_accepted` / `plan_rejected` 事件；无 `isme-plan` 时继续兼容 `isme-handoff` 与无围栏完成，非 Planner 节点输出的 `isme-plan` 被忽略。
+- 冷启动续跑：`LightAgent::new` 在 `tick_coordination` 前调用 `coordination::resume_on_startup`，对每条活跃 run 对账 `group_tasks.json` 与 `me_queues.json`：已 `Done` 节点与 `artifacts/<run_id>/<node_id>/` 产物完整保留；过期的 `Running` 节点退回 `Ready`、清空 `linked_group_task_id`、保留 `attempts`，关联旧群任务标 `Cancelled` 并释放「我」队列项；已关闭协调群的残留 run 按 `UserStopped` 终止；依赖满足的 `Pending` 节点提升 `Ready`，并记录 `run_resumed` 事件（≤120 字进度行同步）。首次 200ms 轮询即从就绪节点续派，不重跑已完成的 Planner / 上游节点。含 9 个新增单元测试（累计 40 个）。
+
+### 5.27 多 Agent 协调内核 P3（单节点手动重试）
+
+- 内核：`coordination::retry_node`（v2.14.6）按 `ManualRetryRequest` 对单个终态节点做原地重试，保证不重跑其它节点与任何已 `Done` 的依赖。前置校验：run 存在、群协调已开启、同群无其它活跃 run、节点已定态（非 Pending / Ready / Running）、所有 `deps` 均为 `Done`、原执行机器人仍在本群或存在同角色候选（否则回退按角色选人）。
+- 状态与副作用：目标节点退回 `Ready`、清空 `linked_group_task_id` / `error` / `artifact` / `result_summary` / 起止时间并保留 `attempts` 与 DAG 边；删除该节点目录的旧 `SUMMARY.md`，避免重试完成时 `read_artifact_summary` 误读旧产物；若关联过期群任务仍排队则标 `Cancelled` 并释放「我」队列项；若原 run 已结束则重开为 `Running`、清零 `stop_reason` / `finished_at` / `consecutive_rejects` 并刷新 `created_at` 超时窗口；写 `node_manual_retry` 事件（≤120 字进度行同步）。目标节点完成后只由 `promote_ready_nodes` 提升依赖满足的 `Pending` 节点，已 `Cancelled` 的下游需再次手动重试。
+- 界面：`render_coordination_strip` 显示最近一条 run（含已结束运行）的节点胶囊与状态标签，为每个终态节点渲染「重试」按钮；点击走 `retry_coordination_node`，立即持久化并触发 `tick_coordination` 派发；校验失败以 `config_warning` 提示且绝不改动 DAG。新增 6 个单元测试（累计 46 个），`EN_TABLE` 1461 条。
+
+### 5.28 QuestUI 设计系统改造（`DESIGN.md`）
+
+- 令牌模块：新增 `src/questui.rs`，集中定义 `DESIGN.md` 色板（#CA8A04 主金、#DAA520 亮边、#B8780A 深金、#991B1B 绛红、#581C87 皇家紫、#1A0F0A / #2C1A10 / #3D2517 深棕层叠、#F5E6D3 羊皮纸、#BFA98A 次文字、#22C55E 成功、#F87171 错误文字）、8px 间距刻度 `[4,8,16,24,32,48,64]`、棱角圆角 `[2,4,6,8,9999]` 与字号刻度 `[40,32,24,20,16,18,16,14,12,14]`。
+- 字体与辉光：标题 / 标签 Cinzel、正文 Spectral、代码 Fira Code；启动时按本机字体文件检测，缺失则回退 Songti SC（衬线中文 + 衬线拉丁）与 Menlo（等宽）；根节点统一套用正文字体，品牌徽记与雕琢标题用 `questui::headline`。投影全改为 #CA8A04 彩色辉光 `button_shadow` / `card_shadow` / `elevated_shadow` / `modal_shadow` / `active_glow`，主按钮与品牌徽记用 `gold_gradient`（#DAA520 → #B8780A），重要头部加 2px 鎏金顶边。
+- 三主题映射：默认 `Rainbow` = 黄金王国（规范色）；`Warp` = 秘境紫金（皇家紫强调 + 鎏金饰边）；`Dawn` = 晨曦堡（深棕鎏金 + Okabe-Ito 蓝 / 朱红状态色，保留色盲友好）；三套窗口外观统一 `WindowAppearance::Dark`，静态装饰与 `TokenKind::color` 同步改为 QuestUI 色系，主题副标题与 `EN_TABLE` 三条目同步更新。
+- 组件圆角：全应用按 DESIGN.md 降为棱角圆角（`rounded_lg` 16px → `rounded_lg` 8px 面板，`rounded_xl` 12px → `rounded_md` 6px 弹层，`rounded_lg` 8px → `rounded_sm` 4px 按钮/卡片/输入）；`status_pill` 改 2px 芯片 11px 雕琢字，按钮族按 Primary / Secondary / Ghost / Destructive 四变体重做。新增 `test_questui_design_system` 4 项自检（累计 682 项）；124 单测 + 1 忽略、clippy `-D warnings`、隔离启动截图冒烟均通过。
 
 ## 6. 关键不变量（修改代码前必读）
 
@@ -376,7 +414,7 @@ enum View { Chat, Settings, Create, Skills, Studio, Global, GroupChat } // Studi
 
 ### 6.4 工作台、调度与用量
 
-31. **七模块合并为可返回对话的工作台窗口**：侧栏唯一入口 `open-studio`（折叠栏 `open-studio-mini` 标题「台」），`View::Studio` 内 `StudioTab` 七标签（Skills / Boss / Tasks / CliUpdates / Memory / Lac / Cli）共用 `render_studio` 头部；`StudioTab::Lac` 进入时调用 `lac_enter`、`StudioTab::Cli` 进入时调用 `cli_enter`，`toggle_studio_tab` / `open_studio` 接受 `window`；`render_*` 只负责各自内容区；不存在独立 `View::Memory` / `View::Tasks` / `View::CliUpdates`、`render_*_nav` 或 `open-*-mini` 旧入口；「可更新」角标、全局设置「查看 CLI 更新」与设置页返回均进入对应标签；`View::Studio` 直接渲染 `render_studio`，不叠加聊天页或底部把手；`return_to_chat` 切回 `View::Chat`，`open_studio` 回到上次标签（仅内存，不写配置）。
+31. **六模块合并为可返回对话的工作台窗口（lac 与其他 CLI 平级）**：侧栏唯一入口 `open-studio`（折叠栏 `open-studio-mini` 标题「台」），`View::Studio` 内 `StudioTab` 六标签（Skills / Boss / Tasks / CliUpdates / Memory / Cli）共用 `render_studio` 头部；CLI 控制标签头部 `render_cli_provider_row` 以 `CLI_CONTROL_TARGETS` 平列 Pi / Codex / Gemini / Lac 四个控制目标（无「子控制」中间层），`cli_select_provider` / `enter_cli_target` 按当前目标调用 `cli_enter` 或 `lac_enter`，顶部刷新与摘要按 `self.cli.provider == Provider::Lac` 分派，`toggle_studio_tab` / `open_studio` 接受 `window`；`render_*` 只负责各自内容区；不存在独立 `View::Memory` / `View::Tasks` / `View::CliUpdates`、`render_*_nav` 或 `open-*-mini` 旧入口；「可更新」角标、全局设置「查看 CLI 更新」与设置页返回均进入对应标签；`View::Studio` 直接渲染 `render_studio`，不叠加聊天页或底部把手；`return_to_chat` 切回 `View::Chat`，`open_studio` 回到上次标签（仅内存，不写配置）。
 32. **展示自我必须与其它配置隔离且报告写入安全**：模块机器人只存 `boss.json`（`BOSS_VERSION = 1`），不进 `bots.json` / `self.bots` / `histories` / 群聊；`sanitize_boss` 清空 `group_id` 并归一 `skill_ids`；生成报告直接使用勾选的 `~/.isme/memory` 原文与所选日期群聊对话（不合并 / 写回，无材料拒绝），160 KiB 预算，经 `build_distill_invocation` 只读运行只取 stdout；报告写 `report::boss_report_dir()`，名称经 `normalize_report_name` / `unique_report_name` / `is_valid_report_name` 校验，目录 0700 / 文件 0600，重名追加数字不覆盖；取消 / 失败 / 非零退出 / 空输出不写；不写 `histories.json` / `bots.json` / 思维沉淀；`BossReportJob` 的 `Drop` 调 `kill_now()`。细节见 5.16。
 33. **工作台布局、报告双栏与滚动边界**：工作台标签内容区根部只能 `flex_1` + `min_h_0`，**禁止 `h_full`**（`h_full` 仅限 `app-root` 直接子项）；无固定底栏滚动页底部 `pb(PAGE_SCROLL_BOTTOM_PAD = 64)`，有固定底栏保留 20px。报告历史与预览双栏共用 `boss_preview_pane_height(viewport_h, has_status) = clamp(viewport_h - (280 + 64 + 12 + (has_status ? 52 : 0)), 220, 620)`，渲染行 `flex_shrink_0`。滚轮边界必须用 `boss_preview_last_offset_y` / `boss_report_list_last_offset_y` 记录的上一事件真实偏移判断（禁止 `offset - delta` 反推，GPUI 会 clamp），到边 / 无溢出放行外层，`set_offset(point(0, 0))` 归零须同步清零；左栏不得无条件 `stop_propagation`。细节见 5.16、7.2。
 34. **任务队列必须持久化且重启可恢复**：手动、定时与命令行任务统一经 `tasks::enqueue` 写入 `tasks.json`（`TASKS_VERSION = 1`，`MAX_TASKS = 500`，`MAX_PROMPT_CHARS = 12_000`，`MAX_RETRIES = 3`），状态仅 `queued / running / done / failed / cancelled`；`tasks::sanitize` 把中断的 `Running` 恢复为 `Queued` 并清空 `started_at` / `error`，超额时保留全部排队任务再按创建时间裁剪终态；新配置沿用 `config::write_private_json`（0700 / 0600 原子写），损坏回退默认且不覆盖原文件；`ActiveRun` / `PreparingRun` 必须携带 `task_id`，任何结束路径都调用 `tasks::finish_by_id`；删机器人移除其全部任务记录（不限状态）及关联群任务 / 定时引用；删群聊只取消该群待接单群任务。
@@ -394,7 +432,7 @@ enum View { Chat, Settings, Create, Skills, Studio, Global, GroupChat } // Studi
 ### 6.5 UI、性能与工程约束
 
 45. **状态胶囊必须使用 `StatusTone` 语义**：Ready = accent，Busy = amber / amber_ink，Error = danger；一律经 `status_pill` 渲染，不得直接传颜色。
-46. **主题与视觉语言**：所有颜色经 `pal()`；新增 token 必须同时更新三套调色板（`DAWN_PALETTE` / `WARP_PALETTE` / `RAINBOW_PALETTE`），禁止硬编码 `rgb(0x…)`；切主题经 `set_theme_global` 并调 `input::set_theme_colors`；默认 `Theme::Rainbow`；`ui.json` 失败只提示不崩溃；`TokenKind::color(theme)` 三套同步；Dawn 色盲友好（蓝强调 / 朱红危险 / 蓝成功态，禁红绿区分，仅用 `dawn_horizon` 六段）；Warp / Rainbow 禁定时器与常驻动画（仅 `warp_starfield` 星点光轨、`rainbow_ribbon` 七段柔色与固定柔光斑）；卡片 / 面板 `rounded_2xl` + `soft_shadow`，控件 `rounded_lg`，主按钮与品牌 `accent_gradient`，分隔线优先 `line_soft`；新增界面沿用同一语言。
+46. **主题与视觉语言（QuestUI / DESIGN.md）**：所有颜色与尺度经 `questui` 令牌与 `pal()`；新增 token 必须同时更新三套调色板（`DAWN_PALETTE` / `WARP_PALETTE` / `RAINBOW_PALETTE`），禁止硬编码 `rgb(0x…)`；切主题经 `set_theme_global` 并调 `input::set_theme_colors`；默认 `Theme::Rainbow`（黄金王国，规范 #1A0F0A / #2C1A10 / #3D2517 / #CA8A04 / #991B1B / #581C87 / #F5E6D3）；根节点用 QuestUI 衬线字体（Cinzel / Spectral，本机未装回退 Songti SC），代码区等宽（Fira Code → Menlo）；圆角严格 2px 芯片 `rounded_xs` / 4px 按钮卡片输入 `rounded_sm` / 6px 弹层 `rounded_md` / 8px 面板 `rounded_lg`，投影统一 `#CA8A04` 鎏金辉光 `questui::*_shadow`，重要头部加 2px 鎏金顶边，主按钮 / 品牌用 `accent_gradient`（鎏金渐变），分隔线优先 `line_soft`；Dawn 晨曦堡色盲友好（Okabe-Ito 蓝强调 / 朱红危险 / 蓝成功态，禁红绿区分，仅用 `dawn_horizon` 六段）；Warp 秘境紫金 / Rainbow 黄金王国禁定时器与常驻动画（仅 `warp_starfield` 金紫星轨、`rainbow_ribbon` 七段宝石柔色与固定柔光斑）；`TokenKind::color(theme)` 三套同步；新增界面沿用同一语言。
 47. **机器人头像即设置入口，删除只在设置页**：展开侧栏 `bot-settings-{index}`（点击必须 `cx.stop_propagation()`，避免同时触发卡片 `select_bot`）、折叠栏 `bot-mini`、聊天页 `chat-bot-settings` 均调用 `open_settings_for(index, …)`（先 `select_bot` 再 `enter_settings`），头像右下角叠「设」徽标；侧栏不提供独立设置 / 删除按钮，普通机器人删除入口只在设置页底部 `delete-bot`（群聊删除不删机器人）。
 48. **群聊框三档与选中群聊底色必须跟随主题**：`group-box-compact` / `group-box-standard` / `group-box-relaxed` 经 `choose_group_box_size` 归一（`config::normalize_group_box_size`）后写 `ui.json` 并立即生效（失败回滚）；侧栏群聊条目内边距、字号、＋ / 删除按钮尺寸统一取自 `group_box_metrics`，不得硬编码档位；选中群聊底色用 `pal().accent_soft` 并配 `pal().accent` 描边，不得用纯白 `pal().surface`。
 49. **工作区扫描不得阻塞 UI 线程**：基线捕获与 `spawn_run` 一起 `background_spawn`；`project::refresh` 后台执行并用 `workspace_generation` 防过期结果覆盖；远程机器人绝不调用本地 `project::capture` / `scan`；遵守 `MAX_SCAN_ENTRIES = 12_000` / `MAX_SCAN_DURATION = 250ms` / `HOME_IGNORE_DIRS` / `MAX_TREE_NODES = 2500`（无深度上限）。
@@ -405,9 +443,20 @@ enum View { Chat, Settings, Create, Skills, Studio, Global, GroupChat } // Studi
 54. **性能快路径必须行为等价**：`handle_run_event` 由调用方按批（≤64 条）合并状态提交、滚动与 `cx.notify()`，`Finished` 随批；`UsageScanner::push` 字节预筛（仅含 `token` / `usage` 的行解析 JSON）+ 一次性 `drain`；`Cleaner::clean` ASCII 快路径与 `Utf8Decoder::push` 完整块快路径必须与慢路径输出一致；`cli_update::run_capture` 并发排空 stdout / stderr 后再等进程，超时按进程组 SIGKILL；`project::diff_counts` 与 `diff_texts` 的 `adds` / `dels` 一致；`highlight_cached` 只缓存最近 1 个 ≤512 KB 文件且与 `highlight` 一致；release 保持 `opt-level = "z"`。
 55. **代码质量与英文词典零冗余**：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 零告警，不得用 `#[allow(...)]` 抑制长参数列表等告警（>7 个参数的内部函数改具名结构体，如 `tasks::NewTask`、`RunSubmission`、`SubmitOutcome`、`CliOutcome`、`SkillRefine`）；`EN_TABLE` 按源码中 `i18n::t` / `trf!` / 动态键的实际引用集合维护，严格 Unicode 升序、无重复、无死词条，也不得遗漏在用文案（英文界面不得回退中文）。
 56. **低内存体验增强不得引入重量级依赖**：`markdown::parse` 无新依赖、≤240 块、代码块 ≤16,000 字符，仅渲染标题 / 列表 / 引用 / 代码 / 分隔线 / 段落；`search::matches` 大小写不敏感、命中 ≤40；`export_current_chat` 写 `export/<bot>_<stamp>.md` 并记 `last_export_path`，成功提示条「打开路径」以 `open -R` 定位（缺失降级打开目录），聊天头部只保留「导出对话」；`MultiLineEditor` 自研无新依赖，仅用于 `system_prompt`、全局无损 / 压缩合并提示词与定时任务提示词（Enter 换行，Cmd+Enter 或「完成」写回表单后再点所在页「保存」）。
-57. **macOS 状态栏、Dock 显隐与静态装饰主题必须轻量安全**：`menubar.rs` 用 `objc2-app-kit` 强类型绑定（`NSBitmapImageRep::initWithBitmapDataPlanes_...` / `NSImage::initWithSize` / `NSMenuItem::initWithTitle_action_keyEquivalent` / `NSMenu::initWithTitle`），所有 `NSInteger` 编译期定型，禁止退回裸 `msg_send_id!` 传 `i32` 字面量；位图缓冲传 `NULL` 由 AppKit 分配后经 `bitmapData()` 复制像素，禁传会提前释放的局部 `Vec`；`hide_dock_icon` 存 `global.json`（v5），经 `apply_hide_dock_icon` 即时切 `ActivationPolicy::Accessory / Regular` 并刷新状态栏与原生菜单；状态栏动作经 `async_channel` 回传 GPUI；三主题装饰仅允许 `warp_starfield` / `rainbow_ribbon` / `dawn_horizon`，不得带定时器或常驻动画。
+57. **macOS 状态栏、Dock 显隐与静态装饰主题必须轻量安全**：`menubar.rs` 用 `objc2-app-kit` 强类型绑定（`NSBitmapImageRep::initWithBitmapDataPlanes_...` / `NSImage::initWithSize` / `NSMenuItem::initWithTitle_action_keyEquivalent` / `NSMenu::initWithTitle`），所有 `NSInteger` 编译期定型，禁止退回裸 `msg_send_id!` 传 `i32` 字面量；位图缓冲传 `NULL` 由 AppKit 分配后经 `bitmapData()` 复制像素，禁传会提前释放的局部 `Vec`；`hide_dock_icon` 存 `global.json`（v5），经 `apply_hide_dock_icon` 即时切 `ActivationPolicy::Accessory / Regular` 并刷新状态栏与原生菜单；状态栏动作经 `async_channel` 回传 GPUI；三主题装饰仅允许 QuestUI 配色的 `warp_starfield` / `rainbow_ribbon` / `dawn_horizon`，不得带定时器或常驻动画。
 58. **机器人生命周期可配置，达到上限先精炼 `AGENTS.md` 再销毁**：默认 `BOT_LIFECYCLE_ROUNDS = 100`，全局 / 单机器人上限经 `config::effective_lifecycle_rounds` 合成（`0` 关闭）；`run_rounds` 每轮累加并写 `bots.json`（禁用时仍计数）；达上限后入 `retiring_bot_ids`（`bot_busy` 视其忙碌、`launch_run` 跳过），`pump_retire_queue` 串行精炼 `AGENTS.md`（超时 `AGENTS_MD_TIMEOUT_SECS = 300`，旧版备份到 `<config_dir>/agents_md_backup`）后再 `delete_selected_bot`，无论成败都清退休标记；创建页 / 设置页 / 全局设置卡片必须醒目展示规则与进度。细节见 5.21。
 59. **自动对话必须显式开启、有界且与「我」隔离**：`auto_dialogue.json`（`AUTO_DIALOGUE_VERSION = 1`，≤32 链 / ≤200 进度事件，0700 / 0600 原子写）按群保存 `GroupAutoConfig { enabled(默认 false), max_rounds(1–20，默认 8), progress_sync(默认 true) }`；只有开启后用户 / 入站 webhook 发言才经 `start_chain` 建链，首条任务的 `chain_id` / `chain_round` 经 `me_queues.json` 传到 `group_tasks.json`；`advance_auto_dialogue` 在机器人成功完成后按 `@成员名` 派活或排除上一位发言者广播接力，受自动预算闸门与轮数上限约束，失败 / 预算拦截 / 停止 / 关开关 / 新消息立即终止并取消该链 `Queued` 任务；进度以「进度播报」身份同步到群聊记录，绝不冒充「我」、不写 `me_queues.json`、不恢复 `NotifyRule` 或出站 webhook；删群 / 删机器人同步清理关联链路与事件。细节见 5.13。
+
+60. **协调模式与自动对话按群互斥（P2 开关落地时强制）**：`GroupCoordinationConfig.enabled` 与 `GroupAutoConfig.enabled` 不可同时为 true；切换即终止旧运行链与未接单任务，避免两个状态机同时向 `group_tasks.json` 派活。
+61. **结构化交接由编排器裁定**：`isme-handoff` 块须通过 `coordination::validate_handoff` 的 8 条校验才可派活；有交接块但校验失败时终止并记 `handoff_rejected`，禁止回退自由文本 `@` 派活；无交接块时才保留旧 `@成员名` 回退并记 `non_structured_handoff`。
+62. **协调进度同步群聊记录 ≤120 字**：`format_progress_line` 详情裁至 `coordination::MAX_DETAIL_CHARS`（120），`strip_handoff_fence` 剥离协议围栏；不注入全文提示词，不冒充「我」，不入 `me_queues.json`。
+63. **产物路径与字节限额**：`artifact_paths` 必须位于 `artifacts/<chain_id>/` 内且无绝对路径 / `..` / 反斜杠，单文件 ≤2 MiB、单次运行 ≤16 MiB，违反者拒绝入队；`coordination.json` 保持私有权限原子写。
+64. **协调 DAG 由编排器定态，验收只认首行标记**：`Run` / `Node` 状态与 `deps` 全部由 `coordination.rs` 维护；Verifier 首行 `PASS` / `FAIL <原因>` 之外自然语言不采信；FAIL 须将上游节点标 `Rejected` 并把原因写入重试节点目标，Worker 不得自行宣告验收通过。
+65. **协调硬终止优先于任何模型输出**：`check_termination` 按超时、预算、连续驳回、深度、节点上限、自然完成顺序判定，命中即 `stop_run` 并取消未接单群任务；`ConsecutiveRejects` 超过 `max_rejects` 时即使模型继续提议也不得建新节点。
+66. **协调提示词只传产物指针**：`build_node_prompt` 仅包含 `run.topic`、上游 `ArtifactRef`（路径 + ≤240 字摘要 + 验收标准）与当前节点目标 / 验收 / 约束，禁止注入完整群聊记录；产物目录 `artifacts/<run_id>/<node_id>/` 为 0700，单文件 ≤2 MiB、单 run ≤16 MiB。
+67. **Planner 多节点计划须经编排器校验后才建 DAG**：`isme-plan` 围栏只允许 Planner 节点产出，须通过 `validate_plan`（局部 ID 唯一合法、依赖仅指向局部或已完成节点、拓扑无环、深度与节点上限、8 条交接规则与预算闸门）才由 `create_plan_nodes` 映射真实 ID 并建节点；非法计划驳回并带原因重试，非 Planner 的 `isme-plan` 视为普通文本，协议围栏不得出现在群聊记录。
+68. **冷启动从就绪节点续跑且不重跑已定态节点**：启动时 `resume_on_startup` 对账活跃 run 与 `group_tasks.json` / `me_queues.json`，保留已 `Done` 节点与产物，将过期 `Running` 节点退回 `Ready` 并取消关联旧群任务、释放「我」队列项，停用群的残留 run 标 `UserStopped`；后续仅由 `tick_coordination` 续派 `Ready` 节点。
+69. **单节点手动重试只重定态目标节点**：`retry_node` 仅将依赖全为 `Done` 的终态节点原地退回 `Ready`，须校验群开关、活跃运行互斥与机器人归属；清理旧 `SUMMARY.md` 与过期群任务，必要时重开已结束 run 并刷新超时窗口；绝不重跑已 `Done` 的依赖或其它节点，校验失败不改写 DAG。
 
 ## 7. UI 视图与关键元素 ID
 
@@ -416,27 +465,27 @@ enum View { Chat, Settings, Create, Skills, Studio, Global, GroupChat } // Studi
 `pal()` 返回当前主题 `Palette`，三套取值（hex，无 `#`）：
 
 ```text
-Dawn    : paper=FFF8EE surface=FFFEFA sidebar=F7EBD9 soft=F2E4D0 ink=1B2A3A ink_hover=2E4358 muted=556777 faint=8593A0
-          line=E7D5BC line_soft=F3E7D5 accent=0066A8 accent_hover=005189 accent_soft=DDEFFA accent_ink=FFFFFF
-          amber=A85C00 amber_ink=7A4400 amber_soft=FFF0D6 warn_line=EAC484 warn_ink=6B4200 danger=C45600
-          danger_line=EBAE88 danger_soft=FFE7D4 danger_hover=D96100 user_bubble=D9EDF8 user_text=0B3B5E
-          code_bg=F9F1E3 code_text=1E2E3E disabled_bg=EDE2D2 brand_bg=E0EFFA ok_soft=DDEFFA ok_line=88C0E8
-          avatar_text=FFFFFF toggle_off=CED8DE knob=FFFFFF shadow=5A4326
-Warp    : paper=050C18 surface=0B1626 sidebar=040A15 soft=12293D ink=E6F7F5 ink_hover=FFFFFF muted=9AB8C4 faint=678795
-          line=1E3A4D line_soft=132738 accent=6CE3D8 accent_hover=9CF2E9 accent_soft=123C41 accent_ink=03191A
-          amber=F2BE73 amber_ink=FFD9A0 amber_soft=2E251D warn_line=524332 warn_ink=E8D0AA danger=FF8296
-          danger_line=5C2E3E danger_soft=361C28 danger_hover=FFA3B2 user_bubble=15394A user_text=DCF8F5
-          code_bg=040C15 code_text=C9E6E4 disabled_bg=172B3A brand_bg=123244 ok_soft=123A3D ok_line=246A6C
-          avatar_text=FFFFFF toggle_off=244050 knob=E6F7F5 shadow=01060C
-Rainbow : paper=F7F6FF surface=FFFFFF sidebar=F0EDFC soft=E6E1F7 ink=1F1833 ink_hover=382A56 muted=5F5478 faint=8D82A4
-          line=DCD3F0 line_soft=ECE6F8 accent=6A3FD6 accent_hover=8055EB accent_soft=EFE8FF accent_ink=FFFFFF
-          amber=B36A14 amber_ink=7E490A amber_soft=FFF2DC warn_line=EBC999 warn_ink=6E491B danger=C93D70
-          danger_line=EFAEC6 danger_soft=FFE8F0 danger_hover=DC4F83 user_bubble=E9E0FF user_text=2C1A56
-          code_bg=F5F2FE code_text=2E2545 disabled_bg=E8E2F2 brand_bg=ECE5FF ok_soft=DCF6E9 ok_line=9CE0C3
-          avatar_text=FFFFFF toggle_off=D2C9E6 knob=FFFFFF shadow=3E256E
+Dawn    : paper=1D120B surface=2C1A10 sidebar=23150D soft=3D2517 ink=F5E6D3 ink_hover=FFF4E2 muted=BFA98A faint=8C745C
+          line=5C3D2E line_soft=3D2517 accent=56B4E9 accent_hover=8AC9F2 accent_soft=17303F accent_ink=1A0F0A
+          amber=CA8A04 amber_ink=F2CF82 amber_soft=3B2A12 warn_line=7A5B22 warn_ink=F2CF82 danger=D55E00
+          danger_line=B64E00 danger_soft=3A1E12 user_bubble=17303F user_text=F5E6D3
+          code_bg=1A0F0A code_text=EAD9C0 disabled_bg=2C1A10 brand_bg=17303F ok_soft=17303F ok_line=56B4E9
+          avatar_text=F5E6D3 toggle_off=5C3D2E knob=F5E6D3
+Warp    : paper=160D14 surface=261722 sidebar=1C101A soft=3D2517 ink=F5E6D3 ink_hover=FFF4E2 muted=C2A9B5 faint=8E7488
+          line=5C3D4E line_soft=35202D accent=B06BD6 accent_hover=CA92E8 accent_soft=342044 accent_ink=1A0F0A
+          amber=CA8A04 amber_ink=F2CF82 amber_soft=3B2A12 warn_line=7A5B22 warn_ink=F2CF82 danger=991B1B
+          danger_line=B91C1C danger_soft=3A1815 user_bubble=342044 user_text=F5E6D3
+          code_bg=1A0F0A code_text=F5E6D3 disabled_bg=2C1A10 brand_bg=342044 ok_soft=1E3323 ok_line=22C55E
+          avatar_text=F5E6D3 toggle_off=5C3D2E knob=F5E6D3
+Rainbow : paper=1A0F0A surface=2C1A10 sidebar=22140C soft=3D2517 ink=F5E6D3 ink_hover=FFF4E2 muted=BFA98A faint=8C745C
+          line=5C3D2E line_soft=3D2517 accent=CA8A04 accent_hover=DAA520 accent_soft=3B2A12 accent_ink=1A0F0A
+          amber=CA8A04 amber_ink=F2CF82 amber_soft=3B2A12 warn_line=7A5B22 warn_ink=F2CF82 danger=991B1B
+          danger_line=B91C1C danger_soft=3A1815 user_bubble=3D2517 user_text=F5E6D3
+          code_bg=1A0F0A code_text=F5E6D3 disabled_bg=2C1A10 brand_bg=3B2A12 ok_soft=1E3323 ok_line=22C55E
+          avatar_text=F5E6D3 toggle_off=5C3D2E knob=F5E6D3
 ```
 
-- 装饰与派生色：`Palette.{dawn, warp, rainbow}` 存装饰色；`DAWN_STOPS` 六段 `CC79A7 / 0072B2 / 56B4E9 / F0E442 / E69F00 / D55E00`；`warp_nebula_gradient` `15465A → 0A0E2A`，光轨 `6CE3D8 / B79BFF`；`RAINBOW_STOPS` 七段 `EE5C7C / F59A50 / F0CE4E / 4EC99B / 49B6EB / 7368E8 / D975D6`。
+- 装饰与派生色：`Palette.{dawn, warp, rainbow}` 存装饰色；`DAWN_STOPS` 六段 `581C87 / 56B4E9 / DAA520 / CA8A04 / D55E00 / 991B1B`；`warp_nebula_gradient` `3D2517 → 160D14`，星点 `F5E6D3 / DAA520 / B06BD6`，光轨 `CA8A04 / B06BD6`；`RAINBOW_STOPS` 七段 `991B1B / D97706 / CA8A04 / 2E8B57 / 3B82F6 / 581C87 / 9333EA`。
 - `config::AVATAR_COLORS`：`357763`、`A9553F`、`51609F`、`704F97`、`8F632F`、`336C82`。
 - 布局常量：`SIDEBAR_W 236`（180–420）、`RAIL_W 56`、`TREE_COL_W 260`（160–560）、`CHAT_SIDE_FRACTION 1/3`（min 360px，18%–60%）、`RESIZE_HANDLE 6`、`TREE_ROW_H 22`、`CONTENT_ROW_H 18`、`PAGE_SCROLL_BOTTOM_PAD 64`。
 
@@ -450,14 +499,14 @@ Rainbow : paper=F7F6FF surface=FFFFFF sidebar=F0EDFC soft=E6E1F7 ink=1F1833 ink_
 | 聊天页 | 头部 `chat-bot-settings`、名称、副标题、状态胶囊、可选 `chat-cli-update-badge`、`chat-export`、`clear-history`；选择卡 `cancel-clear-choice` / `confirm-clear-only` / `confirm-distill`；安装横幅 `copy-install-cmd` / `redetect`；对话区 `transcript-clear`、`transcript`、`copy-user-{i}`、`copy-assistant-{i}`、`copy-assistant-log-{i}`；输入区 `prompt_input`、`composer-attach`、`composer-attachment-{i}` / `composer-attachment-remove-{i}`、`send-prompt` / `stop-run` / `cancel-distill`、`composer-model`、`composer-skill-{id}`、`composer-memory-toggle` / `composer-memory-picker` / `composer-memory-clear` / `composer-memory-panel` / `composer-memory-date-{bot}-{date}` / `composer-memory-file-{bot}-{date}-{file}`、`composer_error` / `composer_notice` |
 | 设置页（机器人） | `close-settings`、`settings-scroll`；卡片：所属群聊 `settings-group-none` / `settings-group-{group_id}`；身份（名称 / 头像 / `avatar-color-0..5` / `avatar-style-text` / `avatar-style-cow` / `avatar-style-horse`）；SSH 远程执行（4 输入框）；运行环境（命令、`cwd`、`env`、额外参数）；模型与推理（`model-dropdown` → `model-menu` / `model_scroll`、`model-option-{idx}`、`cycle-thinking`）；权限与工具（`toggle-approve`、`cycle-tools`、`cycle-permission`、`cycle-approval`、`tools_allow`、`tools_deny`）；角色、提示词与 Skill（`role`、`system_prompt`、`settings-skill-{id}`、`reset-draft-skills`、`max_turns`）；`settings-lifecycle-card`；底部 `delete-bot`、`reset-settings`、`save-settings`、状态 / 配置路径 / `config_warning`（外观主题不在此页） |
 | 设置页（全局） | `close-global-settings`、`global-settings-scroll`；卡片：外观主题（`theme-dawn` / `theme-warp` / `theme-rainbow` + `theme-*-preview`、`group-box-compact` / `-standard` / `-relaxed`）；语言（`lang-zh` / `lang-en`、`save-language`）；默认项目目录 `default_cwd`；全局环境变量 `global_env`；合并提示词与 Skill（两输入框 + `global-merge-lossless-skill-{id}` / `global-merge-compact-skill-{id}`）；CLI 更新检查（`global-toggle-auto-cli-update-check`、`global-open-cli-updates`）；省 Token（`global-toggle-lean-context`、`global-apply-recommended-budget`、`global-cycle-internal-bot`、`global-toggle-dedupe-requests`、预算 / 单价输入框）；Dock 与菜单栏（`global-toggle-hide-dock-icon`）；备份与迁移（`backup-include-memory` / `-reports` / `-checkpoints`、`backup-export`、`backup-import`）；启动日志（`open-log-dir`）；机器人生命周期；底部 `reset-global-settings`、`save-global-settings` |
-| 工作台合并窗口 | `render_studio`：`studio-retract`「← 返回对话」、标题「工作台」、当前标签摘要、七标签 `studio-tab-{skills,boss,tasks,cli-updates,memory,lac,cli}`；Skills 下 `import-skills`，Memory 下 `refresh-memory`，Lac 下 `refresh-lac`，Cli 下 `refresh-cli`；内容区复用 `skills-scroll` / `boss-scroll` / `tasks-scroll` / `cli-updates-scroll` / 思维沉淀浏览区 / `lac-scroll` / `cli-scroll` |
-| CLI 控制标签 | `cli-scroll`（居中 `max_w(860)`）；Provider 切换：`cli-provider-pi`、`cli-provider-codex`、`cli-provider-gemini`；环境与自检：`cli-env-{index}`、`cli-install`、`cli-action-output`；配置：`cli-cycle-{index}`、`cli-toggle-{index}`、`cli-config-save`、`cli-config-reload`；原始配置：`cli-raw-preview`、`cli-raw-edit`、`cli-raw-save`、`cli-raw-discard`；技能与扩展：`cli-ext-view-{index}`、`cli-ext-delete-{index}`、`cli-ext-view-close`、`cli-ext-content`；会话：`cli-session-view-{index}`、`cli-session-delete-{index}`、`cli-session-close`、`cli-session-content`；日志：`cli-log-view-{index}`、`cli-logs-clear`、`cli-log-view-close`、`cli-log-content` |
-| lac 控制标签 | `lac-scroll`（居中 `max_w(860)`）；环境与自检：`lac-doctor`、`lac-doctor-net`、`lac-init-global`、`lac-init-project`、`lac-install`、`lac-uninstall`、`lac-help-{label}`、`lac-action-output`；配置：`lac-cycle-provider`、`lac-cycle-approval`、`lac-cycle-log-level`、`lac-toggle-workspace`、`lac-toggle-skills`、`lac-toggle-log`、`lac-toggle-compact`、`lac-config-reload`、`lac-config-save`；原始配置：`lac-raw-edit`、`lac-raw-save`、`lac-raw-discard`、`lac-raw-preview`；技能：`lac-skill-global`、`lac-skill-force`、`lac-skill-new`、`lac-skill-view-{name}`、`lac-skill-delete-{name}`、`lac-skill-view-close`、`lac-skill-content`；会话：`lac-session-view-{id}`、`lac-session-delete-{id}`、`lac-session-close`、`lac-session-content`；日志：`lac-logs-errors`、`lac-logs-refresh`、`lac-logs-clear` |
+| 工作台合并窗口 | `render_studio`：`studio-retract`「← 返回对话」、标题「工作台」、当前标签摘要、六标签 `studio-tab-{skills,boss,tasks,cli-updates,memory,cli}`；Skills 下 `import-skills`，Memory 下 `refresh-memory`，Cli 下按当前目标显示 `refresh-lac` 或 `refresh-cli`，并在标签行下渲染「控制目标：」平级行 `cli-provider-{pi,codex,gemini,lac}`；内容区复用 `skills-scroll` / `boss-scroll` / `tasks-scroll` / `cli-updates-scroll` / 思维沉淀浏览区 / `lac-scroll`（Lac CLI） / `cli-scroll`（其余三端 CLI） |
+| CLI 控制标签（三端 CLI） | 控制目标行 `cli-provider-{pi,codex,gemini,lac}`；`cli-scroll`（居中 `max_w(860)`）；Provider 切换：`cli-provider-pi`、`cli-provider-codex`、`cli-provider-gemini`；环境与自检：`cli-env-{index}`、`cli-install`、`cli-action-output`；配置：`cli-cycle-{index}`、`cli-toggle-{index}`、`cli-config-save`、`cli-config-reload`；原始配置：`cli-raw-preview`、`cli-raw-edit`、`cli-raw-save`、`cli-raw-discard`；技能与扩展：`cli-ext-view-{index}`、`cli-ext-delete-{index}`、`cli-ext-view-close`、`cli-ext-content`；会话：`cli-session-view-{index}`、`cli-session-delete-{index}`、`cli-session-close`、`cli-session-content`；日志：`cli-log-view-{index}`、`cli-logs-clear`、`cli-log-view-close`、`cli-log-content` |
+| lac 控制中心（CLI 控制内选中 Lac CLI） | 控制目标行 `cli-provider-{pi,codex,gemini,lac}`；`lac-scroll`（居中 `max_w(860)`）；环境与自检：`lac-doctor`、`lac-doctor-net`、`lac-init-global`、`lac-init-project`、`lac-install`、`lac-uninstall`、`lac-help-{label}`、`lac-action-output`；配置：`lac-cycle-provider`、`lac-cycle-approval`、`lac-cycle-log-level`、`lac-toggle-workspace`、`lac-toggle-skills`、`lac-toggle-log`、`lac-toggle-compact`、`lac-config-reload`、`lac-config-save`；原始配置：`lac-raw-edit`、`lac-raw-save`、`lac-raw-discard`、`lac-raw-preview`；技能：`lac-skill-global`、`lac-skill-force`、`lac-skill-new`、`lac-skill-view-{name}`、`lac-skill-delete-{name}`、`lac-skill-view-close`、`lac-skill-content`；会话：`lac-session-view-{id}`、`lac-session-delete-{id}`、`lac-session-close`、`lac-session-content`；日志：`lac-logs-errors`、`lac-logs-refresh`、`lac-logs-clear` |
 | 思维沉淀标签 | 面包屑 `memory-crumb-{i}`；机器人文件夹工具条 `check-all-memory`、`merge-lossless`、`merge-compact`、`cancel-memory-merge`、`delete-memory`；左栏 `memory-list`（`memory-check-{i}`、`memory-open-{i}`、`memory-folder-delete-{i}`）；右栏 `copy-memory-preview`、`memory-preview-scroll` → `memory_markdown_view`、`memory-preview-error` / `memory-preview-empty` |
 | 展示自我标签 | `boss-scroll`；状态横幅 `boss_status` / `boss_error`；模块机器人卡片 `boss-bot-card`、`boss-bot-settings`、`edit-boss-bot`（编辑复用设置页，`boss-settings-provider-{0..16}`）；时间范围卡片 `boss-prev-month` / `boss-next-month` / `boss-today`、`boss-day-{YYYY-MM-DD}`、`boss-day-empty-{week}-{col}`、`boss-files-toggle`、`boss-check-all-files`、`boss-filter-year-select` / `boss-filter-month-select`、`boss-filter-{year\|month}-menu` / `-option-{i}`、`boss-files-list`（`boss_candidates_scroll`，max_h 200px）内 `boss-file-{i}` / `boss-file-open-{i}` / `boss-candidate-delete-{i}`、`boss-generate` / `boss-cancel`；报告卡片 `boss-report-list`（`boss_report_list_scroll`、`boss-report-{name}`、`boss-report-delete-{name}`）、右栏 `boss-preview`（`boss_preview_scroll`）头部 `boss-preview-reveal` / `boss-preview-delete` |
 | 任务队列标签 | `schedule_name_input` / `schedule_cron_input` / `schedule_prompt_input`、`add-task-template`、`add-schedule`、`schedule-draft-bot`、`schedule-draft-template`、`toggle-template-{id}` / `remove-template-{id}`、`toggle-schedule-{id}` / `fire-schedule-{id}` / `remove-schedule-{id}`；`checkpoint-rollback-{id}` / `checkpoint-delete-{id}`；任务行 `task-stop-{id}` / `task-cancel-{id}` / `task-retry-{id}` / `task-remove-{id}` |
 | CLI 更新 / 消耗弹窗 | `cli-updates-scroll`、`recheck-cli-updates`、`toggle-auto-cli-update-check`、`upgrade-cli-{provider}-{command}`；消耗：`usage-popover-overlay`（点击关闭）、`usage-popover`、`usage-close`、`usage-scope-all` / `usage-scope-{bot_id}`、`usage-day-{YYYY-MM-DD}` |
-| 群聊页与弹窗 | 群聊页：`group-member-{i}`、`group-me-role`、`group-chat-manage`、`group-chat-open`、`group-chat-doc`、`group-chat-scroll`、`group-chat-jump-bottom`、`group-auto-stop`、`group-copy-{群聊id\|时间\|发言人\|字数}`、`group-composer-attach`、`send-prompt`；「我」弹窗：`me-inbound-toggle`、`me-inbound-copy`、`me-inbound-reset`、`me-role-save`、`me-role-cancel`、`me-queue-scroll`、`me-queue-item-{id}`、`me-queue-delete-{id}`；管理弹窗：`group-manage-overlay`、`group-manage-card`、`group-manage-close`、`group-manage-cancel`、`group-manage-bot-{bot_id}`、`group-manage-bot-settings-{bot_id}`、`group-manage-bot-remove-{bot_id}`、`group-manage-add-bot`、`group-auto-dialogue-toggle`、`group-auto-progress-toggle`、`auto_rounds_input`、`group-manage-save` |
+| 群聊页与弹窗 | 群聊页：`group-member-{i}`、`group-me-role`、`group-chat-manage`、`group-chat-open`、`group-chat-doc`、`group-chat-scroll`、`group-chat-jump-bottom`、`group-auto-stop`、`group-coord-stop`、`group-copy-{群聊id\|时间\|发言人\|字数}`、`group-composer-attach`、`send-prompt`；「我」弹窗：`me-inbound-toggle`、`me-inbound-copy`、`me-inbound-reset`、`me-role-save`、`me-role-cancel`、`me-queue-scroll`、`me-queue-item-{id}`、`me-queue-delete-{id}`；管理弹窗：`group-manage-overlay`、`group-manage-card`、`group-manage-close`、`group-manage-cancel`、`group-manage-bot-{bot_id}`、`group-manage-bot-settings-{bot_id}`、`group-manage-bot-remove-{bot_id}`、`group-manage-add-bot`、`group-auto-dialogue-toggle`、`group-auto-progress-toggle`、`auto_rounds_input`、`group-coord-toggle`、`coord_planner_input`、`coord_workers_input`、`coord_verifier_input`、`group-manage-save` |
 
 文本约定：字段按 `Provider` 能力方法显隐（Codex / Gemini / Lac 无推理强度，仅 Pi 有工具预设，仅 Pi / Custom 有系统提示词，仅 Lac / Custom 有最大轮数，无 `permission_modes` 的 Provider 不显示权限卡片）；`tools_preset == "custom"` 才显示允许 / 排除输入框；SSH 远程时「运行环境」切换为远程说明。
 
@@ -482,6 +531,7 @@ Rainbow : paper=F7F6FF surface=FFFFFF sidebar=F0EDFC soft=E6E1F7 ink=1F1833 ink_
 | `group_tasks.json` / `me_queues.json` | `GROUP_TASKS_VERSION` / `ME_QUEUE_VERSION` | 1 | 见不变量 23、25；v2.14.2 新增 `chain_id` / `chain_round` / `exclude_bot_id`（serde 默认兼容旧文件） |
 | `memory_reads.json` | `MEMORY_READS_VERSION` | 1 | 见不变量 26 |
 | `auto_dialogue.json` | `AUTO_DIALOGUE_VERSION` | 1 | 见不变量 59（缺失或损坏回退默认且不覆盖原文件） |
+| `coordination.json` | `COORDINATION_VERSION` | 1 | 见不变量 61–69（缺失或损坏回退默认且不覆盖原文件；v2.14.3 新增，v2.14.4 落地 Run/Node DAG，v2.14.5 落地多节点计划与冷启动续跑，v2.14.6 落地单节点手动重试） |
 
 ### 8.2 主要结构
 
@@ -498,7 +548,7 @@ Rainbow : paper=F7F6FF surface=FFFFFF sidebar=F0EDFC soft=E6E1F7 ink=1F1833 ink_
 - **`normalize(file)`**：记录 `previous_version` 后置 `version = CONFIG_VERSION`；`selected` 越界归零；ID 修复（保留非空唯一 id，空 / 重复用 `new_session_id()`）；补空 name / avatar（截断 2 字符）/ `avatar_color` 越界回退 / `avatar_style` 归一 / command；**空 `cwd` 保留为空**（仅 `previous_version < 4 && cwd == "~/Projects"` → `"~"`）；`tools_preset` 空 → `"default"`；trim 四个 `ssh_*` 与 `role`；`skill_ids` 为 `Some` 时 trim / 去空 / 去重 / 截取 256；trim `group_id` 并 `normalize_groups`（组名去重、组 ID 修复、清理失效 `group_id`、不生成伪机器人）；不新增机器人、不修改未知字段。
 - **`load_or_migrate(dir, legacy)`**：`dir/bots.json` 可解析 → 规范化，若与磁盘不同（version / bots / groups）自动写回；不存在且 `legacy` 不同且其中 `bots.json` 可解析 → 规范化复制（旧文件不动）；否则写空文件；解析失败 → 默认空状态 + 警告「{err}；当前使用默认配置，原文件未被覆盖。」。
 - **`load_ui` / `save_ui`**：缺失 / 损坏返回默认（`Theme::Rainbow`、`lang = "zh"`、`group_box_size = "standard"`）；`Theme` serde 小写并兼容 `light` / `dark`；`normalize_lang` / `normalize_group_box_size` 归一。
-- **单元测试（13 个）**：`session_ids_look_like_uuid_v4`、`default_state_is_empty`、`legacy_defaults_are_dropped_but_customized_bots_survive`、`current_version_keeps_even_pristine_bots`、`legacy_config_without_ssh_fields_defaults_to_local`、`group_names_are_unique_and_safe`、`group_chat_appends_and_deletes_markdown_file`、`normalize_keeps_group_chat_without_pseudo_bot`、`global_settings_round_trip_and_fallback`、`discovered_models_read_local_cli_configs`、`bot_role_and_skill_bindings_round_trip`、`boss_file_roundtrip_and_sanitize`、`lac_config_merges_files_and_relative_log_dir`（`cargo test` 共 79 通过 + 1 忽略，其余分布在 `skills.rs`、`backup.rs`、`markdown.rs`、`auto_dialogue.rs`、`lac.rs`、`selftest.rs` 等）。
+- **单元测试（13 个）**：`session_ids_look_like_uuid_v4`、`default_state_is_empty`、`legacy_defaults_are_dropped_but_customized_bots_survive`、`current_version_keeps_even_pristine_bots`、`legacy_config_without_ssh_fields_defaults_to_local`、`group_names_are_unique_and_safe`、`group_chat_appends_and_deletes_markdown_file`、`normalize_keeps_group_chat_without_pseudo_bot`、`global_settings_round_trip_and_fallback`、`discovered_models_read_local_cli_configs`、`bot_role_and_skill_bindings_round_trip`、`boss_file_roundtrip_and_sanitize`、`lac_config_merges_files_and_relative_log_dir`（`cargo test` 共 110 通过 + 1 忽略，其余分布在 `skills.rs`、`backup.rs`、`markdown.rs`、`auto_dialogue.rs`、`lac.rs`、`selftest.rs` 等）。
 
 ## 9. lac.rs 与 skills.rs 要点
 
@@ -584,8 +634,8 @@ Rainbow : paper=F7F6FF surface=FFFFFF sidebar=F0EDFC soft=E6E1F7 ink=1F1833 ink_
 
 ### 12.1 自动化测试
 
-- `cargo test --release`：79 通过 + 1 忽略（清单见第 8、9 节、5.15 与 5.16，另含 `backup.rs`、`markdown.rs`、`auto_dialogue.rs`、`lac.rs` 与 `cli_center.rs` 各 6 个控制中心单测）。
-- `./target/release/isme --selftest`：`selftest.rs`，678 项检查（运行期计数 `Harness.checks`，含群聊内循环断言），全部在 `std::env::temp_dir()` 下 `isme-selftest-<pid>-<nanos>` 临时目录运行并清理，不读用户配置、不调真实 CLI。分组（按输出顺序）：
+- `cargo test --release`：110 通过 + 1 忽略（清单见第 8、9 节、5.15 与 5.16，另含 `backup.rs`、`markdown.rs`、`auto_dialogue.rs`、`lac.rs` 与 `cli_center.rs` 各 6 个控制中心单测）。
+- `./target/release/isme --selftest`：`selftest.rs`，683 项检查（运行期计数 `Harness.checks`，含群聊内循环断言），全部在 `std::env::temp_dir()` 下 `isme-selftest-<pid>-<nanos>` 临时目录运行并清理，不读用户配置、不调真实 CLI。分组（按输出顺序）：
 
 | 分组 | 覆盖要点 |
 | --- | --- |
@@ -606,7 +656,7 @@ Rainbow : paper=F7F6FF surface=FFFFFF sidebar=F0EDFC soft=E6E1F7 ink=1F1833 ink_
 | 15. `memory warehouse`（`test_memory`） | 命名与写入路径、完整可复现上下文、同秒不覆盖、列文件夹与计数、新在前、预览等于全文、拒绝穿越与非 `.md`、缺失根返回空、合并提示词差异、160 KB 上限、去外层围栏、合并文档与同秒后缀、删除校验 |
 | 16. `harness modules` | 临时 `ISME_CONFIG_DIR` / `ISME_CHECKPOINT_DIR` 覆盖与恢复、路径与时间格式；`tasks` 入队 / 重试 / 状态转换 / 重启恢复 / 取消幂等 / 0600 / 坏 JSON 回退 / 移除；`trigger` cron 校验匹配（区间与步长）/ 占位符 / 装填 / 到期 / 分钟去重 / 失效引用清洗 / 往返；`checkpoint` 路径与哈希 / 跳过隐藏与重型目录 / 差异 / 回滚 / 加载 / 删除；`custom_cli` 校验 / ID 修复 / 往返 / 查找；`ipc` 帮助 / 分发 / socket 往返 |
 | 17. `CLI 更新监控`（`test_cli_updates`） | 版本解析比较（含 prerelease）、自检输出提取最新版本、Provider 到官方源与升级命令映射、pending 状态、不支持 Provider 永不报更新、目标去重、旧 `global.json` 自动检查开关迁移 |
-| 18. `合并工作台与返回对话`（`test_studio_window`） | 视图名「工作台」、七标签（凝练精华 / 展示自我 / 任务队列 / CLI 更新 / 思维沉淀 / lac 控制 / CLI 控制）ID 唯一、与聊天页区分、新增界面文案英文覆盖 |
+| 18. `合并工作台与返回对话`（`test_studio_window`） | 视图名「工作台」、六标签（凝练精华 / 展示自我 / 任务队列 / CLI 更新 / 思维沉淀 / CLI 控制）ID 唯一且 lac 不出现在工作台一级标签、`CLI_CONTROL_TARGETS` 四个平级目标含 Lac CLI 且 key / label 唯一、与聊天页区分、新增界面文案英文覆盖 |
 | 19. `CLI token 消耗`（`test_usage_tracking`） | JSON / 文本解析并忽略上下文提示、流式扫描按行提取、字符估算权重、五档色阶与色值、按天与机器人聚合且真实覆盖估算、版本化 JSON 往返与 0600、弹窗文案英文覆盖 |
 | 20. `performance fast paths`（`test_perf_optimizations`） | `Cleaner` ASCII 快路径、`Utf8Decoder` 完整块与非法字节慢路径、`UsageScanner` 预筛与一次性 drain、大小写预筛不漏、`diff_counts` 与 `diff_texts` 一致、`highlight_cached` 与 `highlight` 一致且复用 token、版本探测并发排空 300 KB 不死锁 |
 | 21. `token-saving policies`（`test_token_saving`） | 预算拆分与总计、每日闸门与推荐配置、精简 Skill 清单不含正文、记忆摘要块与轻量估算、三档成本预设、去重窗口与有界历史、对话裁剪、省 token 版凝练提示词更短、`global.json` 新字段往返与清洗 |

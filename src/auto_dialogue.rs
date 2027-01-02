@@ -6,7 +6,7 @@
 //! All hand-offs are driven by an in-app state machine with no extra model calls; round limits,
 //! budgets and failures stop the chain, and progress never impersonates "Me" or feeds the inbound queue.
 
-use crate::{config, group_task};
+use crate::{config, coordination, group_task};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -407,7 +407,10 @@ pub fn format_progress_line(event: &AutoProgressEvent, chain: Option<&AutoChain>
         parts.push(event.bot_name.clone());
     }
     if !event.detail.is_empty() {
-        parts.push(event.detail.clone());
+        parts.push(config::clip_chars(
+            event.detail.trim(),
+            coordination::MAX_DETAIL_CHARS,
+        ));
     }
     parts.join(" · ")
 }

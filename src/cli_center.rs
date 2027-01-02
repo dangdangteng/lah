@@ -53,10 +53,6 @@ const PREVIEW_CHARS: usize = 160;
 /// Tail bytes read from a log file.
 const LOG_TAIL_BYTES: usize = 48 * 1024;
 
-/// CLI 控制中心覆盖的三个 CLI。
-/// The three CLIs covered by the CLI control centre.
-pub const CLI_KINDS: [Provider; 3] = [Provider::Pi, Provider::Codex, Provider::Gemini];
-
 /// 配置字段类型。
 /// Kind of a config field.
 #[derive(Clone, Copy, PartialEq, Eq)]

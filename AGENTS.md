@@ -2,7 +2,7 @@
 
 > 面向接手或修改本项目的编程代理：必须遵守的硬规则与文档导航。架构、关键不变量、UI 元素 ID、配置模型与验证方式见 [DEVELOPMENT.md](DEVELOPMENT.md)；版本历史见 [CHANGELOG.md](CHANGELOG.md)；面向用户的功能与配置说明见 [README.md](README.md)。
 
-**仓库速览**：Rust（edition 2024）+ GPUI 0.3.0 的 macOS 原生桌面应用；约 63,721 行（`src/main.rs` 28,832 行）；当前版本 `2.14.2`（以 `Cargo.toml` 为准）；`EN_TABLE` 1445 条；单元测试 79 通过 + 1 忽略；`--selftest` 678 项。项目原名 lah，现名 **IsMe**（包名 / 二进制 `isme`，窗口标题 `IsMe`，app_id `dev.isme.app`）；本机仓库目录 `~/GitHub/lah`（历史路径 `~/Projects/light-agent`）；旧环境变量 `LIGHT_AGENT_CONFIG_DIR` 与旧配置目录仅用于兼容迁移。
+**仓库速览**：Rust（edition 2024）+ GPUI 0.3.0 的 macOS 原生桌面应用；约 69,535 行（`src/main.rs` 29,669 行）；当前版本 `2.14.9`（以 `Cargo.toml` 为准）；`EN_TABLE` 1461 条；单元测试 124 通过 + 1 忽略；`--selftest` 683 项。项目原名 lah，现名 **IsMe**（包名 / 二进制 `isme`，窗口标题 `IsMe`，app_id `dev.isme.app`）；本机仓库目录 `~/GitHub/lah`（历史路径 `~/Projects/light-agent`）；旧环境变量 `LIGHT_AGENT_CONFIG_DIR` 与旧配置目录仅用于兼容迁移。
 
 **怎么用这些文档**
 
@@ -52,8 +52,8 @@ source "$HOME/.cargo/env"                   # 非交互 shell 先加载 cargo
 cargo build && ./target/debug/isme          # 构建并运行（改动后必做，见 0.1）
 cargo fmt --check                           # 格式检查
 cargo clippy --all-targets -- -D warnings   # 零警告检查
-cargo test                                  # 80 个单元测试：79 通过 + 1 忽略
-./target/debug/isme --selftest              # 隐藏自检：678 项
+cargo test                                  # 111 个单元测试：110 通过 + 1 忽略
+./target/debug/isme --selftest              # 隐藏自检：683 项
 ```
 
 发布构建、打包、单实例 CLI 子命令等完整命令见 [DEVELOPMENT.md](DEVELOPMENT.md) 第 2 节。
